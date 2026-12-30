@@ -11,8 +11,10 @@
 #include <stdint.h>
 #include <string.h>
 
+#include <openssl/bn.h>
 #include <openssl/core_names.h>
 #include <openssl/crypto.h>
+#include <openssl/ec.h>
 #include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/kdf.h>
@@ -143,6 +145,52 @@ static int usable_ed25519_key(const uint8_t pk[KEY]) {
     return 0;
 }
 
+/* OpenSSL also accepts an honest key with a small-order point added to it.
+ * Multiplying by the prime order L gives infinity only without that part.
+ * The EC functions don't know Ed25519, so this uses the same curve in
+ * Weierstrass form: x = (1 + y) / (1 - y) + A / 3, with A = 486662. The sign
+ * bit does not matter. Any error refuses the key. */
+static int prime_order_ed25519_key(const uint8_t pk[KEY]) {
+    static const char p_hex[] = "7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffed";
+    static const char a_hex[] = "2aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa984914a144";
+    static const char b_hex[] = "7b425ed097b425ed097b425ed097b425ed097b425ed097b4260b5e9c7710c864";
+    static const char shift_hex[] = "2aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaad2451";
+    static const char l_hex[] = "1000000000000000000000000000000014def9dea2f79cd65812631a5cf5d3ed";
+    uint8_t y[KEY];
+    memcpy(y, pk, KEY);
+    y[KEY - 1] &= 0x7f;
+    BN_CTX *bn = BN_CTX_new();
+    if (bn == NULL) return 0;
+    BN_CTX_start(bn);
+    BIGNUM *p = BN_CTX_get(bn), *a = BN_CTX_get(bn), *b = BN_CTX_get(bn);
+    BIGNUM *shift = BN_CTX_get(bn), *l = BN_CTX_get(bn);
+    BIGNUM *one = BN_CTX_get(bn), *divisor = BN_CTX_get(bn), *x = BN_CTX_get(bn);
+    EC_GROUP *curve = NULL;
+    EC_POINT *point = NULL, *product = NULL;
+    /* Once BN_CTX_get fails, every later call fails too. */
+    int ok = x != NULL && BN_hex2bn(&p, p_hex) != 0 && BN_hex2bn(&a, a_hex) != 0
+        && BN_hex2bn(&b, b_hex) != 0 && BN_hex2bn(&shift, shift_hex) != 0
+        && BN_hex2bn(&l, l_hex) != 0 && BN_one(one) == 1
+        && BN_lebin2bn(y, KEY, x) != NULL
+        && BN_mod_sub(divisor, one, x, p, bn) == 1
+        && BN_mod_inverse(divisor, divisor, p, bn) != NULL
+        && BN_mod_add(x, x, one, p, bn) == 1
+        && BN_mod_mul(x, x, divisor, p, bn) == 1
+        && BN_mod_add(x, x, shift, p, bn) == 1
+        && (curve = EC_GROUP_new_curve_GFp(p, a, b, bn)) != NULL
+        && (point = EC_POINT_new(curve)) != NULL
+        && (product = EC_POINT_new(curve)) != NULL
+        && EC_POINT_set_compressed_coordinates(curve, point, x, 0, bn) == 1
+        && EC_POINT_mul(curve, product, NULL, point, l, bn) == 1
+        && EC_POINT_is_at_infinity(curve, product) == 1;
+    EC_POINT_free(product);
+    EC_POINT_free(point);
+    EC_GROUP_free(curve);
+    BN_CTX_end(bn);
+    BN_CTX_free(bn);
+    return ok;
+}
+
 int bc_ossl_ed25519_verify(const uint8_t *pk, size_t p, const uint8_t *msg, size_t m,
                            const uint8_t *sig, size_t g) {
     if (p != KEY || g != SIGNATURE || !usable_ed25519_key(pk) || !begin()) return BC_FAILED;
@@ -150,7 +198,8 @@ int bc_ossl_ed25519_verify(const uint8_t *pk, size_t p, const uint8_t *msg, size
     EVP_MD_CTX *ctx = EVP_MD_CTX_new();
     int ok = key != NULL && ctx != NULL
         && EVP_DigestVerifyInit_ex(ctx, NULL, NULL, NULL, NULL, key, NULL) == 1
-        && EVP_DigestVerify(ctx, sig, SIGNATURE, bytes(msg, m), m) == 1;
+        && EVP_DigestVerify(ctx, sig, SIGNATURE, bytes(msg, m), m) == 1
+        && prime_order_ed25519_key(pk);
     EVP_MD_CTX_free(ctx);
     EVP_PKEY_free(key);
     return finish(ok, NULL, 0);

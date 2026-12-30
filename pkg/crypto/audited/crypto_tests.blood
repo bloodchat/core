@@ -40,7 +40,7 @@ priv fn mark(move key: bloodchat.crypto.SecretKey) -> str needs { bloodchat.cryp
 
 // Known answers
 
-priv fn known_answers() needs { bloodchat.crypto.Crypto, std.test.Asserts } fails { std.Malformed, std.crypto.X25519Error, std.crypto.AeadSealError, std.crypto.AeadOpenError, std.crypto.Blake2bError, std.crypto.Argon2Error } {
+priv fn known_answers() needs { bloodchat.crypto.Crypto, std.test.Asserts } fails { std.Malformed, std.crypto.X25519Error, std.crypto.AeadSealError, std.crypto.AeadOpenError, std.crypto.Argon2Error } {
     // RFC 7748 6.1
     let alice = hex_key("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")?
     defer bloodchat.crypto.SecretKey.wipe(move alice)
@@ -72,17 +72,30 @@ priv fn known_answers() needs { bloodchat.crypto.Crypto, std.test.Asserts } fail
     assert std.enc.hex_str(sealed) == "d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d63dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b3692ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc3ff4def08e4b7a9de576d26586cec64b61161ae10b594f09e26a7e902ecbd0600691"
     assert std.bytes.eq(bloodchat.crypto.Crypto.aead_open(aead, nonce, aad, sealed)?, text)
 
-    // RFC 7693 appendix B for BLAKE2s; the rest are the values in crypto_tests.blood
+    // RFC 7693 appendix B
     assert std.enc.hex_32(bloodchat.crypto.Crypto.blake2s("abc")) == "508c5e8c327c14e2e1a72ba34eeb452f37458b209ed63a294d999b4c86675982"
-    assert std.enc.hex_str(bloodchat.crypto.Crypto.blake2b("abc")?) == "bddd813c634239723171ef3fee98579b94964e3bb1cb3e427262c8c068d52319"
-    assert mark(bloodchat.crypto.Crypto.hkdf("salt", "input", "info"))? == mark(hex_key("9c4aa9daae0f39533f3ad12b3d09053fc350155e4a6ae5b691a78eed2cc3abdb")?)?
-    assert mark(bloodchat.crypto.Crypto.hkdf([1u8; 70], "input", "info"))? == mark(hex_key("c64d9b12cdf5265e3e4fa6ed4ea16b1214db09f33ea834577107e3b17fafa7e4")?)?
-    assert mark(bloodchat.crypto.Crypto.argon2id("password", "somesalt", 32, 2, 1)?)? == mark(hex_key("31111cc053ba0a799c0884148fd7ec9dc3631f3e8cf476cca9521d4ccc5136e8")?)?
+
+    // Argon2 reference implementation, src/test.c, version 0x13
+    assert mark(bloodchat.crypto.Crypto.argon2id("password", "somesalt", 256, 2, 1)?)? == mark(hex_key("9dfeb910e80bad0311fee20f9c0e2b12c17987b4cac90c2ef54d5b3021c68bfe")?)?
+    assert mark(bloodchat.crypto.Crypto.argon2id("password", "somesalt", 256, 2, 2)?)? == mark(hex_key("6d093c501fd5999645e0ea3bf620d7b8be7fd2db59c20d9fff9539da2bf57037")?)?
 }
 
 test "both layers give the published answers" {
     provide { std.sys.Random.Fixed, bloodchat.crypto.Crypto.PureBlood } { known_answers()? }
     provide { bloodchat.crypto.Crypto.Audited } { known_answers()? }
+}
+
+// RFC 5869 has no BLAKE2s vectors and RFC 7693 no 32-byte BLAKE2b. These are the
+// values in crypto_tests.blood. Python's hashlib gives the same.
+priv fn repeated_answers() needs { bloodchat.crypto.Crypto, std.test.Asserts } fails { std.Malformed, std.crypto.AeadSealError, std.crypto.Blake2bError } {
+    assert std.enc.hex_str(bloodchat.crypto.Crypto.blake2b("abc")?) == "bddd813c634239723171ef3fee98579b94964e3bb1cb3e427262c8c068d52319"
+    assert mark(bloodchat.crypto.Crypto.hkdf("salt", "input", "info"))? == mark(hex_key("9c4aa9daae0f39533f3ad12b3d09053fc350155e4a6ae5b691a78eed2cc3abdb")?)?
+    assert mark(bloodchat.crypto.Crypto.hkdf([1u8; 70], "input", "info"))? == mark(hex_key("c64d9b12cdf5265e3e4fa6ed4ea16b1214db09f33ea834577107e3b17fafa7e4")?)?
+}
+
+test "both layers give the HKDF and BLAKE2b-256 answers of pkg/crypto" {
+    provide { std.sys.Random.Fixed, bloodchat.crypto.Crypto.PureBlood } { repeated_answers()? }
+    provide { bloodchat.crypto.Crypto.Audited } { repeated_answers()? }
 }
 
 // Same bytes from both layers
@@ -260,14 +273,65 @@ test "both layers refuse malformed Ed25519 signatures and keys" {
     }
 }
 
-// The one known difference. The key is a prime-order point plus a point of
-// order 8. Only its owner can sign with it, so accepting it forges nothing, and
-// OpenSSL has no public API that could tell it apart.
-test "only PureBlood refuses a mixed-order Ed25519 key" {
-    let pk = hex_point("d0d31a3cb4bf59a067bce65dbb4e453eb75450b39b1f8a15bd2cce95fa47c958")?
-    let sig = std.enc.hex_decode_vec("7767a3242dc9b58bbc68488c1265cc6cc5f26c6f3c88a5d55e901b0734dca572cad410e18efa715b4a5452d4bc36d435cb385d70c806013b74a9e07adbadcd05")?
-    provide { std.sys.Random.Fixed, bloodchat.crypto.Crypto.PureBlood } { assert !bloodchat.crypto.Crypto.verify(pk, [13u8], sig) }
-    provide { bloodchat.crypto.Crypto.Audited } { assert bloodchat.crypto.Crypto.verify(pk, [13u8], sig) }
+test "both layers accept each other's signatures with honest keys" (_seed: u64, mut t: std.Tape) {
+    let key = drawn_key(mut t)
+    defer bloodchat.crypto.SecretKey.wipe(move key)
+    let data = t.bytes(100)
+    provide { std.sys.Random.Fixed } {
+        let pk = provide { bloodchat.crypto.Crypto.PureBlood } { bloodchat.crypto.Crypto.sign_public(key) }
+        let pure = provide { bloodchat.crypto.Crypto.PureBlood } { bloodchat.crypto.Crypto.sign(key, data) }
+        let audited = provide { bloodchat.crypto.Crypto.Audited } { bloodchat.crypto.Crypto.sign(key, data) }
+        provide { bloodchat.crypto.Crypto.PureBlood } { assert bloodchat.crypto.Crypto.verify(pk, data, audited) }
+        provide { bloodchat.crypto.Crypto.Audited } { assert bloodchat.crypto.Crypto.verify(pk, data, pure) }
+    }
+}
+
+priv struct SignatureCase { key: str, message: u8, signature: str }
+
+// Each key is an honest key plus one of the seven other small-order points. The
+// signatures are valid, so only a check of the key can refuse them.
+priv fn refuses_mixed_order_keys() needs { bloodchat.crypto.Crypto, std.test.Asserts } fails { std.Malformed } {
+    let cases = [
+        SignatureCase { key: "27721bb521013038dfa061f9523cc6093523e62136ac1065fe09abfa8a5f8e2f", message: 2u8, signature: "be6ea40202a8cf85bb280a4e6f76623402b883d969525ff9933ac1b5ec9cf62a788e88a68413b777722ea883afc209cbc9f21076557debdda9986a36b654cb0f" },
+        SignatureCase { key: "1f57abe874bea2b427eb32e065e7aa9593d236dd2fffbb14c157f285a37160c8", message: 0u8, signature: "be6ea40202a8cf85bb280a4e6f76623402b883d969525ff9933ac1b5ec9cf62a8ddf2c16abc47dc034a8a2721e4616965c16b1d1f91729230628d412b1a3e006" },
+        SignatureCase { key: "16d20957e18ed4edc7d3c8a3ff192b4775180ad9317438ea64727ba5affd897c", message: 0u8, signature: "be6ea40202a8cf85bb280a4e6f76623402b883d969525ff9933ac1b5ec9cf62ac042b9f0eb910517a406693051ca0c91a2f02d4da8d151881f1a124c97bc2602" },
+        SignatureCase { key: "57a90996f8bf1cead9882988bf2c35cbcd56ee1f2e40c65ed563b88527498321", message: 0u8, signature: "be6ea40202a8cf85bb280a4e6f76623402b883d969525ff9933ac1b5ec9cf62a57ca781bf3214c3e0c0d7b0465c7b5239b47abad8e91b13103bf31c67d8bcd0c" },
+        SignatureCase { key: "c68de44adefecfc7205f9e06adc339f6cadc19dec953ef9a01f6540575a071d0", message: 7u8, signature: "be6ea40202a8cf85bb280a4e6f76623402b883d969525ff9933ac1b5ec9cf62a2b478f4682482fe95dab7e23fce2c068ea60ab4c7581fdd43cc17306890e8907" },
+        SignatureCase { key: "cea854178b415d4bd814cd1f9a18556a6c2dc922d00044eb3ea80d7a5c8e9f37", message: 1u8, signature: "be6ea40202a8cf85bb280a4e6f76623402b883d969525ff9933ac1b5ec9cf62a19bea5fa794bc150ccf4eb37f8234f6be406537e6c695b3b296a9e68b1d8aa02" },
+        SignatureCase { key: "d72df6a81e712b12382c375c00e6d4b88ae7f526ce8bc7159b8d845a50027683", message: 49u8, signature: "be6ea40202a8cf85bb280a4e6f76623402b883d969525ff9933ac1b5ec9cf62a5894521f18fcf1ee477c2bf746b219e71c800198071c6a5eb94b30d052f4d607" },
+    ]
+    for c in cases {
+        assert !bloodchat.crypto.Crypto.verify(hex_point(c.key)?, [c.message], std.enc.hex_decode_vec(c.signature)?)
+    }
+}
+
+test "both layers refuse mixed-order Ed25519 keys" {
+    provide { std.sys.Random.Fixed, bloodchat.crypto.Crypto.PureBlood } { refuses_mixed_order_keys()? }
+    provide { bloodchat.crypto.Crypto.Audited } { refuses_mixed_order_keys()? }
+}
+
+// The same honest key signs each time. The first signature is ordinary. The
+// others add a small-order point to R, which only a cofactored check accepts.
+priv fn refuses_mixed_order_signatures() needs { bloodchat.crypto.Crypto, std.test.Asserts } fails { std.Malformed } {
+    let cases = [
+        SignatureCase { key: "9656f6690740e3152677d67740d3ca3432a911e0d1bf39a12a9c477ad8b67cde", message: 0u8, signature: "be6ea40202a8cf85bb280a4e6f76623402b883d969525ff9933ac1b5ec9cf62a34a04abaf8d55de1608cc120a42bd70006b7d01e28ad922ee874a55275ffe705" },
+        SignatureCase { key: "9656f6690740e3152677d67740d3ca3432a911e0d1bf39a12a9c477ad8b67cde", message: 0u8, signature: "51a0d2af60e98a8a8a389b470f25c8c9f0514637d8df0acdc4cf159aa752412644d9ca727e5d6c140f04d5515042f8e6ce1bfe299883de0638eff0d8cdb32007" },
+        SignatureCase { key: "9656f6690740e3152677d67740d3ca3432a911e0d1bf39a12a9c477ad8b67cde", message: 0u8, signature: "723af5a1c21b0e5b9f014ed4569855d9e30290402107f0dbbda2bfb891ba231698cedb8863d29f9e4ec63936ab0207b5b85bbaa89e4379d4003992fe26403f08" },
+        SignatureCase { key: "9656f6690740e3152677d67740d3ca3432a911e0d1bf39a12a9c477ad8b67cde", message: 0u8, signature: "4797aa09e1fb1285799aeaebeb7ae2129406cc9a5e490bb92aad8852c7742b41803db43256300c1599d15adcd5f179ffe93abcf96d098eba3576fcf08578410d" },
+        SignatureCase { key: "9656f6690740e3152677d67740d3ca3432a911e0d1bf39a12a9c477ad8b67cde", message: 0u8, signature: "2f915bfdfd57307a44d7f5b190899dcbfd477c2696ada0066cc53e4a136309d5d32c0778e4817132c23fe768df03dbd93c5b8ca0598a05a34a369cb86c522a00" },
+        SignatureCase { key: "9656f6690740e3152677d67740d3ca3432a911e0d1bf39a12a9c477ad8b67cde", message: 0u8, signature: "9c5f2d509f16757575c764b8f0da37360faeb9c82720f5323b30ea6558adbed90040fa53b3c7e31b1098d7850a6ba7464a86373652f65342b9b6a2a804a1100e" },
+        SignatureCase { key: "9656f6690740e3152677d67740d3ca3432a911e0d1bf39a12a9c477ad8b67cde", message: 0u8, signature: "7bc50a5e3de4f1a460feb12ba967aa261cfd6fbfdef80f24425d40476e45dce942c7134453ee981e06e30f65858413e8cc9cc6d689cf0175955afbd9bcc09808" },
+        SignatureCase { key: "9656f6690740e3152677d67740d3ca3432a911e0d1bf39a12a9c477ad8b67cde", message: 0u8, signature: "a66855f61e04ed7a8665151414851ded6bf93365a1b6f446d55277ad388bd4be5978fdeefef32f222955e4b689493d15b724da422578fa6cb859956e3aa40b03" },
+    ]
+    for i in 0..cases.len {
+        let c = cases[i]
+        assert bloodchat.crypto.Crypto.verify(hex_point(c.key)?, [c.message], std.enc.hex_decode_vec(c.signature)?) == (i == 0)
+    }
+}
+
+test "both layers refuse Ed25519 signatures with a small-order part in R" {
+    provide { std.sys.Random.Fixed, bloodchat.crypto.Crypto.PureBlood } { refuses_mixed_order_signatures()? }
+    provide { bloodchat.crypto.Crypto.Audited } { refuses_mixed_order_signatures()? }
 }
 
 test "both layers refuse a signature, key or message with one bit flipped" (_seed: u64, mut t: std.Tape) {
@@ -289,8 +353,9 @@ test "both layers refuse a signature, key or message with one bit flipped" (_see
     }
 }
 
-// ML-KEM-768. The mlkem-native bridge passes the ACVP vectors in pkg/crypto, so
-// agreement in both directions checks OpenSSL's keys, ciphertexts and secrets.
+// ML-KEM-768. acvp_tests.blood checks decapsulation. OpenSSL draws its own coins
+// for the rest, so agreement with mlkem-native, which passes the ACVP vectors in
+// pkg/crypto, checks its keys and ciphertexts.
 
 priv fn kem_text(e: bloodchat.crypto.KemError) -> str {
     match e { .Unavailable => "unavailable", .InvalidKey => "invalid key", .InvalidCiphertext => "invalid ciphertext" }
@@ -496,14 +561,34 @@ test "both layers agree on Argon2id keys and limits" {
 
 // Random bytes and the C boundary
 
-test "OpenSSL random bytes have the requested length and change" {
+test "OpenSSL random bytes have the requested length and fill every byte" {
     provide { bloodchat.crypto.Crypto.Audited } {
         assert bloodchat.crypto.Crypto.random_bytes(0)?.len() == 0
-        assert bloodchat.crypto.Crypto.random_bytes(17)?.len() == 17
-        assert bloodchat.crypto.Crypto.random_bytes(100_000)?.len() == 100_000
-        let one = bloodchat.crypto.Crypto.random_bytes(32)?
-        assert !std.bytes.eq(one, bloodchat.crypto.Crypto.random_bytes(32)?)
-        assert !std.bytes.eq(one, [0u8; 32])
+        for size in [1u64, 32, 300] {
+            // A byte that is really drawn is zero 16 times with chance 2^-128.
+            let seen = Vec.zeroed_u8(size)
+            for _ in 0..16 {
+                let drawn = bloodchat.crypto.Crypto.random_bytes(size)?
+                assert drawn.len() == size
+                for i in 0..size { seen[i] = seen[i] | drawn[i] }
+            }
+            for i in 0..size { assert seen[i] != 0 }
+        }
+    }
+}
+
+// The rejection seed is the only part of a key pair that is used as drawn. The
+// rest is hashed first, and a wrong value there breaks the cross-layer test.
+test "OpenSSL fills every byte of the ML-KEM rejection seed" {
+    provide { bloodchat.crypto.OpenSsl } {
+        let pk = [0u8; 1184]
+        let sk = Vec.zeroed_u8(2400)
+        let seen = [0u8; 32]
+        for _ in 0..16 {
+            assert bloodchat.crypto.OpenSsl.mlkem768_keygen(mut pk, mut sk) == 0
+            for i in 0..32 { seen[i] = seen[i] | sk[2368 + i] }
+        }
+        for i in 0..32 { assert seen[i] != 0 }
     }
 }
 
