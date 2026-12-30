@@ -1,0 +1,586 @@
+namespace bloodchat.crypto.audited;
+
+// The tests in pkg/crypto build PureBlood themselves, so they can't run under
+// another layer. The checks here take the layer from the caller and run under
+// both, with `Crypto.Hybrid` adding ML-KEM to PureBlood.
+
+priv fn hex_key(hex: str) -> bloodchat.crypto.SecretKey fails { std.Malformed } {
+    let src = [0u8; 32]
+    let _ = std.enc.hex_decode(hex, mut src)?
+    bloodchat.crypto.SecretKey.take(mut src)
+}
+
+priv fn hex_point(hex: str) -> [u8; 32] fails { std.Malformed } {
+    let out = [0u8; 32]
+    let _ = std.enc.hex_decode(hex, mut out)?
+    out
+}
+
+priv fn byte_key(n: u8) -> bloodchat.crypto.SecretKey {
+    let src = [n; 32]
+    bloodchat.crypto.SecretKey.take(mut src)
+}
+
+priv fn drawn_bytes(mut t: std.Tape) -> [u8; 32] {
+    let out = [0u8; 32]
+    for i in 0..32 { out[i] = t.pick(256).to_u8() }
+    out
+}
+
+priv fn drawn_key(mut t: std.Tape) -> bloodchat.crypto.SecretKey {
+    let src = drawn_bytes(mut t)
+    bloodchat.crypto.SecretKey.take(mut src)
+}
+
+// Key bytes are private to pkg/crypto. Compare keys by what they encrypt.
+priv fn mark(move key: bloodchat.crypto.SecretKey) -> str needs { bloodchat.crypto.Crypto } fails { std.crypto.AeadSealError } {
+    defer bloodchat.crypto.SecretKey.wipe(move key)
+    std.enc.hex_str(bloodchat.crypto.Crypto.aead_seal(key, [0u8; 12], "", [0u8; 32])?)
+}
+
+// Known answers
+
+priv fn known_answers() needs { bloodchat.crypto.Crypto, std.test.Asserts } fails { std.Malformed, std.crypto.X25519Error, std.crypto.AeadSealError, std.crypto.AeadOpenError, std.crypto.Blake2bError, std.crypto.Argon2Error } {
+    // RFC 7748 6.1
+    let alice = hex_key("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")?
+    defer bloodchat.crypto.SecretKey.wipe(move alice)
+    assert std.enc.hex_32(bloodchat.crypto.Crypto.x_public(alice)) == "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"
+    let bob = hex_point("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f")?
+    assert mark(bloodchat.crypto.Crypto.x25519(alice, bob)?)? == mark(hex_key("4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742")?)?
+
+    // RFC 8032 7.1, tests 1 and 2
+    let one = hex_key("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")?
+    defer bloodchat.crypto.SecretKey.wipe(move one)
+    assert std.enc.hex_32(bloodchat.crypto.Crypto.sign_public(one)) == "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+    let empty = bloodchat.crypto.Crypto.sign(one, "")
+    assert std.enc.hex_str(empty) == "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
+    assert bloodchat.crypto.Crypto.verify(bloodchat.crypto.Crypto.sign_public(one), "", empty)
+    let two = hex_key("4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb")?
+    defer bloodchat.crypto.SecretKey.wipe(move two)
+    assert std.enc.hex_32(bloodchat.crypto.Crypto.sign_public(two)) == "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c"
+    let byte = bloodchat.crypto.Crypto.sign(two, [0x72u8])
+    assert std.enc.hex_str(byte) == "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00"
+    assert bloodchat.crypto.Crypto.verify(bloodchat.crypto.Crypto.sign_public(two), [0x72u8], byte)
+
+    // RFC 8439 2.8.2
+    let aead = hex_key("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f")?
+    defer bloodchat.crypto.SecretKey.wipe(move aead)
+    let nonce = [7u8, 0, 0, 0, 0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47]
+    let aad = std.enc.hex_decode_vec("50515253c0c1c2c3c4c5c6c7")?
+    let text = "Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it."
+    let sealed = bloodchat.crypto.Crypto.aead_seal(aead, nonce, aad, text)?
+    assert std.enc.hex_str(sealed) == "d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d63dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b3692ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc3ff4def08e4b7a9de576d26586cec64b61161ae10b594f09e26a7e902ecbd0600691"
+    assert std.bytes.eq(bloodchat.crypto.Crypto.aead_open(aead, nonce, aad, sealed)?, text)
+
+    // RFC 7693 appendix B for BLAKE2s; the rest are the values in crypto_tests.blood
+    assert std.enc.hex_32(bloodchat.crypto.Crypto.blake2s("abc")) == "508c5e8c327c14e2e1a72ba34eeb452f37458b209ed63a294d999b4c86675982"
+    assert std.enc.hex_str(bloodchat.crypto.Crypto.blake2b("abc")?) == "bddd813c634239723171ef3fee98579b94964e3bb1cb3e427262c8c068d52319"
+    assert mark(bloodchat.crypto.Crypto.hkdf("salt", "input", "info"))? == mark(hex_key("9c4aa9daae0f39533f3ad12b3d09053fc350155e4a6ae5b691a78eed2cc3abdb")?)?
+    assert mark(bloodchat.crypto.Crypto.hkdf([1u8; 70], "input", "info"))? == mark(hex_key("c64d9b12cdf5265e3e4fa6ed4ea16b1214db09f33ea834577107e3b17fafa7e4")?)?
+    assert mark(bloodchat.crypto.Crypto.argon2id("password", "somesalt", 32, 2, 1)?)? == mark(hex_key("31111cc053ba0a799c0884148fd7ec9dc3631f3e8cf476cca9521d4ccc5136e8")?)?
+}
+
+test "both layers give the published answers" {
+    provide { std.sys.Random.Fixed, bloodchat.crypto.Crypto.PureBlood } { known_answers()? }
+    provide { bloodchat.crypto.Crypto.Audited } { known_answers()? }
+}
+
+// Same bytes from both layers
+
+priv fn every_output(raw: [[u8; 32]; 3], data: [u8], more: [u8]) -> str needs { bloodchat.crypto.Crypto } fails { std.crypto.X25519Error, std.crypto.AeadSealError, std.crypto.Blake2bError } {
+    let copies = raw
+    let a = bloodchat.crypto.SecretKey.take(mut copies[0])
+    defer bloodchat.crypto.SecretKey.wipe(move a)
+    let b = bloodchat.crypto.SecretKey.take(mut copies[1])
+    defer bloodchat.crypto.SecretKey.wipe(move b)
+    let c = bloodchat.crypto.SecretKey.take(mut copies[2])
+    defer bloodchat.crypto.SecretKey.wipe(move c)
+    let out: Vec<str> = []
+    out.push(std.enc.hex_32(bloodchat.crypto.Crypto.x_public(a)))
+    out.push(std.enc.hex_32(bloodchat.crypto.Crypto.sign_public(a)))
+    out.push(mark(bloodchat.crypto.Crypto.x25519(a, bloodchat.crypto.Crypto.x_public(b))?)?)
+    out.push(std.enc.hex_str(bloodchat.crypto.Crypto.sign(a, data)))
+    out.push(mark(bloodchat.crypto.Crypto.hybrid(a, b, c))?)
+    let keys = raw
+    let ck = bloodchat.crypto.SecretKey.take(mut keys[0])
+    defer bloodchat.crypto.SecretKey.wipe(move ck)
+    let cipher = bloodchat.crypto.SecretKey.take(mut keys[1])
+    defer bloodchat.crypto.SecretKey.wipe(move cipher)
+    bloodchat.crypto.Crypto.noise_mix(mut ck, mut cipher, c)
+    // Use both keys before the split replaces them.
+    out.push(std.enc.hex_str(bloodchat.crypto.Crypto.aead_seal(ck, [0u8; 12], "", data)?))
+    out.push(std.enc.hex_str(bloodchat.crypto.Crypto.aead_seal(cipher, [0u8; 12], "", data)?))
+    bloodchat.crypto.Crypto.noise_split(mut ck, mut cipher)
+    out.push(std.enc.hex_str(bloodchat.crypto.Crypto.aead_seal(ck, [0u8; 12], "", data)?))
+    out.push(std.enc.hex_str(bloodchat.crypto.Crypto.aead_seal(cipher, [0u8; 12], "", data)?))
+    let nonce = [0u8; 12]
+    for i in 0..12 { nonce[i] = raw[2][i] }
+    out.push(std.enc.hex_str(bloodchat.crypto.Crypto.aead_seal(a, nonce, more, data)?))
+    out.push(std.enc.hex_32(bloodchat.crypto.Crypto.blake2s(data)))
+    out.push(std.enc.hex_str(bloodchat.crypto.Crypto.blake2b(data)?))
+    out.push(mark(bloodchat.crypto.Crypto.hkdf(data, more, raw[1]))?)
+    out.push(mark(bloodchat.crypto.Crypto.hkdf(raw[1], more, data))?)
+    std.text.join(out, " ")
+}
+
+test "both layers give the same bytes at block boundaries and for empty input" {
+    provide { std.sys.Random.Fixed } {
+        let raw = [[1u8; 32], [2u8; 32], [255u8; 32]]
+        for size in [0u64, 1, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 300] {
+            let data = Vec.filled<u8>(size, 0xa5u8)
+            for shape in 0..3 {
+                let first = data.view_of()[..if shape == 1 { 0 } else { size }]
+                let second = data.view_of()[..if shape == 0 { 0 } else { size }]
+                let pure = provide { bloodchat.crypto.Crypto.PureBlood } { every_output(raw, first, second)? }
+                let audited = provide { bloodchat.crypto.Crypto.Audited } { every_output(raw, first, second)? }
+                assert audited == pure
+            }
+        }
+    }
+}
+
+test "both layers give the same bytes for drawn input" (_seed: u64, mut t: std.Tape) {
+    provide { std.sys.Random.Fixed } {
+        let raw = [drawn_bytes(mut t), drawn_bytes(mut t), drawn_bytes(mut t)]
+        let data = t.bytes(300)
+        let more = t.bytes(150)
+        let pure = provide { bloodchat.crypto.Crypto.PureBlood } { every_output(raw, data, more)? }
+        let audited = provide { bloodchat.crypto.Crypto.Audited } { every_output(raw, data, more)? }
+        assert audited == pure
+    }
+}
+
+// X25519
+
+priv fn refuses_low_order() needs { bloodchat.crypto.Crypto, std.test.Asserts } fails { std.Malformed } {
+    let key = byte_key(77)
+    defer bloodchat.crypto.SecretKey.wipe(move key)
+    let points = [
+        "0000000000000000000000000000000000000000000000000000000000000000",
+        "0100000000000000000000000000000000000000000000000000000000000000",
+        "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800",
+        "5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157",
+        "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+    ]
+    for hex in points {
+        for top in [0u8, 0x80] {
+            let peer = hex_point(hex)?
+            peer[31] = peer[31] | top
+            match try bloodchat.crypto.Crypto.x25519(key, peer) {
+                .Err(e) => { assert e is .LowOrderPoint }
+                .Ok(shared) => { bloodchat.crypto.SecretKey.wipe(move shared); assert false }
+            }
+        }
+    }
+}
+
+test "both layers refuse every low-order X25519 point" {
+    provide { std.sys.Random.Fixed, bloodchat.crypto.Crypto.PureBlood } { refuses_low_order()? }
+    provide { bloodchat.crypto.Crypto.Audited } { refuses_low_order()? }
+}
+
+priv fn odd_peers() -> str needs { bloodchat.crypto.Crypto } fails { std.Malformed, std.crypto.X25519Error, std.crypto.AeadSealError } {
+    let key = byte_key(77)
+    defer bloodchat.crypto.SecretKey.wipe(move key)
+    let out: Vec<str> = []
+    // Two is on the twist, p + 9 is a second encoding of the base point.
+    for hex in ["0200000000000000000000000000000000000000000000000000000000000000", "f6ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f", "f6ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"] {
+        out.push(mark(bloodchat.crypto.Crypto.x25519(key, hex_point(hex)?)?)?)
+    }
+    std.text.join(out, " ")
+}
+
+test "both layers treat twist and non-canonical X25519 peers alike" {
+    let pure = provide { std.sys.Random.Fixed, bloodchat.crypto.Crypto.PureBlood } { odd_peers()? }
+    let audited = provide { bloodchat.crypto.Crypto.Audited } { odd_peers()? }
+    assert audited == pure
+}
+
+// Ed25519
+
+priv fn refuses_bad_signatures() needs { bloodchat.crypto.Crypto, std.test.Asserts } fails { std.Malformed } {
+    let key = byte_key(9)
+    defer bloodchat.crypto.SecretKey.wipe(move key)
+    let pk = bloodchat.crypto.Crypto.sign_public(key)
+    let good = bloodchat.crypto.Crypto.sign(key, "message")
+    assert bloodchat.crypto.Crypto.verify(pk, "message", good)
+    assert !bloodchat.crypto.Crypto.verify(pk, "messagf", good)
+    assert !bloodchat.crypto.Crypto.verify(pk, "message", good[..63])
+    assert !bloodchat.crypto.Crypto.verify(pk, "message", "")
+    let long = good.to_vec()
+    long.push(0u8)
+    assert !bloodchat.crypto.Crypto.verify(pk, "message", long)
+
+    // S + L satisfies the equation but is not canonical.
+    let order = hex_point("edd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010")?
+    let shifted = good
+    let carry: u32 = 0
+    for i in 0..32 {
+        let sum = shifted[32 + i].to_u32() + order[i].to_u32() + carry
+        shifted[32 + i] = (sum & 0xffu32).to_u8()
+        carry = sum >> 8
+    }
+    assert !bloodchat.crypto.Crypto.verify(pk, "message", shifted)
+    assert !bloodchat.crypto.Crypto.verify(hex_point("0200000000000000000000000000000000000000000000000000000000000000")?, "message", good)
+}
+
+// With R the identity and S zero, a key of order n accepts one message in n.
+// The last two are second encodings of the points y = 0 and y = 1.
+priv fn refuses_small_order_keys() needs { bloodchat.crypto.Crypto, std.test.Asserts } fails { std.Malformed } {
+    let forged = [0u8; 64]
+    forged[0] = 1
+    let keys = [
+        "0000000000000000000000000000000000000000000000000000000000000000",
+        "0100000000000000000000000000000000000000000000000000000000000000",
+        "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05",
+        "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
+        "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+    ]
+    for hex in keys {
+        for sign in [0u8, 0x80] {
+            let pk = hex_point(hex)?
+            pk[31] = pk[31] | sign
+            for n in 0..96u64 { assert !bloodchat.crypto.Crypto.verify(pk, [n.to_u8()], forged) }
+        }
+    }
+}
+
+test "both layers refuse malformed Ed25519 signatures and keys" {
+    provide { std.sys.Random.Fixed, bloodchat.crypto.Crypto.PureBlood } {
+        refuses_bad_signatures()?
+        refuses_small_order_keys()?
+    }
+    provide { bloodchat.crypto.Crypto.Audited } {
+        refuses_bad_signatures()?
+        refuses_small_order_keys()?
+    }
+}
+
+// The one known difference. The key is a prime-order point plus a point of
+// order 8. Only its owner can sign with it, so accepting it forges nothing, and
+// OpenSSL has no public API that could tell it apart.
+test "only PureBlood refuses a mixed-order Ed25519 key" {
+    let pk = hex_point("d0d31a3cb4bf59a067bce65dbb4e453eb75450b39b1f8a15bd2cce95fa47c958")?
+    let sig = std.enc.hex_decode_vec("7767a3242dc9b58bbc68488c1265cc6cc5f26c6f3c88a5d55e901b0734dca572cad410e18efa715b4a5452d4bc36d435cb385d70c806013b74a9e07adbadcd05")?
+    provide { std.sys.Random.Fixed, bloodchat.crypto.Crypto.PureBlood } { assert !bloodchat.crypto.Crypto.verify(pk, [13u8], sig) }
+    provide { bloodchat.crypto.Crypto.Audited } { assert bloodchat.crypto.Crypto.verify(pk, [13u8], sig) }
+}
+
+test "both layers refuse a signature, key or message with one bit flipped" (_seed: u64, mut t: std.Tape) {
+    let key = drawn_key(mut t)
+    defer bloodchat.crypto.SecretKey.wipe(move key)
+    let data = t.bytes(100)
+    data.push(0u8)
+    provide { std.sys.Random.Fixed } {
+        let pk = provide { bloodchat.crypto.Crypto.Audited } { bloodchat.crypto.Crypto.sign_public(key) }
+        let sig = provide { bloodchat.crypto.Crypto.Audited } { bloodchat.crypto.Crypto.sign(key, data) }
+        provide { bloodchat.crypto.Crypto.PureBlood } { assert bloodchat.crypto.Crypto.verify(pk, data, sig) }
+        let bit = 1u8 << t.pick(8).to_u8()
+        let part = t.pick(3)
+        if part == 0 { let i = t.pick(64); sig[i] = sig[i] ^ bit }
+        else if part == 1 { let i = t.pick(32); pk[i] = pk[i] ^ bit }
+        else { let i = t.pick(data.len()); data[i] = data[i] ^ bit }
+        provide { bloodchat.crypto.Crypto.PureBlood } { assert !bloodchat.crypto.Crypto.verify(pk, data, sig) }
+        provide { bloodchat.crypto.Crypto.Audited } { assert !bloodchat.crypto.Crypto.verify(pk, data, sig) }
+    }
+}
+
+// ML-KEM-768. The mlkem-native bridge passes the ACVP vectors in pkg/crypto, so
+// agreement in both directions checks OpenSSL's keys, ciphertexts and secrets.
+
+priv fn kem_text(e: bloodchat.crypto.KemError) -> str {
+    match e { .Unavailable => "unavailable", .InvalidKey => "invalid key", .InvalidCiphertext => "invalid ciphertext" }
+}
+
+test "ML-KEM keys and ciphertexts work across layers" {
+    provide { bloodchat.crypto.NativeKem, std.sys.Random.Live } {
+        for keys_by in 0..2 {
+            let pair = if keys_by == 0 { provide { bloodchat.crypto.Crypto.Audited } { bloodchat.crypto.Crypto.mlkem768_keygen()? } } else { provide { bloodchat.crypto.Crypto.PureBlood, bloodchat.crypto.Crypto.Hybrid } { bloodchat.crypto.Crypto.mlkem768_keygen()? } }
+            let public_key = pair.public_key
+            let secret = bloodchat.crypto.KemKeyPair.take_secret(move pair)
+            defer bloodchat.crypto.KemSecret.wipe(move secret)
+            for sent_by in 0..2 {
+                let enc = if sent_by == 0 { provide { bloodchat.crypto.Crypto.Audited } { bloodchat.crypto.Crypto.mlkem768_encap(public_key)? } } else { provide { bloodchat.crypto.Crypto.PureBlood, bloodchat.crypto.Crypto.Hybrid } { bloodchat.crypto.Crypto.mlkem768_encap(public_key)? } }
+                let ciphertext = enc.ciphertext
+                let shared = bloodchat.crypto.Encapsulation.take_shared(move enc)
+                provide { bloodchat.crypto.Crypto.Audited } {
+                    let sent = mark(move shared)?
+                    assert mark(bloodchat.crypto.Crypto.mlkem768_decap(secret, ciphertext)?)? == sent
+                    assert mark(provide { bloodchat.crypto.Crypto.PureBlood, bloodchat.crypto.Crypto.Hybrid } { bloodchat.crypto.Crypto.mlkem768_decap(secret, ciphertext)? })? == sent
+                    // Implicit rejection is deterministic, so it must match too.
+                    ciphertext[500] = ciphertext[500] ^ 1u8
+                    let refused = mark(bloodchat.crypto.Crypto.mlkem768_decap(secret, ciphertext)?)?
+                    assert refused != sent
+                    assert mark(provide { bloodchat.crypto.Crypto.PureBlood, bloodchat.crypto.Crypto.Hybrid } { bloodchat.crypto.Crypto.mlkem768_decap(secret, ciphertext)? })? == refused
+                }
+            }
+        }
+    }
+}
+
+test "OpenSSL draws fresh ML-KEM keys and ciphertexts" {
+    provide { bloodchat.crypto.Crypto.Audited } {
+        let pair = bloodchat.crypto.Crypto.mlkem768_keygen()?
+        let public_key = pair.public_key
+        bloodchat.crypto.KemSecret.wipe(move bloodchat.crypto.KemKeyPair.take_secret(move pair))
+        let pair_two = bloodchat.crypto.Crypto.mlkem768_keygen()?
+        let other_key = pair_two.public_key
+        bloodchat.crypto.KemSecret.wipe(move bloodchat.crypto.KemKeyPair.take_secret(move pair_two))
+        assert !std.bytes.eq(public_key, other_key)
+        let enc = bloodchat.crypto.Crypto.mlkem768_encap(public_key)?
+        let ciphertext = enc.ciphertext
+        let shared = mark(bloodchat.crypto.Encapsulation.take_shared(move enc))?
+        let enc_two = bloodchat.crypto.Crypto.mlkem768_encap(public_key)?
+        let again = enc_two.ciphertext
+        let fresh = mark(bloodchat.crypto.Encapsulation.take_shared(move enc_two))?
+        assert !std.bytes.eq(ciphertext, again)
+        assert shared != fresh
+    }
+}
+
+priv fn encap_result(pk: [u8; 1184]) -> str needs { bloodchat.crypto.Crypto } {
+    try { bloodchat.crypto.SecretKey.wipe(move bloodchat.crypto.Encapsulation.take_shared(move bloodchat.crypto.Crypto.mlkem768_encap(pk)?)); "accepted" } catch { e => kem_text(e) }
+}
+
+test "both layers refuse ML-KEM public keys that fail the modulus check" {
+    provide { bloodchat.crypto.NativeKem, std.sys.Random.Live } {
+        let pair = provide { bloodchat.crypto.Crypto.Audited } { bloodchat.crypto.Crypto.mlkem768_keygen()? }
+        let public_key = pair.public_key
+        bloodchat.crypto.KemSecret.wipe(move bloodchat.crypto.KemKeyPair.take_secret(move pair))
+        // The first and last coefficients become 3329, the smallest value out of range.
+        let first = public_key
+        first[0] = 0x01
+        first[1] = (first[1] & 0xf0u8) | 0x0du8
+        let last = public_key
+        last[1150] = (last[1150] & 0x0fu8) | 0x10u8
+        last[1151] = 0xd0
+        for bad in [first, last, [0xffu8; 1184]] {
+            assert provide { bloodchat.crypto.Crypto.Audited } { encap_result(bad) } == "invalid key"
+            assert provide { bloodchat.crypto.Crypto.PureBlood, bloodchat.crypto.Crypto.Hybrid } { encap_result(bad) } == "invalid key"
+        }
+        assert provide { bloodchat.crypto.Crypto.Audited } { encap_result(public_key) } == "accepted"
+        assert provide { bloodchat.crypto.Crypto.PureBlood, bloodchat.crypto.Crypto.Hybrid } { encap_result(public_key) } == "accepted"
+    }
+}
+
+test "the bridge uses the FIPS 203 secret key format and refuses damaged keys" {
+    provide { bloodchat.crypto.OpenSsl, bloodchat.crypto.NativeKem } {
+        let pk = [0u8; 1184]
+        let sk = Vec.zeroed_u8(2400)
+        let ct = [0u8; 1088]
+        let sent = [0u8; 32]
+        let ss = [0u8; 32]
+        assert bloodchat.crypto.OpenSsl.mlkem768_keygen(mut pk, mut sk) == 0
+        assert std.bytes.eq(sk.view_of()[1152..2336], pk)
+        assert bloodchat.crypto.NativeKem.encap(mut ct, mut sent, pk, [2u8; 32]) == 0
+        assert bloodchat.crypto.OpenSsl.mlkem768_decap(mut ss, ct, sk) == 0
+        assert std.bytes.eq(ss, sent)
+        assert bloodchat.crypto.NativeKem.decap(mut ss, ct, sk) == 0
+        assert std.bytes.eq(ss, sent)
+        // Break the stored hash of the public key.
+        sk[2336] = sk[2336] ^ 1u8
+        assert bloodchat.crypto.OpenSsl.mlkem768_decap(mut ss, ct, sk) == 1
+        assert std.bytes.eq(ss, [0u8; 32])
+        assert bloodchat.crypto.NativeKem.decap(mut ss, ct, sk) != 0
+        sk[2336] = sk[2336] ^ 1u8
+        // OpenSSL also tests that both halves match. mlkem-native does not.
+        sk[0] = sk[0] ^ 1u8
+        assert bloodchat.crypto.OpenSsl.mlkem768_decap(mut ss, ct, sk) == 1
+        assert bloodchat.crypto.NativeKem.decap(mut ss, ct, sk) == 0
+        assert !std.bytes.eq(ss, sent)
+    }
+}
+
+// ChaCha20-Poly1305
+
+test "either layer opens what the other sealed, and neither opens altered data" (_seed: u64, mut t: std.Tape) {
+    let key = drawn_key(mut t)
+    defer bloodchat.crypto.SecretKey.wipe(move key)
+    let nonce = [0u8; 12]
+    for i in 0..12 { nonce[i] = t.pick(256).to_u8() }
+    let data = t.bytes(300)
+    let aad = t.bytes(40)
+    aad.push(0u8)
+    provide { std.sys.Random.Fixed } {
+        let pure = provide { bloodchat.crypto.Crypto.PureBlood } { bloodchat.crypto.Crypto.aead_seal(key, nonce, aad, data)? }
+        let audited = provide { bloodchat.crypto.Crypto.Audited } { bloodchat.crypto.Crypto.aead_seal(key, nonce, aad, data)? }
+        provide { bloodchat.crypto.Crypto.Audited } { assert std.bytes.eq(bloodchat.crypto.Crypto.aead_open(key, nonce, aad, pure)?, data) }
+        provide { bloodchat.crypto.Crypto.PureBlood } { assert std.bytes.eq(bloodchat.crypto.Crypto.aead_open(key, nonce, aad, audited)?, data) }
+        let bit = 1u8 << t.pick(8).to_u8()
+        let part = t.pick(4)
+        if part == 0 { let i = t.pick(audited.len()); audited[i] = audited[i] ^ bit }
+        else if part == 1 { let i = t.pick(aad.len()); aad[i] = aad[i] ^ bit }
+        else if part == 2 { let i = t.pick(12); nonce[i] = nonce[i] ^ bit }
+        else { audited.truncate(t.pick(audited.len())) }
+        provide { bloodchat.crypto.Crypto.PureBlood } { assert (try bloodchat.crypto.Crypto.aead_open(key, nonce, aad, audited)) is .Err(.BadTag) }
+        provide { bloodchat.crypto.Crypto.Audited } { assert (try bloodchat.crypto.Crypto.aead_open(key, nonce, aad, audited)) is .Err(.BadTag) }
+    }
+}
+
+test "both layers refuse every truncation of a sealed message" {
+    let key = byte_key(3)
+    defer bloodchat.crypto.SecretKey.wipe(move key)
+    provide { std.sys.Random.Fixed } {
+        let sealed = provide { bloodchat.crypto.Crypto.Audited } { bloodchat.crypto.Crypto.aead_seal(key, [5u8; 12], "aad", "hello")? }
+        for len in 0..sealed.len() {
+            let cut = sealed.view_of()[..len]
+            provide { bloodchat.crypto.Crypto.PureBlood } { assert (try bloodchat.crypto.Crypto.aead_open(key, [5u8; 12], "aad", cut)) is .Err(.BadTag) }
+            provide { bloodchat.crypto.Crypto.Audited } { assert (try bloodchat.crypto.Crypto.aead_open(key, [5u8; 12], "aad", cut)) is .Err(.BadTag) }
+        }
+        // A sealed empty message is only a tag, and opens to nothing.
+        let empty = provide { bloodchat.crypto.Crypto.PureBlood } { bloodchat.crypto.Crypto.aead_seal(key, [5u8; 12], "", "")? }
+        assert empty.len() == 16
+        assert provide { bloodchat.crypto.Crypto.Audited } { bloodchat.crypto.Crypto.aead_open(key, [5u8; 12], "", empty)? }.len() == 0
+    }
+}
+
+test "inputs longer than one part of the bridge match PureBlood" {
+    let key = byte_key(3)
+    defer bloodchat.crypto.SecretKey.wipe(move key)
+    let nonce = [5u8; 12]
+    provide { std.sys.Random.Fixed } {
+        for size in [1_048_576u64, 1_048_577, 2_097_169] {
+            let data = Vec.filled<u8>(size, 0x3cu8)
+            let pure = provide { bloodchat.crypto.Crypto.PureBlood } { bloodchat.crypto.Crypto.aead_seal(key, nonce, data, data)? }
+            let audited = provide { bloodchat.crypto.Crypto.Audited } { bloodchat.crypto.Crypto.aead_seal(key, nonce, data, data)? }
+            assert std.bytes.eq(audited, pure)
+            assert std.bytes.eq(provide { bloodchat.crypto.Crypto.Audited } { bloodchat.crypto.Crypto.aead_open(key, nonce, data, pure)? }, data)
+        }
+    }
+}
+
+// Argon2id
+
+priv fn argon2_result(password: [u8], salt: [u8], mem_kib: u32, iterations: u32, lanes: u32) -> str needs { bloodchat.crypto.Crypto } fails { std.crypto.AeadSealError } {
+    match try bloodchat.crypto.Crypto.argon2id(password, salt, mem_kib, iterations, lanes) {
+        .Ok(key) => mark(move key)?,
+        .Err(e) => match e {
+            .InvalidParallelism => "parallelism",
+            .InvalidIterations => "iterations",
+            .MemoryTooSmall => "memory",
+            .SaltTooShort => "salt",
+            _ => "other",
+        },
+    }
+}
+
+priv struct Argon2Case { password: str, salt: str, mem_kib: u32, iterations: u32, lanes: u32, error: str }
+
+test "both layers agree on Argon2id keys and limits" {
+    let cases = [
+        Argon2Case { password: "", salt: "somesalt", mem_kib: 8, iterations: 1, lanes: 1, error: "" },
+        Argon2Case { password: "password", salt: "somesalt", mem_kib: 32, iterations: 3, lanes: 4, error: "" },
+        Argon2Case { password: "password", salt: "a longer salt value", mem_kib: 71, iterations: 2, lanes: 3, error: "" },
+        Argon2Case { password: "password", salt: "somesalt", mem_kib: 1024, iterations: 1, lanes: 2, error: "" },
+        Argon2Case { password: "password", salt: "somesalt", mem_kib: 32, iterations: 1, lanes: 0, error: "parallelism" },
+        Argon2Case { password: "password", salt: "somesalt", mem_kib: 32, iterations: 1, lanes: 0x100_0000, error: "parallelism" },
+        Argon2Case { password: "password", salt: "somesalt", mem_kib: 32, iterations: 0, lanes: 1, error: "iterations" },
+        Argon2Case { password: "password", salt: "somesalt", mem_kib: 7, iterations: 1, lanes: 1, error: "memory" },
+        Argon2Case { password: "password", salt: "somesalt", mem_kib: 31, iterations: 1, lanes: 4, error: "memory" },
+        Argon2Case { password: "password", salt: "somesal", mem_kib: 32, iterations: 1, lanes: 1, error: "salt" },
+        Argon2Case { password: "password", salt: "", mem_kib: 0, iterations: 0, lanes: 0, error: "parallelism" },
+        Argon2Case { password: "password", salt: "", mem_kib: 0, iterations: 0, lanes: 1, error: "iterations" },
+        Argon2Case { password: "password", salt: "", mem_kib: 0, iterations: 1, lanes: 1, error: "memory" },
+    ]
+    for c in cases {
+        let pure = provide { std.sys.Random.Fixed, bloodchat.crypto.Crypto.PureBlood } { argon2_result(c.password, c.salt, c.mem_kib, c.iterations, c.lanes)? }
+        let audited = provide { bloodchat.crypto.Crypto.Audited } { argon2_result(c.password, c.salt, c.mem_kib, c.iterations, c.lanes)? }
+        assert audited == pure
+        if c.error == "" { assert audited.len() == 96 } else { assert audited == c.error }
+    }
+}
+
+// Random bytes and the C boundary
+
+test "OpenSSL random bytes have the requested length and change" {
+    provide { bloodchat.crypto.Crypto.Audited } {
+        assert bloodchat.crypto.Crypto.random_bytes(0)?.len() == 0
+        assert bloodchat.crypto.Crypto.random_bytes(17)?.len() == 17
+        assert bloodchat.crypto.Crypto.random_bytes(100_000)?.len() == 100_000
+        let one = bloodchat.crypto.Crypto.random_bytes(32)?
+        assert !std.bytes.eq(one, bloodchat.crypto.Crypto.random_bytes(32)?)
+        assert !std.bytes.eq(one, [0u8; 32])
+    }
+}
+
+test "the bridge clears its output when an operation fails" {
+    provide { bloodchat.crypto.OpenSsl } {
+        let shared = [42u8; 32]
+        assert bloodchat.crypto.OpenSsl.x25519(mut shared, [1u8; 32], [0u8; 32]) != 0
+        assert std.bytes.eq(shared, [0u8; 32])
+
+        let sealed = [0u8; 21]
+        assert bloodchat.crypto.OpenSsl.chacha20_poly1305_seal(mut sealed, [1u8; 32], [0u8; 12], "aad", "hello") == 0
+        sealed[20] = sealed[20] ^ 1u8
+        let plain = [42u8; 5]
+        assert bloodchat.crypto.OpenSsl.chacha20_poly1305_open(mut plain, [1u8; 32], [0u8; 12], "aad", sealed) != 0
+        assert std.bytes.eq(plain, [0u8; 5])
+
+        let ct = [0u8; 1088]
+        shared = [42u8; 32]
+        assert bloodchat.crypto.OpenSsl.mlkem768_encap(mut ct, mut shared, [0xffu8; 1184]) == 1
+        assert std.bytes.eq(shared, [0u8; 32])
+        shared = [42u8; 32]
+        assert bloodchat.crypto.OpenSsl.mlkem768_decap(mut shared, ct, [0xffu8; 2400]) == 1
+        assert std.bytes.eq(shared, [0u8; 32])
+        shared = [42u8; 32]
+        assert bloodchat.crypto.OpenSsl.argon2id(mut shared, "password", "short", 32, 1, 1) != 0
+        assert std.bytes.eq(shared, [0u8; 32])
+    }
+}
+
+test "the bridge refuses every wrong buffer size without writing" {
+    provide { bloodchat.crypto.OpenSsl } {
+        let key = [1u8; 32]
+        let peer = [9u8; 32]
+        let nonce = [0u8; 12]
+        let pk = [0u8; 1184]
+        let sk = Vec.zeroed_u8(2400)
+        let ct = [0u8; 1088]
+        let ss = [0u8; 32]
+        for size in [0u64, 31, 33] {
+            let bad = Vec.filled<u8>(size, 42u8)
+            let same = bad.clone()
+            assert bloodchat.crypto.OpenSsl.x25519_public(mut bad, key) != 0
+            assert bloodchat.crypto.OpenSsl.ed25519_public(mut bad, key) != 0
+            assert bloodchat.crypto.OpenSsl.x25519(mut bad, key, peer) != 0
+            assert bloodchat.crypto.OpenSsl.ed25519_sign(mut bad, key, "") != 0
+            assert bloodchat.crypto.OpenSsl.blake2s_256(mut bad, "") != 0
+            assert bloodchat.crypto.OpenSsl.blake2b_256(mut bad, "") != 0
+            assert bloodchat.crypto.OpenSsl.hmac_blake2s(mut bad, key, "", "") != 0
+            assert bloodchat.crypto.OpenSsl.argon2id(mut bad, "password", "somesalt", 32, 1, 1) != 0
+            assert bloodchat.crypto.OpenSsl.mlkem768_encap(mut ct, mut bad, [0u8; 1184]) != 0
+            assert bloodchat.crypto.OpenSsl.mlkem768_encap(mut bad, mut ss, [0u8; 1184]) != 0
+            assert bloodchat.crypto.OpenSsl.mlkem768_decap(mut bad, [0u8; 1088], [0u8; 2400]) != 0
+            assert bloodchat.crypto.OpenSsl.mlkem768_keygen(mut bad, mut sk) != 0
+            assert bloodchat.crypto.OpenSsl.mlkem768_keygen(mut pk, mut bad) != 0
+            // Sealing size bytes needs size + 16 bytes of output.
+            assert bloodchat.crypto.OpenSsl.chacha20_poly1305_seal(mut bad, key, nonce, "", same) != 0
+            assert bloodchat.crypto.OpenSsl.chacha20_poly1305_open(mut bad, key, nonce, "", same) != 0
+            assert std.bytes.eq(bad, same)
+
+            let out = [42u8; 32]
+            let signature = [42u8; 64]
+            let sealed = [42u8; 16]
+            assert bloodchat.crypto.OpenSsl.x25519_public(mut out, same) != 0
+            assert bloodchat.crypto.OpenSsl.ed25519_public(mut out, same) != 0
+            assert bloodchat.crypto.OpenSsl.x25519(mut out, same, peer) != 0
+            assert bloodchat.crypto.OpenSsl.x25519(mut out, key, same) != 0
+            assert bloodchat.crypto.OpenSsl.ed25519_sign(mut signature, same, "") != 0
+            assert bloodchat.crypto.OpenSsl.ed25519_verify(same, "", signature) != 0
+            assert bloodchat.crypto.OpenSsl.ed25519_verify(peer, "", same) != 0
+            assert bloodchat.crypto.OpenSsl.mlkem768_encap(mut ct, mut out, same) != 0
+            assert bloodchat.crypto.OpenSsl.mlkem768_decap(mut out, same, [0u8; 2400]) != 0
+            assert bloodchat.crypto.OpenSsl.mlkem768_decap(mut out, [0u8; 1088], same) != 0
+            assert bloodchat.crypto.OpenSsl.chacha20_poly1305_seal(mut sealed, same, nonce, "", "") != 0
+            assert bloodchat.crypto.OpenSsl.chacha20_poly1305_seal(mut sealed, key, same, "", "") != 0
+            assert std.bytes.eq(out, [42u8; 32])
+            assert std.bytes.eq(signature, [42u8; 64])
+            assert std.bytes.eq(sealed, [42u8; 16])
+        }
+    }
+}

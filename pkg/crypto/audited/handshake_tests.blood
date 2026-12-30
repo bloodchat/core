@@ -1,0 +1,251 @@
+namespace bloodchat.crypto.audited;
+
+priv fn identity(signing: bloodchat.crypto.SecretKey, n: u8, prefix: str) -> bloodchat.core.PeerIdentity needs { bloodchat.crypto.Crypto } fails { bloodchat.core.InvalidPeer } {
+    let base = std.text.repeat(prefix, 51)
+    bloodchat.core.PeerIdentity {
+        node: bloodchat.core.NodeId { bytes: [n; 32] },
+        address: bloodchat.core.PeerAddr.parse("${base}q.b32.i2p")?,
+        signing_key: bloodchat.crypto.Crypto.sign_public(signing),
+    }
+}
+
+test "peers on different crypto layers complete the handshake" {
+    provide { std.sys.Random.Live, bloodchat.crypto.NativeKem } {
+        let a = byte_key(1)
+        defer bloodchat.crypto.SecretKey.wipe(move a)
+        let b = byte_key(2)
+        defer bloodchat.crypto.SecretKey.wipe(move b)
+        let sa = byte_key(3)
+        defer bloodchat.crypto.SecretKey.wipe(move sa)
+        let sb = byte_key(4)
+        defer bloodchat.crypto.SecretKey.wipe(move sb)
+        let alice = provide { bloodchat.crypto.Crypto.Audited } { identity(a, 1, "a")? }
+        let bob = provide { bloodchat.crypto.Crypto.PureBlood } { identity(b, 2, "b")? }
+        // Bit 0 puts the initiator on Audited, bit 1 the responder.
+        for peers in 1..4u64 {
+            let init = if peers & 1 == 1 {
+                provide { bloodchat.crypto.Crypto.Audited } { bloodchat.core.Initiator.start()? }
+            } else {
+                provide { bloodchat.crypto.Crypto.PureBlood, bloodchat.crypto.Crypto.Hybrid } { bloodchat.core.Initiator.start()? }
+            }
+            let resp = try {
+                if peers & 2 == 2 {
+                    provide { bloodchat.crypto.Crypto.Audited } { bloodchat.core.Responder.respond(init.hello, bob, sb, b)? }
+                } else {
+                    provide { bloodchat.crypto.Crypto.PureBlood, bloodchat.crypto.Crypto.Hybrid } { bloodchat.core.Responder.respond(init.hello, bob, sb, b)? }
+                }
+            } catch { e => { bloodchat.core.Initiator.cancel(move init); fail e } }
+            let result = try {
+                if peers & 1 == 1 {
+                    provide { bloodchat.crypto.Crypto.Audited } { bloodchat.core.Initiator.complete(move init, resp.reply, bob, alice, sa, a)? }
+                } else {
+                    provide { bloodchat.crypto.Crypto.PureBlood, bloodchat.crypto.Crypto.Hybrid } { bloodchat.core.Initiator.complete(move init, resp.reply, bob, alice, sa, a)? }
+                }
+            } catch { e => { bloodchat.core.Responder.cancel(move resp); fail e } }
+            let server = try {
+                if peers & 2 == 2 {
+                    provide { bloodchat.crypto.Crypto.Audited } { bloodchat.core.Responder.accept(move resp, result.finish, alice)? }
+                } else {
+                    provide { bloodchat.crypto.Crypto.PureBlood, bloodchat.crypto.Crypto.Hybrid } { bloodchat.core.Responder.accept(move resp, result.finish, alice)? }
+                }
+            } catch { e => { bloodchat.core.Completion.wipe(move result); fail e } }
+            defer bloodchat.core.SessionKeys.wipe(move server)
+            let client = bloodchat.core.Completion.take_keys(move result)
+            defer bloodchat.core.SessionKeys.wipe(move client)
+            assert std.bytes.eq(client.handshake_hash, server.handshake_hash)
+            let ping = provide { bloodchat.crypto.Crypto.Audited } { bloodchat.crypto.Crypto.aead_seal(client.tx, [0u8; 12], "", "ping")? }
+            let pong = provide { bloodchat.crypto.Crypto.PureBlood } { bloodchat.crypto.Crypto.aead_seal(server.tx, [0u8; 12], "", "pong")? }
+            assert std.bytes.eq(provide { bloodchat.crypto.Crypto.PureBlood } { bloodchat.crypto.Crypto.aead_open(server.rx, [0u8; 12], "", ping)? }, "ping")
+            assert std.bytes.eq(provide { bloodchat.crypto.Crypto.Audited } { bloodchat.crypto.Crypto.aead_open(client.rx, [0u8; 12], "", pong)? }, "pong")
+        }
+    }
+}
+
+test "the handshake refuses altered flights under Crypto.Audited" {
+    provide { bloodchat.crypto.Crypto.Audited } {
+        let a = byte_key(1)
+        defer bloodchat.crypto.SecretKey.wipe(move a)
+        let b = byte_key(2)
+        defer bloodchat.crypto.SecretKey.wipe(move b)
+        let alice = identity(a, 1, "a")?
+        let bob = identity(b, 2, "b")?
+        // Ephemeral key, KEM ciphertext, encrypted static key, encrypted signature.
+        for at in [0u64, 32, 1119, 1120, 1168, 1247] {
+            let init = bloodchat.core.Initiator.start()?
+            let resp = bloodchat.core.Responder.respond(init.hello, bob, b, b) catch { e => { bloodchat.core.Initiator.cancel(move init); fail e } }
+            let reply = resp.reply.clone()
+            bloodchat.core.Responder.cancel(move resp)
+            reply[at] = reply[at] ^ 1u8
+            match try bloodchat.core.Initiator.complete(move init, reply, bob, alice, a, a) {
+                .Err(e) => { assert e == bloodchat.core.HandshakeError.Authentication }
+                .Ok(result) => { bloodchat.core.Completion.wipe(move result); assert false }
+            }
+        }
+        // An ML-KEM key out of range, then a low-order ephemeral key.
+        for bad in [0xffu8, 0u8] {
+            let init = bloodchat.core.Initiator.start()?
+            let hello = init.hello.clone()
+            bloodchat.core.Initiator.cancel(move init)
+            if bad == 0xff { for i in 32..1216 { hello[i] = bad } } else { for i in 0..32 { hello[i] = bad } }
+            match try bloodchat.core.Responder.respond(hello, bob, b, b) {
+                .Err(e) => { assert e == bloodchat.core.HandshakeError.BadKey }
+                .Ok(resp) => { bloodchat.core.Responder.cancel(move resp); assert false }
+            }
+        }
+    }
+}
+
+// Replaces what the known answers fix: the KEM and the random bytes. The other
+// operations go to the layer below. The answers come from
+// pkg/core/pqnoise_fixed_tests.blood, whose test builds PureBlood itself.
+
+priv layer VectorKem: bloodchat.crypto.KemBackend {
+    fn generate(mut pk: [u8], mut _sk: [u8], _coins: [u8]) -> i32 {
+        for i in 0..pk.len { pk[i] = 0x11u8 }
+        0
+    }
+    fn encap(mut ct: [u8], mut ss: [u8], _pk: [u8], _coins: [u8]) -> i32 {
+        for i in 0..ct.len { ct[i] = 0x22u8 }
+        for i in 0..ss.len { ss[i] = 0x33u8 }
+        0
+    }
+    fn decap(mut ss: [u8], _ct: [u8], _sk: [u8]) -> i32 {
+        for i in 0..ss.len { ss[i] = 0x33u8 }
+        0
+    }
+}
+
+priv layer VectorRandom(value: u8): bloodchat.crypto.Crypto needs { bloodchat.crypto.Crypto } {
+    fn random_bytes(n: u64) -> Vec<u8> { Vec.filled<u8>(n, value) }
+    ..
+}
+
+priv fn core_key(n: u8) -> bloodchat.crypto.SecretKey {
+    let source = [0u8; 32]
+    source[5] = n
+    bloodchat.crypto.SecretKey.take(mut source)
+}
+
+priv fn core_identity(signing: bloodchat.crypto.SecretKey, n: u8, prefix: str) -> bloodchat.core.PeerIdentity needs { bloodchat.crypto.Crypto } fails { bloodchat.core.InvalidPeer } {
+    let peer = identity(signing, n, prefix)?
+    peer.node.bytes = [0u8; 32]
+    peer.node.bytes[0] = n
+    peer
+}
+
+priv fn hybrid_known_answers() needs { bloodchat.crypto.Crypto, bloodchat.crypto.KemBackend, std.test.Asserts } fails { std.Malformed, bloodchat.core.InvalidPeer, bloodchat.core.HandshakeError, std.crypto.AeadSealError } {
+    let a = core_key(1)
+    defer bloodchat.crypto.SecretKey.wipe(move a)
+    let b = core_key(2)
+    defer bloodchat.crypto.SecretKey.wipe(move b)
+    let sa = core_key(3)
+    defer bloodchat.crypto.SecretKey.wipe(move sa)
+    let sb = core_key(4)
+    defer bloodchat.crypto.SecretKey.wipe(move sb)
+    let alice = core_identity(a, 1, "a")?
+    let bob = core_identity(b, 2, "b")?
+    let init = provide { VectorRandom(9), bloodchat.crypto.Crypto.WithKem } { bloodchat.core.Initiator.start()? }
+    let hello = std.enc.hex_32(bloodchat.crypto.Crypto.blake2s(init.hello))
+    let resp = provide { VectorRandom(10), bloodchat.crypto.Crypto.WithKem } { bloodchat.core.Responder.respond(init.hello, bob, sb, b)? } catch { e => { bloodchat.core.Initiator.cancel(move init); fail e } }
+    let reply = std.enc.hex_32(bloodchat.crypto.Crypto.blake2s(resp.reply))
+    let result = provide { bloodchat.crypto.Crypto.WithKem } { bloodchat.core.Initiator.complete(move init, resp.reply, bob, alice, sa, a)? } catch { e => { bloodchat.core.Responder.cancel(move resp); fail e } }
+    let finish = std.enc.hex_32(bloodchat.crypto.Crypto.blake2s(result.finish))
+    let server = bloodchat.core.Responder.accept(move resp, result.finish, alice) catch { e => { bloodchat.core.Completion.wipe(move result); fail e } }
+    defer bloodchat.core.SessionKeys.wipe(move server)
+    let client = bloodchat.core.Completion.take_keys(move result)
+    defer bloodchat.core.SessionKeys.wipe(move client)
+    assert hello == "4a3459ae113664918c739be734fe7019b02a6b50b4d852b657eeee44f1e94397"
+    assert reply == "e1b23816d7f51725148ea942abcff5fd264e211b6d1f02127ffb142c85e413e8"
+    assert finish == "2060212ad183a85f61336f2b5caf241e8548e8ad40da6d23eddb311fe442a5bb"
+    assert std.enc.hex_32(client.handshake_hash) == "ec95ee1a7e811278f8b4df615cfe4bb6fff31a47ab8e83465300b3d433ed1fe4"
+    assert std.bytes.eq(server.handshake_hash, client.handshake_hash)
+    let tx = hex_key("137a5fc54203f11acb26c7a61eead94f07d5c60d41e2e02f545c1557090ee125")?
+    defer bloodchat.crypto.SecretKey.wipe(move tx)
+    let rx = hex_key("b388e8289adb7287eb47bd55b7648437638fe065d81a240c436a4920c4792d19")?
+    defer bloodchat.crypto.SecretKey.wipe(move rx)
+    let outbound = bloodchat.crypto.Crypto.aead_seal(tx, [0u8; 12], "", "ping")?
+    assert std.bytes.eq(bloodchat.crypto.Crypto.aead_seal(client.tx, [0u8; 12], "", "ping")?, outbound)
+    assert std.bytes.eq(bloodchat.crypto.Crypto.aead_seal(server.rx, [0u8; 12], "", "ping")?, outbound)
+    let inbound = bloodchat.crypto.Crypto.aead_seal(rx, [0u8; 12], "", "pong")?
+    assert std.bytes.eq(bloodchat.crypto.Crypto.aead_seal(client.rx, [0u8; 12], "", "pong")?, inbound)
+    assert std.bytes.eq(bloodchat.crypto.Crypto.aead_seal(server.tx, [0u8; 12], "", "pong")?, inbound)
+}
+
+test "both layers give the hybrid handshake known answers" {
+    provide { std.sys.Random.Fixed, bloodchat.crypto.Crypto.PureBlood, VectorKem } { hybrid_known_answers()? }
+    provide { bloodchat.crypto.Crypto.Audited, VectorKem } { hybrid_known_answers()? }
+}
+
+// Cacophony Noise_XX_25519_ChaChaPoly_BLAKE2s, the vector and source given in
+// pkg/core/pqnoise_vector_tests.blood. The transcript helpers there are private
+// to pkg/core, so this repeats the token order over the same service operations.
+
+priv fn mixed(hash: [u8; 32], data: [u8]) -> [u8; 32] needs { bloodchat.crypto.Crypto } {
+    let input = std.bytes.Bytes.new()
+    input.push_bytes(hash)
+    input.push_bytes(data)
+    bloodchat.crypto.Crypto.blake2s(input)
+}
+
+priv fn seal(mut hash: [u8; 32], key: bloodchat.crypto.SecretKey, n: u8, data: [u8]) -> Vec<u8> needs { bloodchat.crypto.Crypto } fails { std.crypto.AeadSealError } {
+    let sealed = bloodchat.crypto.Crypto.aead_seal(key, [0u8, 0, 0, 0, n, 0, 0, 0, 0, 0, 0, 0], hash, data)?
+    hash = mixed(hash, sealed)
+    sealed
+}
+
+priv fn mix_dh(mut ck: bloodchat.crypto.SecretKey, mut key: bloodchat.crypto.SecretKey, own: bloodchat.crypto.SecretKey, peer: bloodchat.crypto.SecretKey) needs { bloodchat.crypto.Crypto } fails { std.crypto.X25519Error } {
+    let dh = bloodchat.crypto.Crypto.x25519(own, bloodchat.crypto.Crypto.x_public(peer))?
+    defer bloodchat.crypto.SecretKey.wipe(move dh)
+    bloodchat.crypto.Crypto.noise_mix(mut ck, mut key, dh)
+}
+
+priv fn cacophony() -> str needs { bloodchat.crypto.Crypto } fails { std.Malformed, std.crypto.X25519Error, std.crypto.AeadSealError } {
+    let ei = hex_key("893e28b9dc6ca8d611ab664754b8ceb7bac5117349a4439a6b0569da977c464a")?
+    defer bloodchat.crypto.SecretKey.wipe(move ei)
+    let er = hex_key("bbdb4cdbd309f1a1f2e1456967fe288cadd6f712d65dc7b7793d5e63da6b375b")?
+    defer bloodchat.crypto.SecretKey.wipe(move er)
+    let si = hex_key("e61ef9919cde45dd5f82166404bd08e38bceb5dfdfded0a34c8df7ed542214d1")?
+    defer bloodchat.crypto.SecretKey.wipe(move si)
+    let sr = hex_key("4a3acbfdb163dec651dfa3194dece676d437029c62a408b4c5ea9114246e4893")?
+    defer bloodchat.crypto.SecretKey.wipe(move sr)
+    let hash = bloodchat.crypto.Crypto.blake2s("Noise_XX_25519_ChaChaPoly_BLAKE2s")
+    let initial = hash
+    let ck = bloodchat.crypto.SecretKey.take(mut initial)
+    defer bloodchat.crypto.SecretKey.wipe(move ck)
+    let key = byte_key(0)
+    defer bloodchat.crypto.SecretKey.wipe(move key)
+    let out = std.bytes.Bytes.new()
+    hash = mixed(hash, "John Galt")
+    // e
+    hash = mixed(hash, bloodchat.crypto.Crypto.x_public(ei))
+    hash = mixed(hash, std.enc.hex_decode_vec("4c756477696720766f6e204d69736573")?)
+    // e, ee, s, es
+    out.push_bytes(bloodchat.crypto.Crypto.x_public(er))
+    hash = mixed(hash, bloodchat.crypto.Crypto.x_public(er))
+    mix_dh(mut ck, mut key, er, ei)?
+    out.push_bytes(seal(mut hash, key, 0, bloodchat.crypto.Crypto.x_public(sr))?)
+    mix_dh(mut ck, mut key, sr, ei)?
+    out.push_bytes(seal(mut hash, key, 0, std.enc.hex_decode_vec("4d757272617920526f746862617264")?)?)
+    // s, se
+    out.push_bytes(seal(mut hash, key, 1, bloodchat.crypto.Crypto.x_public(si))?)
+    mix_dh(mut ck, mut key, si, er)?
+    out.push_bytes(seal(mut hash, key, 0, std.enc.hex_decode_vec("462e20412e20486179656b")?)?)
+    // Transport: responder, initiator, responder
+    bloodchat.crypto.Crypto.noise_split(mut ck, mut key)
+    out.push_bytes(bloodchat.crypto.Crypto.aead_seal(key, [0u8; 12], "", std.enc.hex_decode_vec("4361726c204d656e676572")?)?)
+    out.push_bytes(bloodchat.crypto.Crypto.aead_seal(ck, [0u8; 12], "", std.enc.hex_decode_vec("4a65616e2d426170746973746520536179")?)?)
+    out.push_bytes(bloodchat.crypto.Crypto.aead_seal(key, [0u8, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0], "", std.enc.hex_decode_vec("457567656e2042f6686d20766f6e2042617765726b")?)?)
+    std.enc.hex_str(out)
+}
+
+test "both layers give the Cacophony Noise XX vector" {
+    let expected = std.text.join([
+        "95ebc60d2b1fa672c1f46a8aa265ef51bfe38e7ccb39ec5be34069f1448088437c365eb362a1c991b0557fe8a7fb187d99346765d93ec63db6c1b01504ebeec55a2298d2dbff80eff034d20595153f63a196a6cead1e11b2bb13e336fa13616dd3e8b0a070c882ed3f1a78c7c06c93",
+        "46c3307de83b014258717d97781c1f50936d8b7d50c0722a1739654d10392d415b670c114f79b9a4f80541570f77ce88802efa4220cff733e7b5668ba38059ec904b4b8eef9448085faf51",
+        "d5e83adfaac5dc324a68f1862df54549e56d209fba707205f328b2",
+        "d102c9029b1f55c788f561ba7737afbccef9c9f1bf2f238167fd40ba9c1c134867",
+        "cb1ce80960382c6d5d5e740ffb724d1432f0310b200fb6f8424120f506092744baa415e155",
+    ], "")
+    assert provide { std.sys.Random.Fixed, bloodchat.crypto.Crypto.PureBlood } { cacophony()? } == expected
+    assert provide { bloodchat.crypto.Crypto.Audited } { cacophony()? } == expected
+}
