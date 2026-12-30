@@ -57,6 +57,8 @@ jobs:
           make -j"$(nproc)" build_libs
           sudo apt-get purge --yes libssl-dev
           sudo make install_dev
+          # lld doesn't search /usr/local/lib by itself.
+          echo "LIBRARY_PATH=/usr/local/lib" >> "$GITHUB_ENV"
 
       - name: Check workspace
         run: blood check
