@@ -1,0 +1,56 @@
+namespace bloodchat.core;
+
+@derive(Copy, Eq)
+pub enum MuxError {
+    InvalidProtocol, DuplicateProtocol, AlreadyNegotiated, NotNegotiated,
+    Unsupported, StreamInUse, UnknownStream, StreamLimit
+}
+
+/// One registry per authenticated peer session. A host with different
+/// handler types can implement Extension on an enum of those handlers.
+pub struct ExtensionRegistry<E: Discard> {
+    priv peer: NodeId,
+    priv handlers: Vec<E>,
+    priv ids: Vec<str>,
+    priv active: Map<str, u64>,
+    priv ready: bool,
+    priv streams: Map<u64, u64>,
+    priv limit: u64,
+}
+
+pub fn ExtensionRegistry.new<E: Extension>(peer: NodeId, max_streams: u64) -> ExtensionRegistry<E> {
+    ExtensionRegistry {
+        peer, handlers: [], ids: [], active: Map.new<str, u64>(),
+        ready: false, streams: Map.new<u64, u64>(), limit: max_streams,
+    }
+}
+
+pub fn ExtensionRegistry.register<E: Extension>(mut r: ExtensionRegistry<E>, move handler: E) fails { MuxError } {
+    if r.ready { fail .AlreadyNegotiated }
+    let id = handler.protocol_id()
+    if id.len() == 0 { fail .InvalidProtocol }
+    if r.ids.contains(id) { fail .DuplicateProtocol }
+    r.ids.push(move id)
+    r.handlers.push(move handler)
+}
+
+pub fn ExtensionRegistry.offer<E: Extension>(r: ExtensionRegistry<E>) -> Vec<str> {
+    r.ids.clone()
+}
+
+/// Exchange offers after authentication. Only retain locally registered
+/// IDs, even if the remote offer contains duplicates or unknown versions.
+pub fn ExtensionRegistry.negotiate<E: Extension>(mut r: ExtensionRegistry<E>, remote: Vec<str>) fails { MuxError } {
+    if r.ready { fail .AlreadyNegotiated }
+    for i in 0..r.ids.len() {
+        if remote.contains(r.ids[i]) {
+            r.active.insert(r.ids[i].clone(), i)
+            r.handlers[i].on_peer_connected(r.peer)
+        }
+    }
+    r.ready = true
+}
+
+pub fn ExtensionRegistry.supports<E: Extension>(r: ExtensionRegistry<E>, id: str) -> bool {
+    r.active.contains(id)
+}
