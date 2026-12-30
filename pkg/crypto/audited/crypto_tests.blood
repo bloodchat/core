@@ -436,9 +436,12 @@ test "the bridge uses the FIPS 203 secret key format and refuses damaged keys" {
     provide { bloodchat.crypto.OpenSsl, bloodchat.crypto.NativeKem } {
         let pk = [0u8; 1184]
         let sk = Vec.zeroed_u8(2400)
+        defer sk.zeroize()
         let ct = [0u8; 1088]
         let sent = [0u8; 32]
         let ss = [0u8; 32]
+        defer std.crypto.Wipe.wipe_in_place(mut sent)
+        defer std.crypto.Wipe.wipe_in_place(mut ss)
         assert bloodchat.crypto.OpenSsl.mlkem768_keygen(mut pk, mut sk) == 0
         assert std.bytes.eq(sk.view_of()[1152..2336], pk)
         assert bloodchat.crypto.NativeKem.encap(mut ct, mut sent, pk, [2u8; 32]) == 0
@@ -583,6 +586,7 @@ test "OpenSSL fills every byte of the ML-KEM rejection seed" {
     provide { bloodchat.crypto.OpenSsl } {
         let pk = [0u8; 1184]
         let sk = Vec.zeroed_u8(2400)
+        defer sk.zeroize()
         let seen = [0u8; 32]
         for _ in 0..16 {
             assert bloodchat.crypto.OpenSsl.mlkem768_keygen(mut pk, mut sk) == 0
