@@ -1,0 +1,17 @@
+// The C side of Crypto.Audited and its tests. Only programs that provide
+// Crypto.Audited depend on this package, so nothing else needs OpenSSL.
+Package {
+    name: "bloodchat.crypto.audited"
+    deps: [Dep { name: "bloodchat.crypto", allow_ffi: true }]
+    test_deps: [Dep { name: "bloodchat.core", allow_ffi: true }]
+    caps: []
+    test_caps: [.Random]
+    ffi: Ffi {
+        symbols: []
+        common: Link {
+            c_sources: ["openssl_bridge.c"]
+            c_flags: ["-Wall", "-Wextra"]
+            libs: ["crypto"]
+        }
+    }
+}
