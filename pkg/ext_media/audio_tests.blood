@@ -1,0 +1,61 @@
+namespace bloodchat.ext_media;
+
+test "pkg/audio VAD, MonoResampler, and Ring feed SFrame audio packets cleanly and suppress silence" {
+    provide {
+        std.sys.Random.Live,
+        bloodchat.crypto.Crypto.PureBlood,
+    } {
+        // 48 kHz hardware mic -> 16 kHz voice pipeline (20 ms = 320 samples = 640 PCM16 bytes)
+        let pipe = AudioDspPipeline.new(48000, VOICE_SAMPLE_RATE_HZ, VOICE_FRAME_MS)
+        assert pipe.frame_samples == 320
+        assert pipe.pcm16_scratch.len() == 640
+
+        let epoch_sec = [0x44u8; 32]
+        let alice = SFrameSession.new("voice-room", 1, 1, epoch_sec)?
+        defer SFrameSession.wipe(move alice)
+        let bob = SFrameSession.new("voice-room", 1, 2, epoch_sec)?
+        defer SFrameSession.wipe(move bob)
+
+        // Generate one 20 ms chunk at 48 kHz (960 samples) of a clean tone
+        let chunk_48k: Vec<f32> = []
+        let i: u64 = 0
+        while i < 960 {
+            let phase = (i.to_f32() * 440.0f32) / 48000.0f32
+            chunk_48k.push(audio.fast_sin01(audio.wrap01(phase)) * 0.5f32)
+            i += 1
+        }
+
+        // Feed active speech chunks until resampler latency settles and emits an SFrame packet
+        let sealed_frames: Vec<Vec<u8>> = []
+        let step: u32 = 0
+        while step < 5 {
+            if (pipe.seal_next_audio_frame(mut alice, chunk_48k, 0.92f32)?) is .Some(frame) {
+                sealed_frames.push(frame)
+            }
+            step += 1
+        }
+        assert sealed_frames.len() >= 1
+        assert pipe.frames_emitted == sealed_frames.len()
+
+        // Bob decrypts every emitted SFrame voice packet and verifies 640-byte PCM16 payload
+        for j in 0..sealed_frames.len() {
+            let (hdr, plain) = bob.open_from_peer(1, epoch_sec, alice.local_session_salt, sealed_frames[j], "audio/pcm16")?
+            assert hdr.ctr == j
+            assert plain.len() == 640
+        }
+
+        // Feed extended silence (speech_prob = 0.01) -> VAD suppresses silence frames (DTX)
+        let silence_48k: Vec<f32> = []
+        let z: u64 = 0
+        while z < 960 {
+            silence_48k.push(0.0f32)
+            z += 1
+        }
+        let s: u32 = 0
+        while s < 12 {
+            let _ = pipe.ingest_and_extract_frame(silence_48k, 0.01f32)
+            s += 1
+        }
+        assert pipe.frames_suppressed_silence >= 1
+    }
+}

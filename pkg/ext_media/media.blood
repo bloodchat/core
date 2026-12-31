@@ -1,0 +1,819 @@
+namespace bloodchat.ext_media;
+
+pub const PROTOCOL_ID: str = "bc/media/1";
+pub const MAX_CODEC_NAME_LEN: u64 = 32;
+pub const MAX_JITTER_PACKETS: u64 = 128;
+
+@derive(Copy, std.Eq)
+pub enum MediaError {
+    InvalidPacket,
+    InvalidControl,
+    VideoDisabledInI2pMode,
+    TransportFailed,
+    TooLarge,
+}
+
+/// Transport profile for `ext-media`.
+/// `DirectLanHd` is strictly explicit opt-in and never enabled silently in I2P mode.
+@derive(Copy, std.Eq)
+pub enum MediaTransportProfile {
+    I2pRelayVoice,
+    DirectLanHd,
+}
+
+@derive(Copy, std.Eq)
+pub enum MediaKind {
+    Audio,
+    Video,
+}
+
+/// Unreliable encrypted media datagram packet (no head-of-line blocking).
+pub struct MediaPacket {
+    pub kind: MediaKind,
+    pub seq: u32,
+    pub timestamp_ms: u32,
+    pub sframe_payload: Vec<u8>,
+}
+
+priv fn push_u16_be_m(mut out: std.bytes.Bytes, v: u16) {
+    out.push_byte(((v >> 8) & 0xFFu16).to_u8())
+    out.push_byte((v & 0xFFu16).to_u8())
+}
+
+priv fn push_u32_be_m(mut out: std.bytes.Bytes, v: u32) {
+    out.push_byte(((v >> 24) & 0xFFu32).to_u8())
+    out.push_byte(((v >> 16) & 0xFFu32).to_u8())
+    out.push_byte(((v >> 8) & 0xFFu32).to_u8())
+    out.push_byte((v & 0xFFu32).to_u8())
+}
+
+priv fn read_u16_be_m(raw: [u8], pos: u64) -> u16 fails { MediaError } {
+    if pos + 2 > raw.len { fail .InvalidPacket }
+    (raw[pos].to_u16() << 8) | raw[pos + 1].to_u16()
+}
+
+priv fn read_u32_be_m(raw: [u8], pos: u64) -> u32 fails { MediaError } {
+    if pos + 4 > raw.len { fail .InvalidPacket }
+    (raw[pos].to_u32() << 24)
+        | (raw[pos + 1].to_u32() << 16)
+        | (raw[pos + 2].to_u32() << 8)
+        | raw[pos + 3].to_u32()
+}
+
+pub fn encode_media_packet(pkt: MediaPacket) -> Vec<u8> fails { MediaError } {
+    if pkt.sframe_payload.len() > SFRAME_MAX_FRAME_LEN { fail .TooLarge }
+    let out = std.bytes.Bytes.with_capacity(14 + pkt.sframe_payload.len())
+    out.push_str("BCMD")
+    out.push_byte(1u8)
+    out.push_byte(match pkt.kind { .Audio => 1u8, .Video => 2u8 })
+    push_u32_be_m(mut out, pkt.seq)
+    push_u32_be_m(mut out, pkt.timestamp_ms)
+    out.push_bytes(pkt.sframe_payload)
+    out.into_vec()
+}
+
+pub fn decode_media_packet(raw: [u8]) -> MediaPacket fails { MediaError } {
+    if raw.len < 15 { fail .InvalidPacket }
+    if raw[0] != 'B' || raw[1] != 'C' || raw[2] != 'M' || raw[3] != 'D' || raw[4] != 1u8 {
+        fail .InvalidPacket
+    }
+    let kind = if raw[5] == 1u8 {
+        MediaKind.Audio
+    } else if raw[5] == 2u8 {
+        MediaKind.Video
+    } else {
+        fail .InvalidPacket
+    }
+    let seq = read_u32_be_m(raw, 6)?
+    let timestamp_ms = read_u32_be_m(raw, 10)?
+    let plen = raw.len - 14
+    if plen > SFRAME_MAX_FRAME_LEN { fail .TooLarge }
+    let pbuf = std.bytes.Bytes.with_capacity(plen)
+    pbuf.push_bytes(raw[14..raw.len])
+    MediaPacket {
+        kind,
+        seq,
+        timestamp_ms,
+        sframe_payload: pbuf.into_vec(),
+    }
+}
+
+/// Reliable call-control stream messages (codec negotiation, mute, key rotation, per-session salt, salt request).
+pub enum MediaControlMessage {
+    CodecNegotiate { audio_codec: str, video_codec: str, sample_rate_hz: u32, max_bitrate_kbps: u32 },
+    SetMute { audio_muted: bool, video_muted: bool },
+    KeyRotate { new_epoch: u32, revoked_slot: u16 },
+    SessionSalt { sender_slot: u16, epoch: u32, session_salt: [u8; 16] },
+    SaltRequest { epoch: u32 },
+}
+
+pub fn encode_control(msg: MediaControlMessage) -> Vec<u8> fails { MediaError } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("BCMC")
+    out.push_byte(1u8)
+    match msg {
+        .CodecNegotiate { audio_codec, video_codec, sample_rate_hz, max_bitrate_kbps } => {
+            if audio_codec.len() > MAX_CODEC_NAME_LEN || video_codec.len() > MAX_CODEC_NAME_LEN {
+                fail .TooLarge
+            }
+            out.push_byte(1u8)
+            push_u16_be_m(mut out, audio_codec.len().to_u16())
+            out.push_str(audio_codec)
+            push_u16_be_m(mut out, video_codec.len().to_u16())
+            out.push_str(video_codec)
+            push_u32_be_m(mut out, sample_rate_hz)
+            push_u32_be_m(mut out, max_bitrate_kbps)
+        }
+        .SetMute { audio_muted, video_muted } => {
+            out.push_byte(2u8)
+            out.push_byte(if audio_muted { 1u8 } else { 0u8 })
+            out.push_byte(if video_muted { 1u8 } else { 0u8 })
+        }
+        .KeyRotate { new_epoch, revoked_slot } => {
+            out.push_byte(3u8)
+            push_u32_be_m(mut out, new_epoch)
+            push_u16_be_m(mut out, revoked_slot)
+        }
+        .SessionSalt { sender_slot, epoch, session_salt } => {
+            out.push_byte(4u8)
+            push_u16_be_m(mut out, sender_slot)
+            push_u32_be_m(mut out, epoch)
+            out.push_bytes(session_salt)
+        }
+        .SaltRequest { epoch } => {
+            out.push_byte(5u8)
+            push_u32_be_m(mut out, epoch)
+        }
+    }
+    out.into_vec()
+}
+
+pub fn decode_control(raw: [u8]) -> MediaControlMessage fails { MediaError } {
+    if raw.len < 7 { fail .InvalidControl }
+    if raw[0] != 'B' || raw[1] != 'C' || raw[2] != 'M' || raw[3] != 'C' || raw[4] != 1u8 {
+        fail .InvalidControl
+    }
+    let tag = raw[5]
+    if tag == 1u8 {
+        let alen = read_u16_be_m(raw, 6)?.to_u64()
+        if alen > MAX_CODEC_NAME_LEN || 8 + alen + 2 > raw.len { fail .InvalidControl }
+        let audio_codec = std.text.from_utf8_slice(raw[8..(8 + alen)]) catch {
+            std.Malformed { .. } => fail .InvalidControl
+        }
+        let pos = 8 + alen
+        let vlen = read_u16_be_m(raw, pos)?.to_u64()
+        if vlen > MAX_CODEC_NAME_LEN || pos + 2 + vlen + 8 != raw.len { fail .InvalidControl }
+        let video_codec = std.text.from_utf8_slice(raw[(pos + 2)..(pos + 2 + vlen)]) catch {
+            std.Malformed { .. } => fail .InvalidControl
+        }
+        let p2 = pos + 2 + vlen
+        let sample_rate_hz = read_u32_be_m(raw, p2)?
+        let max_bitrate_kbps = read_u32_be_m(raw, p2 + 4)?
+        return .CodecNegotiate { audio_codec, video_codec, sample_rate_hz, max_bitrate_kbps }
+    }
+    if tag == 2u8 {
+        if raw.len != 8 { fail .InvalidControl }
+        if raw[6] > 1u8 || raw[7] > 1u8 { fail .InvalidControl }
+        return .SetMute { audio_muted: raw[6] == 1u8, video_muted: raw[7] == 1u8 }
+    }
+    if tag == 3u8 {
+        if raw.len != 12 { fail .InvalidControl }
+        let new_epoch = read_u32_be_m(raw, 6)?
+        let revoked_slot = read_u16_be_m(raw, 10)?
+        return .KeyRotate { new_epoch, revoked_slot }
+    }
+    if tag == 4u8 {
+        if raw.len != 28 { fail .InvalidControl }
+        let sender_slot = read_u16_be_m(raw, 6)?
+        let epoch = read_u32_be_m(raw, 8)?
+        let session_salt = [0u8; 16]
+        for i in 0..16 { session_salt[i] = raw[12 + i] }
+        return .SessionSalt { sender_slot, epoch, session_salt }
+    }
+    if tag == 5u8 {
+        if raw.len != 10 { fail .InvalidControl }
+        let epoch = read_u32_be_m(raw, 6)?
+        return .SaltRequest { epoch }
+    }
+    fail .InvalidControl
+}
+
+/// Wrap-safe RFC 1982 serial-number comparison for 32-bit sequence numbers.
+priv fn seq_lt(a: u32, b: u32) -> bool {
+    a != b && b.wrapping_sub(a) < 0x80000000u32
+}
+
+/// Adaptive jitter buffer tuned for `<100 ms` Direct LAN HD vs. `300-1000 ms` I2P relay voice.
+/// Reorders out-of-order datagrams wrap-safely and drops late/duplicate packets without head-of-line blocking.
+pub struct AdaptiveJitterBuffer {
+    pub profile: MediaTransportProfile,
+    pub min_delay_ms: u32,
+    pub max_delay_ms: u32,
+    pub target_delay_ms: u32,
+    pub ewma_jitter_ms: u32,
+    priv last_arrival_ms: Option<u32>,
+    priv last_transit: u32,
+    pub next_playout_seq: u32,
+    pub has_started: bool,
+    pub dropped_late: u64,
+    pub dropped_duplicates: u64,
+    priv slots: Vec<MediaPacket>,
+}
+
+pub fn AdaptiveJitterBuffer.for_profile(profile: MediaTransportProfile) -> AdaptiveJitterBuffer {
+    match profile {
+        .DirectLanHd => AdaptiveJitterBuffer {
+            profile,
+            min_delay_ms: 20,
+            max_delay_ms: 90,
+            target_delay_ms: 30,
+            ewma_jitter_ms: 0,
+            last_arrival_ms: .None,
+            last_transit: 0,
+            next_playout_seq: 0,
+            has_started: false,
+            dropped_late: 0,
+            dropped_duplicates: 0,
+            slots: [],
+        }
+        .I2pRelayVoice => AdaptiveJitterBuffer {
+            profile,
+            min_delay_ms: 200,
+            max_delay_ms: 1000,
+            target_delay_ms: 350,
+            ewma_jitter_ms: 0,
+            last_arrival_ms: .None,
+            last_transit: 0,
+            next_playout_seq: 0,
+            has_started: false,
+            dropped_late: 0,
+            dropped_duplicates: 0,
+            slots: [],
+        }
+    }
+}
+
+pub fn AdaptiveJitterBuffer.buffered_len(jb: AdaptiveJitterBuffer) -> u64 {
+    jb.slots.len()
+}
+
+/// Inserts an incoming datagram at `arrival_ms`, adapting `target_delay_ms` from wrap-safe EWMA jitter.
+/// Drops late or duplicate packets without stalling newer frames.
+pub fn AdaptiveJitterBuffer.push(mut jb: AdaptiveJitterBuffer, move pkt: MediaPacket, arrival_ms: u32) -> bool {
+    if jb.has_started && seq_lt(pkt.seq, jb.next_playout_seq) {
+        jb.dropped_late += 1
+        return false
+    }
+    for i in 0..jb.slots.len() {
+        if jb.slots[i].seq == pkt.seq {
+            jb.dropped_duplicates += 1
+            return false
+        }
+    }
+    // Wrap-safe EWMA inter-arrival jitter estimate in u64 with capped abs_diff (zero overflow traps)
+    let transit: u32 = arrival_ms.wrapping_sub(pkt.timestamp_ms)
+    if jb.last_arrival_ms is .Some(_) {
+        let diff_u32: u32 = transit.wrapping_sub(jb.last_transit)
+        let abs_u32: u32 = if diff_u32 >= 0x80000000u32 { 0u32.wrapping_sub(diff_u32) } else { diff_u32 }
+        let abs_diff: u64 = if abs_u32.to_u64() > 10000u64 { 10000u64 } else { abs_u32.to_u64() }
+        jb.ewma_jitter_ms = ((jb.ewma_jitter_ms.to_u64() * 15u64 + abs_diff) / 16u64).to_u32()
+        let desired: u64 = jb.min_delay_ms.to_u64() + jb.ewma_jitter_ms.to_u64() * 2u64
+        jb.target_delay_ms = if desired < jb.min_delay_ms.to_u64() {
+            jb.min_delay_ms
+        } else if desired > jb.max_delay_ms.to_u64() {
+            jb.max_delay_ms
+        } else {
+            desired.to_u32()
+        }
+    }
+    jb.last_arrival_ms = .Some(arrival_ms)
+    jb.last_transit = transit
+
+    if jb.slots.len() >= MAX_JITTER_PACKETS {
+        // Evict oldest sequence (wrap-safely) to keep buffer bounded
+        let min_idx: u64 = 0
+        for i in 1..jb.slots.len() {
+            if seq_lt(jb.slots[i].seq, jb.slots[min_idx].seq) { min_idx = i }
+        }
+        let next_slots: Vec<MediaPacket> = []
+        for i in 0..jb.slots.len() {
+            if i != min_idx {
+                let s = jb.slots[i]
+                next_slots.push(MediaPacket {
+                    kind: s.kind,
+                    seq: s.seq,
+                    timestamp_ms: s.timestamp_ms,
+                    sframe_payload: s.sframe_payload.clone(),
+                })
+            }
+        }
+        jb.slots = next_slots
+        jb.dropped_late += 1
+    }
+    jb.slots.push(move pkt)
+    true
+}
+
+/// Pops the next packet in wrap-safe sequence order, skipping over lost sequence gaps so a lost
+/// datagram never causes head-of-line blocking for newer media frames.
+pub fn AdaptiveJitterBuffer.pop_next(mut jb: AdaptiveJitterBuffer) -> Option<MediaPacket> {
+    if jb.slots.is_empty() { return .None }
+    let best_idx: u64 = 0
+    for i in 1..jb.slots.len() {
+        if seq_lt(jb.slots[i].seq, jb.slots[best_idx].seq) {
+            best_idx = i
+        }
+    }
+    let chosen = jb.slots[best_idx]
+    let out = MediaPacket {
+        kind: chosen.kind,
+        seq: chosen.seq,
+        timestamp_ms: chosen.timestamp_ms,
+        sframe_payload: chosen.sframe_payload.clone(),
+    }
+    let next_slots: Vec<MediaPacket> = []
+    for i in 0..jb.slots.len() {
+        if i != best_idx {
+            let s = jb.slots[i]
+            next_slots.push(MediaPacket {
+                kind: s.kind,
+                seq: s.seq,
+                timestamp_ms: s.timestamp_ms,
+                sframe_payload: s.sframe_payload.clone(),
+            })
+        }
+    }
+    jb.slots = next_slots
+    jb.has_started = true
+    jb.next_playout_seq = out.seq.wrapping_add(1u32)
+    .Some(out)
+}
+
+/// Sends an encrypted SFrame media packet over `service Transport.send_datagram`.
+/// Enforces that video packets are refused in `I2pRelayVoice` mode (HD video requires explicit `DirectLanHd`).
+pub fn send_media_datagram(
+    profile: MediaTransportProfile,
+    peer: bloodchat.core.PeerAddr,
+    pkt: MediaPacket,
+) needs { bloodchat.core.Transport } fails { MediaError } {
+    if profile == .I2pRelayVoice && pkt.kind == .Video {
+        fail .VideoDisabledInI2pMode
+    }
+    let wire = encode_media_packet(pkt)?
+    bloodchat.core.Transport.send_datagram(peer, wire) catch {
+        _ => fail .TransportFailed
+    }
+}
+
+/// Per-sender codec and mute state so one peer's mute/codec update never overwrites another peer's.
+pub struct PeerMediaState {
+    pub audio_codec: str,
+    pub video_codec: str,
+    pub sample_rate_hz: u32,
+    pub max_bitrate_kbps: u32,
+    pub audio_muted: bool,
+    pub video_muted: bool,
+}
+
+@derive(Copy, std.Eq)
+priv struct PendingEpochSalt {
+    epoch: u32,
+    salt: [u8; 16],
+}
+
+priv fn node_id_key(id: bloodchat.core.NodeId) -> str {
+    let hex = std.bytes.Bytes.with_capacity(64)
+    for i in 0..32 {
+        let b = id.bytes[i]
+        let hi = (b >> 4) & 0x0Fu8
+        let lo = b & 0x0Fu8
+        hex.push_byte(if hi < 10u8 { '0' + hi } else { 'a' + (hi - 10u8) })
+        hex.push_byte(if lo < 10u8 { '0' + lo } else { 'a' + (lo - 10u8) })
+    }
+    hex.to_str() catch { std.Malformed { .. } => "0" }
+}
+
+/// Media extension (`bc/media/1`) managing reliable call-control state and per-sender unreliable
+/// datagram playout. Epoch transitions and slot ownership are driven authoritatively by
+/// `sync_from_group_cipher` (connected directly to `bloodchat.ext_rooms.GroupCipher` and verified
+/// `bloodchat.ext_identity.PublicIdentity` records), never by unauthenticated peer `KeyRotate` hints.
+pub struct MediaExtension {
+    pub profile: MediaTransportProfile,
+    pub active_epoch: u32,
+    pub peer_jitters: Map<u16, AdaptiveJitterBuffer>,
+    pub now_ms: u32,
+    pub control_events: u64,
+    pub rotation_hints: u64,
+    pub last_hint_epoch: u32,
+    pub slot_owners: Map<u16, bloodchat.core.NodeId>,
+    pub peer_salts: Map<u16, [u8; 16]>,
+    priv pending_next_epoch_salts: Map<str, PendingEpochSalt>,
+    pub peer_states: Map<str, PeerMediaState>,
+    priv pending_salt_request_epoch: Option<u32>,
+    priv salt_reply_targets: Vec<bloodchat.core.NodeId>,
+}
+
+pub fn MediaExtension.new(profile: MediaTransportProfile) -> MediaExtension {
+    MediaExtension {
+        profile,
+        active_epoch: 1,
+        peer_jitters: Map.new<u16, AdaptiveJitterBuffer>(),
+        now_ms: 0,
+        control_events: 0,
+        rotation_hints: 0,
+        last_hint_epoch: 0,
+        slot_owners: Map.new<u16, bloodchat.core.NodeId>(),
+        peer_salts: Map.new<u16, [u8; 16]>(),
+        pending_next_epoch_salts: Map.new<str, PendingEpochSalt>(),
+        peer_states: Map.new<str, PeerMediaState>(),
+        pending_salt_request_epoch: .None,
+        salt_reply_targets: [],
+    }
+}
+
+priv fn cmp_pubkey32(a: [u8; 32], b: [u8; 32]) -> i32 {
+    for i in 0..32 {
+        if a[i] < b[i] { return -1 }
+        if a[i] > b[i] { return 1 }
+    }
+    0
+}
+
+/// Returns active members of `cipher` sorted canonically by 32-byte public key so every peer
+/// derives identical `u16` SFrame sender slots for a given epoch regardless of join order.
+priv fn sorted_active_members(cipher: bloodchat.ext_rooms.GroupCipher) -> Vec<[u8; 32]> {
+    let out: Vec<[u8; 32]> = []
+    for i in 0..cipher.active_members.len() {
+        let m = cipher.active_members[i]
+        if cipher.is_active(m) {
+            out.push(m)
+        }
+    }
+    let n = out.len()
+    let i: u64 = 0
+    while i < n {
+        let j = i + 1
+        while j < n {
+            if cmp_pubkey32(out[j], out[i]) < 0 {
+                let tmp = out[i]
+                out[i] = out[j]
+                out[j] = tmp
+            }
+            j += 1
+        }
+        i += 1
+    }
+    out
+}
+
+/// Computes the canonical `u16` SFrame sender slot for `member_pub` in `cipher`'s active epoch.
+/// Returns `.None` if `member_pub` is revoked or not an active member.
+pub fn member_slot_in_group(cipher: bloodchat.ext_rooms.GroupCipher, member_pub: [u8; 32]) -> Option<u16> {
+    if !cipher.is_active(member_pub) { return .None }
+    let members = sorted_active_members(cipher)
+    for i in 0..members.len() {
+        if std.bytes.eq(members[i], member_pub) && i <= 0xFFFFu64 {
+            return .Some(i.to_u16())
+        }
+    }
+    .None
+}
+
+priv fn default_peer_state(profile: MediaTransportProfile) -> PeerMediaState {
+    let (vcodec, kbps) = match profile {
+        .DirectLanHd => ("av1", 2500u32)
+        .I2pRelayVoice => ("none", 16u32)
+    }
+    PeerMediaState {
+        audio_codec: "opus",
+        video_codec: vcodec,
+        sample_rate_hz: 16000,
+        max_bitrate_kbps: kbps,
+        audio_muted: false,
+        video_muted: profile == .I2pRelayVoice,
+    }
+}
+
+/// Returns the current per-sender `PeerMediaState` (or profile defaults if unseen).
+pub fn MediaExtension.peer_state(ext: MediaExtension, peer: bloodchat.core.NodeId) -> PeerMediaState {
+    let k = node_id_key(peer)
+    match try ext.peer_states.get(k) {
+        .Ok(st) => PeerMediaState {
+            audio_codec: st.audio_codec.clone(),
+            video_codec: st.video_codec.clone(),
+            sample_rate_hz: st.sample_rate_hz,
+            max_bitrate_kbps: st.max_bitrate_kbps,
+            audio_muted: st.audio_muted,
+            video_muted: st.video_muted,
+        }
+        .Err(_) => default_peer_state(ext.profile)
+    }
+}
+
+/// Binds a media `sender_slot` to its authenticated `owner` NodeId so no other peer can
+/// overwrite that slot's `SessionSalt`.
+pub fn MediaExtension.register_slot_owner(mut ext: MediaExtension, slot: u16, owner: bloodchat.core.NodeId) {
+    ext.slot_owners.insert(slot, owner)
+}
+
+/// Returns the active `u16` slot owned by `peer`, or `.None` if `peer` is not an active slot owner.
+pub fn MediaExtension.slot_for_peer(ext: MediaExtension, peer: bloodchat.core.NodeId) -> Option<u16> {
+    let slots = ext.slot_owners.keys()
+    for i in 0..slots.len() {
+        let s = slots[i]
+        if (try ext.slot_owners.get(s)) is .Ok(owner) {
+            if std.bytes.eq(owner.bytes, peer.bytes) { return .Some(s) }
+        }
+    }
+    .None
+}
+
+priv fn MediaExtension.is_active_slot_owner(ext: MediaExtension, peer: bloodchat.core.NodeId) -> bool {
+    ext.slot_for_peer(peer) is .Some(_)
+}
+
+/// Returns the number of packets currently buffered in `slot`'s jitter buffer.
+pub fn MediaExtension.jitter_buffered_len(ext: MediaExtension, slot: u16) -> u64 {
+    match try ext.peer_jitters.get(slot) {
+        .Ok(jb) => jb.buffered_len()
+        .Err(_) => 0
+    }
+}
+
+/// Pops the next playout packet from `slot`'s per-sender jitter buffer.
+pub fn MediaExtension.pop_next_for_slot(mut ext: MediaExtension, slot: u16) -> Option<MediaPacket> {
+    let .Ok(jb) = try ext.peer_jitters.get(slot) else { return .None }
+    let popped = jb.pop_next()
+    ext.peer_jitters.insert(slot, jb)
+    popped
+}
+
+/// Takes the pending outbound `SaltRequest` control message queued by `sync_from_group_cipher`, if any.
+pub fn MediaExtension.take_outbound_salt_request(mut ext: MediaExtension) -> Option<MediaControlMessage> {
+    let req = match ext.pending_salt_request_epoch {
+        .Some(ep) => .Some(MediaControlMessage.SaltRequest { epoch: ep })
+        .None => .None
+    }
+    ext.pending_salt_request_epoch = .None
+    req
+}
+
+/// Takes all authenticated peers that requested our current `SessionSalt` via `SaltRequest`.
+pub fn MediaExtension.take_salt_reply_targets(mut ext: MediaExtension) -> Vec<bloodchat.core.NodeId> {
+    std.mem.take(mut ext.salt_reply_targets)
+}
+
+priv fn MediaExtension.promote_pending_salts(mut ext: MediaExtension, new_epoch: u32) {
+    let active_slots = ext.slot_owners.keys()
+    for i in 0..active_slots.len() {
+        let slot = active_slots[i]
+        if (try ext.slot_owners.get(slot)) is .Ok(owner) {
+            let okey = node_id_key(owner)
+            if (try ext.pending_next_epoch_salts.get(okey)) is .Ok(pend) {
+                if pend.epoch == new_epoch {
+                    ext.peer_salts.insert(slot, pend.salt)
+                    let _ = ext.pending_next_epoch_salts.remove(okey)
+                }
+            }
+        }
+    }
+}
+
+/// Verified mapping between a room member's Ed25519 signing key and its real BLAKE2s `NodeId`.
+@derive(Copy)
+pub struct MemberIdentity {
+    pub ed25519_pub: [u8; 32],
+    pub node_id: bloodchat.core.NodeId,
+}
+
+/// Verifies `pub_id.verify_node_id()` before constructing a `MemberIdentity` so a forged
+/// `(ed25519_pub, node_id)` pair can never hijack another member's media slot.
+pub fn MemberIdentity.from_public(
+    pub_id: bloodchat.ext_identity.PublicIdentity,
+) -> MemberIdentity needs { bloodchat.crypto.Crypto } fails { MediaError } {
+    if !pub_id.verify_node_id() {
+        fail .InvalidControl
+    }
+    MemberIdentity {
+        ed25519_pub: pub_id.ed25519_pub,
+        node_id: pub_id.node_id,
+    }
+}
+
+priv fn has_duplicate_ed25519(identities: Vec<MemberIdentity>) -> bool {
+    let n = identities.len()
+    let i: u64 = 0
+    while i < n {
+        let j = i + 1
+        while j < n {
+            if std.bytes.eq(identities[i].ed25519_pub, identities[j].ed25519_pub) {
+                return true
+            }
+            j += 1
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn find_node_id_for_ed25519(
+    identities: Vec<MemberIdentity>,
+    ed25519_pub: [u8; 32],
+) -> Option<bloodchat.core.NodeId> {
+    for i in 0..identities.len() {
+        if std.bytes.eq(identities[i].ed25519_pub, ed25519_pub) {
+            return .Some(identities[i].node_id)
+        }
+    }
+    .None
+}
+
+/// Authoritatively synchronizes `active_epoch` and `slot_owners` directly from the room's
+/// `bloodchat.ext_rooms.GroupCipher` using verified `MemberIdentity` records (from
+/// `bloodchat.ext_identity.PublicIdentity`) to map each member's Ed25519 key to its real
+/// BLAKE2s `NodeId`. Prunes revoked/non-member entries from `peer_states` and `peer_jitters`,
+/// clears stale epoch salts on epoch advance, promotes any early-arrived `pending_next_epoch_salts`,
+/// and queues an outbound `SaltRequest` so newly joined peers whose early salts were missed
+/// immediately re-send their current salt.
+pub fn MediaExtension.sync_from_group_cipher(
+    mut ext: MediaExtension,
+    cipher: bloodchat.ext_rooms.GroupCipher,
+    identities: Vec<MemberIdentity>,
+) -> bool {
+    if cipher.epoch < ext.active_epoch { return false }
+    if has_duplicate_ed25519(identities) { return false }
+    let members = sorted_active_members(cipher)
+    let next_owners = Map.new<u16, bloodchat.core.NodeId>()
+    let active_node_keys = Map.new<str, bool>()
+    for i in 0..members.len() {
+        if i <= 0xFFFFu64 {
+            if find_node_id_for_ed25519(identities, members[i]) is .Some(nid) {
+                next_owners.insert(i.to_u16(), nid)
+                active_node_keys.insert(node_id_key(nid), true)
+            }
+        }
+    }
+    let advanced = cipher.epoch > ext.active_epoch
+    ext.active_epoch = cipher.epoch
+    ext.slot_owners = next_owners
+
+    // Prune peer_states so revoked/non-member entries never linger.
+    let next_states = Map.new<str, PeerMediaState>()
+    let state_keys = ext.peer_states.keys()
+    for i in 0..state_keys.len() {
+        let sk = state_keys[i]
+        if (try active_node_keys.get(sk)) is .Ok(_) {
+            if (try ext.peer_states.get(sk)) is .Ok(st) {
+                next_states.insert(sk.clone(), PeerMediaState {
+                    audio_codec: st.audio_codec.clone(),
+                    video_codec: st.video_codec.clone(),
+                    sample_rate_hz: st.sample_rate_hz,
+                    max_bitrate_kbps: st.max_bitrate_kbps,
+                    audio_muted: st.audio_muted,
+                    video_muted: st.video_muted,
+                })
+            }
+        }
+    }
+    ext.peer_states = next_states
+
+    if advanced {
+        ext.peer_salts = Map.new<u16, [u8; 16]>()
+        ext.peer_jitters = Map.new<u16, AdaptiveJitterBuffer>()
+        ext.salt_reply_targets = []
+        ext.promote_pending_salts(cipher.epoch)
+    } else {
+        // Prune any non-owners from salt_reply_targets so revoked members never stay queued.
+        let kept_targets: Vec<bloodchat.core.NodeId> = []
+        for i in 0..ext.salt_reply_targets.len() {
+            let t = ext.salt_reply_targets[i]
+            if (try active_node_keys.get(node_id_key(t))) is .Ok(_) {
+                kept_targets.push(t)
+            }
+        }
+        ext.salt_reply_targets = kept_targets
+    }
+    ext.pending_salt_request_epoch = .Some(cipher.epoch)
+    true
+}
+
+pub fn MediaExtension.apply_control(mut ext: MediaExtension, sender: bloodchat.core.NodeId, msg: MediaControlMessage) -> bool {
+    let skey = node_id_key(sender)
+    match msg {
+        .CodecNegotiate { audio_codec, video_codec, sample_rate_hz, max_bitrate_kbps } => {
+            if !ext.is_active_slot_owner(sender) { return false }
+            ext.control_events += 1
+            let cur = ext.peer_state(sender)
+            ext.peer_states.insert(skey, PeerMediaState {
+                audio_codec: audio_codec.clone(),
+                video_codec: if ext.profile == .I2pRelayVoice { "none" } else { video_codec.clone() },
+                sample_rate_hz,
+                max_bitrate_kbps,
+                audio_muted: cur.audio_muted,
+                video_muted: cur.video_muted,
+            })
+            true
+        }
+        .SetMute { audio_muted, video_muted } => {
+            if !ext.is_active_slot_owner(sender) { return false }
+            ext.control_events += 1
+            let cur = ext.peer_state(sender)
+            ext.peer_states.insert(skey, PeerMediaState {
+                audio_codec: cur.audio_codec,
+                video_codec: cur.video_codec,
+                sample_rate_hz: cur.sample_rate_hz,
+                max_bitrate_kbps: cur.max_bitrate_kbps,
+                audio_muted,
+                video_muted: if ext.profile == .I2pRelayVoice { true } else { video_muted },
+            })
+            true
+        }
+        .KeyRotate { new_epoch, revoked_slot: _ } => {
+            // Peer KeyRotate messages are advisory hints ONLY: never mutate `active_epoch` or
+            // evict slots here (prevents a malicious peer from breaking the call with u32::MAX).
+            ext.control_events += 1
+            ext.rotation_hints += 1
+            ext.last_hint_epoch = new_epoch
+            true
+        }
+        .SessionSalt { sender_slot, epoch, session_salt } => {
+            if epoch == ext.active_epoch {
+                // Accept active-epoch SessionSalt ONLY from the peer owning `sender_slot`.
+                let .Ok(owner) = try ext.slot_owners.get(sender_slot) else { return false }
+                if !std.bytes.eq(owner.bytes, sender.bytes) { return false }
+                let changed = match try ext.peer_salts.get(sender_slot) {
+                    .Ok(prev) => !std.bytes.eq(prev, session_salt)
+                    .Err(_) => true
+                }
+                ext.control_events += 1
+                ext.peer_salts.insert(sender_slot, session_salt)
+                // Reset this sender's jitter buffer when their salt changes so a rejoining
+                // sender restarting at seq=0 is never silenced by their old next_playout_seq.
+                if changed {
+                    let _ = ext.peer_jitters.remove(sender_slot)
+                }
+                return true
+            }
+            // Buffer an early-arriving salt for the immediate next epoch (active_epoch + 1)
+            // from any currently active call participant (keyed by authenticated sender NodeId
+            // so it promotes cleanly even if canonical slot indices shift on rotation).
+            if ext.active_epoch < 0xFFFFFFFFu32 && epoch == ext.active_epoch + 1 {
+                if !ext.is_active_slot_owner(sender) { return false }
+                ext.control_events += 1
+                ext.pending_next_epoch_salts.insert(skey, PendingEpochSalt { epoch, salt: session_salt })
+                return true
+            }
+            false
+        }
+        .SaltRequest { epoch } => {
+            // Answer SaltRequest ONLY for active slot owners requesting the current epoch,
+            // keeping at most one pending reply entry per peer.
+            if !ext.is_active_slot_owner(sender) || epoch != ext.active_epoch { return false }
+            ext.control_events += 1
+            let already_queued = for i in 0..ext.salt_reply_targets.len() {
+                if std.bytes.eq(ext.salt_reply_targets[i].bytes, sender.bytes) {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !already_queued {
+                ext.salt_reply_targets.push(sender)
+            }
+            true
+        }
+    }
+}
+
+impl bloodchat.core.Extension for MediaExtension {
+    fn protocol_id(_ext: Self) -> str { PROTOCOL_ID }
+    fn on_peer_connected(mut _ext: Self, _peer: bloodchat.core.NodeId) {}
+    fn on_stream_open(mut _ext: Self, _peer: bloodchat.core.NodeId, _stream_id: bloodchat.core.StreamId) {}
+
+    fn on_stream_data(mut ext: Self, peer: bloodchat.core.NodeId, _stream_id: bloodchat.core.StreamId, data: [u8]) {
+        if (try decode_control(data)) is .Ok(msg) {
+            let _ = ext.apply_control(peer, msg)
+        }
+    }
+
+    fn on_datagram(mut ext: Self, peer: bloodchat.core.NodeId, data: [u8]) {
+        // Drop datagrams from peers that do not own an active slot.
+        let .Some(sender_slot) = ext.slot_for_peer(peer) else { return }
+        let .Ok(pkt) = try decode_media_packet(data) else { return }
+        // Verify SFrame header KID belongs to `sender_slot` in `active_epoch` before buffering!
+        let .Ok((hdr, _)) = try decode_sframe_header(pkt.sframe_payload) else { return }
+        if kid_epoch(hdr.kid) != ext.active_epoch || kid_slot(hdr.kid) != sender_slot {
+            return
+        }
+        let jb = match try ext.peer_jitters.get(sender_slot) {
+            .Ok(existing) => existing
+            .Err(_) => AdaptiveJitterBuffer.for_profile(ext.profile)
+        }
+        let _ = jb.push(move pkt, ext.now_ms)
+        ext.peer_jitters.insert(sender_slot, jb)
+    }
+
+    fn on_tick(mut ext: Self, now_ns: u64) {
+        ext.now_ms = ((now_ns / 1000000) & 0xFFFFFFFFu64).to_u32()
+    }
+}

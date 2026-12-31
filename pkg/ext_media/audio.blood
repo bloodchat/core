@@ -1,0 +1,137 @@
+namespace bloodchat.ext_media;
+
+/// Default voice frame duration (20 ms at 16 kHz = 320 mono samples = 640 PCM16 bytes).
+pub const VOICE_SAMPLE_RATE_HZ: u32 = 16000;
+pub const VOICE_FRAME_MS: u32 = 20;
+pub const VOICE_FRAME_SAMPLES: u64 = 320;
+
+/// Zero-warm-allocation audio DSP pipeline adapter built on Blood's `pkg/audio`:
+/// - `audio.LiveVadEndpoint` (Silero-compatible VAD hysteresis/endpointing)
+/// - `audio.MonoResampler` (resamples hardware capture rate -> target voice rate into pre-allocated scratch)
+/// - `audio.Ring` (fixed-capacity PCM ring buffer draining directly into pre-allocated frame scratch)
+///
+/// All buffers are allocated once in `AudioDspPipeline.new`; steady-state `ingest_and_extract_frame`
+/// performs zero heap allocations.
+pub struct AudioDspPipeline {
+    pub input_sr: u32,
+    pub output_sr: u32,
+    pub frame_samples: u64,
+    pub vad: audio.LiveVadEndpoint,
+    pub resampler: audio.MonoResampler,
+    pub ring: audio.Ring,
+    pub speech_active: bool,
+    pub frames_emitted: u64,
+    pub frames_suppressed_silence: u64,
+    priv resample_scratch: Vec<f32>,
+    priv frame_scratch: Vec<f32>,
+    pub pcm16_scratch: Vec<u8>,
+}
+
+/// Constructs an `AudioDspPipeline` with all DSP scratch buffers pre-allocated upfront.
+pub fn AudioDspPipeline.new(input_sr: u32, output_sr: u32, frame_ms: u32) -> AudioDspPipeline {
+    let vp = audio.VadParams.silero_default()
+    let vad = audio.LiveVadEndpoint.new(vp.threshold, vp.neg_threshold, frame_ms)
+    let resampler = audio.MonoResampler.new(input_sr, output_sr)
+    let frame_samples = (output_sr.to_u64() * frame_ms.to_u64()) / 1000
+    let safe_frame_samples = if frame_samples == 0 { VOICE_FRAME_SAMPLES } else { frame_samples }
+    let ring = audio.Ring.new(safe_frame_samples * 8)
+
+    let resample_scratch: Vec<f32> = []
+    let scratch_cap = safe_frame_samples * 4
+    let i: u64 = 0
+    while i < scratch_cap {
+        resample_scratch.push(0.0f32)
+        i += 1
+    }
+
+    let frame_scratch: Vec<f32> = []
+    let j: u64 = 0
+    while j < safe_frame_samples {
+        frame_scratch.push(0.0f32)
+        j += 1
+    }
+
+    let pcm16_scratch: Vec<u8> = []
+    let k: u64 = 0
+    while k < safe_frame_samples * 2 {
+        pcm16_scratch.push(0u8)
+        k += 1
+    }
+
+    AudioDspPipeline {
+        input_sr,
+        output_sr,
+        frame_samples: safe_frame_samples,
+        vad,
+        resampler,
+        ring,
+        speech_active: false,
+        frames_emitted: 0,
+        frames_suppressed_silence: 0,
+        resample_scratch,
+        frame_scratch,
+        pcm16_scratch,
+    }
+}
+
+priv fn f32_to_pcm16(sample: f32) -> i16 {
+    let clamped = audio.clamp_f32(sample, -1.0f32, 1.0f32)
+    (clamped * 32767.0f32).to_i32().to_i16()
+}
+
+/// Steady-state zero-allocation DSP step:
+/// 1. Resamples `input_pcm` into pre-allocated `resample_scratch` via `audio.MonoResampler`.
+/// 2. Pushes resampled samples into `audio.Ring`.
+/// 3. Steps `audio.LiveVadEndpoint` with `speech_prob`.
+/// 4. If a full frame is buffered, drains into `frame_scratch`; when speech is active,
+///    encodes PCM16 little-endian into `pcm16_scratch` and returns `.Some(byte_len)`.
+///    When silent, suppresses transmission (DTX) and returns `.None`.
+pub fn AudioDspPipeline.ingest_and_extract_frame(
+    mut pipe: AudioDspPipeline,
+    input_pcm: [f32],
+    speech_prob: f32,
+) -> Option<u64> {
+    let counts = pipe.resampler.process(input_pcm, mut pipe.resample_scratch)
+    if counts.written > 0 {
+        let _ = pipe.ring.push_bounded(pipe.resample_scratch[0..counts.written])
+    }
+    let vad_state = pipe.vad.step(speech_prob)
+    // LiveVadEndpoint.step returns non-zero when speech is active / ongoing
+    pipe.speech_active = vad_state != 0u32 || !pipe.vad.tail_settled(120)
+
+    if pipe.ring.len() < pipe.frame_samples {
+        return .None
+    }
+    let drained = pipe.ring.drain_into(mut pipe.frame_scratch)
+    if drained < pipe.frame_samples {
+        return .None
+    }
+    if !pipe.speech_active {
+        pipe.frames_suppressed_silence += 1
+        return .None
+    }
+    let i: u64 = 0
+    while i < pipe.frame_samples {
+        let s = f32_to_pcm16(pipe.frame_scratch[i])
+        let u = s.to_u16()
+        pipe.pcm16_scratch[i * 2] = (u & 0xFFu16).to_u8()
+        pipe.pcm16_scratch[i * 2 + 1] = ((u >> 8) & 0xFFu16).to_u8()
+        i += 1
+    }
+    pipe.frames_emitted += 1
+    .Some(pipe.frame_samples * 2)
+}
+
+/// Feeds one voice-active PCM16 frame from the DSP pipeline directly into `SFrameSession.seal`.
+pub fn AudioDspPipeline.seal_next_audio_frame(
+    mut pipe: AudioDspPipeline,
+    mut sframe: SFrameSession,
+    input_pcm: [f32],
+    speech_prob: f32,
+) -> Option<Vec<u8>> needs { bloodchat.crypto.Crypto } fails { SFrameError } {
+    let .Some(nbytes) = pipe.ingest_and_extract_frame(input_pcm, speech_prob) else {
+        return .None
+    }
+    let sealed = sframe.seal(pipe.pcm16_scratch[0..nbytes], "audio/pcm16")?
+    .Some(sealed)
+}

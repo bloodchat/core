@@ -1,4 +1,12 @@
 Package {
     name: "bloodchat.ext_media"
     caps: []
+    test_caps: [.Random]
+    deps: [
+        Dep { name: "bloodchat.core", allow_ffi: true }
+        Dep { name: "bloodchat.crypto", allow_ffi: true }
+        Dep { name: "bloodchat.ext_identity", allow_ffi: true }
+        Dep { name: "bloodchat.ext_rooms", allow_ffi: true }
+        Dep { name: "audio", source: .Blood }
+    ]
 }

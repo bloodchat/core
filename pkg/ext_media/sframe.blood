@@ -1,0 +1,559 @@
+namespace bloodchat.ext_media;
+
+pub const SFRAME_MAX_HEADER_LEN: u64 = 17;
+pub const SFRAME_MAX_FRAME_LEN: u64 = 262144;
+pub const SFRAME_AEAD_TAG_LEN: u64 = 16;
+pub const SFRAME_MAX_RETIRED_SALTS: u64 = 256;
+
+@derive(Copy, std.Eq)
+pub enum SFrameError {
+    InvalidHeader,
+    InvalidFrame,
+    UnknownKeyId,
+    RevokedEpoch,
+    ReplayDetected,
+    AuthFailed,
+    TooLarge,
+    CryptoFailed,
+}
+
+/// RFC 9605 Section 4.3 SFrame header (`KID` and `CTR`).
+@derive(Copy, std.Eq)
+pub struct SFrameHeader {
+    pub kid: u64,
+    pub ctr: u64,
+}
+
+priv fn min_be_len(v: u64) -> u8 {
+    if v <= 0xFFu64 { return 1u8 }
+    if v <= 0xFFFFu64 { return 2u8 }
+    if v <= 0xFFFFFFu64 { return 3u8 }
+    if v <= 0xFFFFFFFFu64 { return 4u8 }
+    if v <= 0xFFFFFFFFFFu64 { return 5u8 }
+    if v <= 0xFFFFFFFFFFFFu64 { return 6u8 }
+    if v <= 0xFFFFFFFFFFFFFFu64 { return 7u8 }
+    8u8
+}
+
+priv fn push_be_n(mut out: std.bytes.Bytes, v: u64, n: u8) {
+    let i = n
+    while i > 0u8 {
+        i -= 1u8
+        let shift = (i.to_u64()) * 8
+        out.push_byte(((v >> shift) & 0xFFu64).to_u8())
+    }
+}
+
+priv fn read_be_n(raw: [u8], pos: u64, n: u8) -> u64 fails { SFrameError } {
+    let n64 = n.to_u64()
+    if n == 0u8 || n > 8u8 || pos + n64 > raw.len { fail .InvalidHeader }
+    let v: u64 = 0
+    for i in 0..n64 {
+        v = (v << 8) | raw[pos + i].to_u64()
+    }
+    v
+}
+
+/// Encodes an `SFrameHeader` per RFC 9605 Section 4.3 (`X | K | S | C` config byte + minimal BE `KID`/`CTR`).
+pub fn encode_sframe_header(h: SFrameHeader) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(SFRAME_MAX_HEADER_LEN)
+    let x_bit: u8 = if h.kid > 7u64 { 0x80u8 } else { 0u8 }
+    let k_len: u8 = if h.kid > 7u64 { min_be_len(h.kid) } else { 0u8 }
+    let k_field: u8 = if h.kid > 7u64 { (k_len - 1u8) << 4 } else { (h.kid.to_u8() & 0x07u8) << 4 }
+
+    let s_bit: u8 = if h.ctr > 7u64 { 0x08u8 } else { 0u8 }
+    let c_len: u8 = if h.ctr > 7u64 { min_be_len(h.ctr) } else { 0u8 }
+    let c_field: u8 = if h.ctr > 7u64 { c_len - 1u8 } else { h.ctr.to_u8() & 0x07u8 }
+
+    out.push_byte(x_bit | k_field | s_bit | c_field)
+    if k_len > 0u8 { push_be_n(mut out, h.kid, k_len) }
+    if c_len > 0u8 { push_be_n(mut out, h.ctr, c_len) }
+    out.into_vec()
+}
+
+/// Decodes an RFC 9605 Section 4.3 `SFrameHeader` from the start of `raw`, returning `(header, header_len)`.
+pub fn decode_sframe_header(raw: [u8]) -> (SFrameHeader, u64) fails { SFrameError } {
+    if raw.len == 0 { fail .InvalidHeader }
+    let cfg = raw[0]
+    let x = (cfg & 0x80u8) != 0u8
+    let k = (cfg >> 4) & 0x07u8
+    let s = (cfg & 0x08u8) != 0u8
+    let c = cfg & 0x07u8
+
+    let pos: u64 = 1
+    let kid = if x {
+        let klen = k + 1u8
+        let v = read_be_n(raw, pos, klen)?
+        pos += klen.to_u64()
+        v
+    } else {
+        k.to_u64()
+    }
+    let ctr = if s {
+        let clen = c + 1u8
+        let v = read_be_n(raw, pos, clen)?
+        pos += clen.to_u64()
+        v
+    } else {
+        c.to_u64()
+    }
+    (SFrameHeader { kid, ctr }, pos)
+}
+
+/// Computes the 12-byte RFC 9605 Section 4.4.3 nonce: `salt XOR big_endian_12(ctr)`.
+pub fn sframe_nonce(salt: [u8; 12], ctr: u64) -> [u8; 12] {
+    let nonce = salt
+    nonce[4] = nonce[4] ^ ((ctr >> 56) & 0xFFu64).to_u8()
+    nonce[5] = nonce[5] ^ ((ctr >> 48) & 0xFFu64).to_u8()
+    nonce[6] = nonce[6] ^ ((ctr >> 40) & 0xFFu64).to_u8()
+    nonce[7] = nonce[7] ^ ((ctr >> 32) & 0xFFu64).to_u8()
+    nonce[8] = nonce[8] ^ ((ctr >> 24) & 0xFFu64).to_u8()
+    nonce[9] = nonce[9] ^ ((ctr >> 16) & 0xFFu64).to_u8()
+    nonce[10] = nonce[10] ^ ((ctr >> 8) & 0xFFu64).to_u8()
+    nonce[11] = nonce[11] ^ (ctr & 0xFFu64).to_u8()
+    nonce
+}
+
+priv fn push_u32_be_s(mut out: std.bytes.Bytes, v: u32) {
+    out.push_byte(((v >> 24) & 0xFFu32).to_u8())
+    out.push_byte(((v >> 16) & 0xFFu32).to_u8())
+    out.push_byte(((v >> 8) & 0xFFu32).to_u8())
+    out.push_byte((v & 0xFFu32).to_u8())
+}
+
+priv fn push_u64_be_s(mut out: std.bytes.Bytes, v: u64) {
+    out.push_byte(((v >> 56) & 0xFFu64).to_u8())
+    out.push_byte(((v >> 48) & 0xFFu64).to_u8())
+    out.push_byte(((v >> 40) & 0xFFu64).to_u8())
+    out.push_byte(((v >> 32) & 0xFFu64).to_u8())
+    out.push_byte(((v >> 24) & 0xFFu64).to_u8())
+    out.push_byte(((v >> 16) & 0xFFu64).to_u8())
+    out.push_byte(((v >> 8) & 0xFFu64).to_u8())
+    out.push_byte((v & 0xFFu64).to_u8())
+}
+
+/// Linear RFC 9605 media key + 12-byte salt derived from a PQ room `GroupCipher` epoch.
+/// Enforces explicit wiping via `SFrameKey.wipe(move k)`.
+pub linear struct SFrameKey {
+    pub kid: u64,
+    pub epoch: u32,
+    pub session_salt: [u8; 16],
+    priv aead_key: bloodchat.crypto.SecretKey,
+    priv salt: Vec<u8>,
+    priv next_ctr: u64,
+}
+
+pub fn SFrameKey.current_ctr(k: SFrameKey) -> u64 {
+    k.next_ctr
+}
+
+/// Encodes `(epoch, sender_slot)` into an RFC 9605 `KID`: `(epoch << 16) | sender_slot`.
+pub fn make_sframe_kid(epoch: u32, sender_slot: u16) -> u64 {
+    (epoch.to_u64() << 16) | sender_slot.to_u64()
+}
+
+/// Extracts the room epoch from a BloodChat SFrame `KID`.
+pub fn kid_epoch(kid: u64) -> u32 {
+    (kid >> 16).to_u32()
+}
+
+/// Extracts the 16-bit sender slot from a BloodChat SFrame `KID`.
+pub fn kid_slot(kid: u64) -> u16 {
+    (kid & 0xFFFFu64).to_u16()
+}
+
+/// Derives an RFC 9605 `SFrameKey` from the room's PQ `GroupCipher` epoch secret AND a fresh
+/// per-session 16-byte `session_salt` via `service Crypto`, preventing key/nonce reuse if a
+/// sender rejoins or restarts within the same room epoch.
+pub fn SFrameKey.derive_from_group(
+    room_id: str,
+    epoch: u32,
+    sender_slot: u16,
+    group_epoch_secret: [u8; 32],
+    session_salt: [u8; 16],
+) -> SFrameKey needs { bloodchat.crypto.Crypto } {
+    let kid = make_sframe_kid(epoch, sender_slot)
+
+    let key_info = std.bytes.Bytes.new()
+    key_info.push_str("SFrame 1.0 Secret key ")
+    key_info.push_str(room_id)
+    push_u32_be_s(mut key_info, epoch)
+    push_u64_be_s(mut key_info, kid)
+    key_info.push_bytes(session_salt)
+    let aead_key = bloodchat.crypto.Crypto.hkdf("bloodchat-sframe-v1", group_epoch_secret, key_info.view_of())
+
+    let salt_info = std.bytes.Bytes.new()
+    salt_info.push_str("SFrame 1.0 Secret salt ")
+    salt_info.push_str(room_id)
+    push_u32_be_s(mut salt_info, epoch)
+    push_u64_be_s(mut salt_info, kid)
+    salt_info.push_bytes(session_salt)
+    let salt_digest = bloodchat.crypto.Crypto.blake2s(salt_info.view_of())
+    let salt_mix = std.bytes.Bytes.new()
+    salt_mix.push_bytes(salt_digest)
+    salt_mix.push_bytes(group_epoch_secret)
+    salt_mix.push_bytes(session_salt)
+    let salt_mix_vec = salt_mix.into_vec()
+    let salt_hash = bloodchat.crypto.Crypto.blake2s(salt_mix_vec)
+    salt_mix_vec.zeroize()
+    let salt: Vec<u8> = []
+    for i in 0..12 { salt.push(salt_hash[i]) }
+
+    SFrameKey {
+        kid,
+        epoch,
+        session_salt,
+        aead_key,
+        salt,
+        next_ctr: 0,
+    }
+}
+
+pub fn SFrameKey.wipe(move k: SFrameKey) {
+    let SFrameKey { kid: _, epoch: _, session_salt: _, aead_key, salt, next_ctr: _ } = k
+    salt.zeroize()
+    bloodchat.crypto.SecretKey.wipe(move aead_key)
+}
+
+priv fn build_sframe_aad(header_bytes: [u8], metadata: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(header_bytes.len + metadata.len)
+    out.push_bytes(header_bytes)
+    out.push_bytes(metadata)
+    out.into_vec()
+}
+
+/// Seals one media frame per RFC 9605 (`header || AEAD_ciphertext`), binding `header || metadata` as AAD.
+pub fn SFrameKey.seal_frame(
+    mut k: SFrameKey,
+    plaintext: [u8],
+    metadata: [u8],
+) -> Vec<u8> needs { bloodchat.crypto.Crypto } fails { SFrameError } {
+    if plaintext.len > SFRAME_MAX_FRAME_LEN { fail .TooLarge }
+    let ctr = k.next_ctr
+    let hdr_bytes = encode_sframe_header(SFrameHeader { kid: k.kid, ctr })
+    let salt_arr = [0u8; 12]
+    for i in 0..12 { salt_arr[i] = k.salt[i] }
+    let nonce = sframe_nonce(salt_arr, ctr)
+    let aad = build_sframe_aad(hdr_bytes, metadata)
+    let ct = bloodchat.crypto.Crypto.aead_seal(k.aead_key, nonce, aad, plaintext) catch {
+        _ => fail .CryptoFailed
+    }
+    k.next_ctr += 1
+
+    let out = std.bytes.Bytes.with_capacity(hdr_bytes.len() + ct.len())
+    out.push_bytes(hdr_bytes)
+    out.push_bytes(ct)
+    out.into_vec()
+}
+
+/// Opens and authenticates one RFC 9605 SFrame, checking KID match and AEAD tag over `header || metadata`.
+pub fn SFrameKey.open_frame(
+    k: SFrameKey,
+    frame: [u8],
+    metadata: [u8],
+) -> (SFrameHeader, Vec<u8>) needs { bloodchat.crypto.Crypto } fails { SFrameError } {
+    if frame.len > SFRAME_MAX_FRAME_LEN + SFRAME_MAX_HEADER_LEN + SFRAME_AEAD_TAG_LEN {
+        fail .TooLarge
+    }
+    let (hdr, hlen) = decode_sframe_header(frame)?
+    if hdr.kid != k.kid { fail .UnknownKeyId }
+    if frame.len < hlen + SFRAME_AEAD_TAG_LEN { fail .InvalidFrame }
+
+    let salt_arr = [0u8; 12]
+    for i in 0..12 { salt_arr[i] = k.salt[i] }
+    let nonce = sframe_nonce(salt_arr, hdr.ctr)
+    let aad = build_sframe_aad(frame[0..hlen], metadata)
+    let plain = bloodchat.crypto.Crypto.aead_open(k.aead_key, nonce, aad, frame[hlen..frame.len]) catch {
+        _ => fail .AuthFailed
+    }
+    (hdr, plain)
+}
+
+/// 64-frame sliding replay window allowing out-of-order datagram decryption (accepting each
+/// late counter within 64 frames of the highest seen counter at most once).
+@derive(Copy, std.Eq)
+priv struct SFrameReplayWindow {
+    initialized: bool,
+    highest: u64,
+    mask: u64,
+}
+
+priv fn replay_window_check(w: SFrameReplayWindow, ctr: u64) -> bool {
+    if !w.initialized { return true }
+    if ctr > w.highest { return true }
+    let diff = w.highest - ctr
+    if diff >= 64u64 { return false }
+    (w.mask & (1u64 << diff)) == 0u64
+}
+
+priv fn replay_window_record(w: SFrameReplayWindow, ctr: u64) -> SFrameReplayWindow {
+    if !w.initialized {
+        return SFrameReplayWindow { initialized: true, highest: ctr, mask: 1u64 }
+    }
+    if ctr > w.highest {
+        let shift = ctr - w.highest
+        let next_mask = if shift >= 64u64 { 1u64 } else { (w.mask << shift) | 1u64 }
+        return SFrameReplayWindow { initialized: true, highest: ctr, mask: next_mask }
+    }
+    let diff = w.highest - ctr
+    if diff < 64u64 {
+        return SFrameReplayWindow { initialized: true, highest: w.highest, mask: w.mask | (1u64 << diff) }
+    }
+    w
+}
+
+priv fn fresh_session_salt() -> [u8; 16] needs { bloodchat.crypto.Crypto } fails { SFrameError } {
+    let rnd = bloodchat.crypto.Crypto.random_bytes(16) catch { _ => fail .CryptoFailed }
+    if rnd.len() != 16 { fail .CryptoFailed }
+    let out = [0u8; 16]
+    for i in 0..16 { out[i] = rnd[i] }
+    out
+}
+
+priv fn hex_nibble_sf(v: u8) -> u8 {
+    if v < 10u8 { '0' + v } else { 'a' + (v - 10u8) }
+}
+
+priv fn kid_salt_key(kid: u64, salt: [u8; 16]) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_u64_be(kid)
+    out.push_bytes(salt)
+    let raw = out.view_of()
+    let hex = std.bytes.Bytes.with_capacity(raw.len * 2)
+    for i in 0..raw.len {
+        let b = raw[i]
+        hex.push_byte(hex_nibble_sf((b >> 4) & 0x0Fu8))
+        hex.push_byte(hex_nibble_sf(b & 0x0Fu8))
+    }
+    hex.to_str() catch { std.Malformed { .. } => "0" }
+}
+
+/// Epoch-aware SFrame receiver/sender session tied to a room's PQ `GroupCipher` epoch.
+/// Generates a fresh 16-byte `local_session_salt` per session/rotation to prevent nonce reuse
+/// across restarts or rejoins in the same epoch, rejects revoked epochs, tracks retired salts
+/// so replaced sessions can never be replayed, and uses a per-(KID, salt) 64-frame sliding
+/// replay window so out-of-order datagrams and immediate rejoins both work cleanly.
+pub linear struct SFrameSession {
+    pub room_id: str,
+    pub active_epoch: u32,
+    pub sender_slot: u16,
+    pub local_session_salt: [u8; 16],
+    priv local_key: SFrameKey,
+    priv revoked_epochs: Vec<u32>,
+    priv active_salt_by_kid: Map<u64, [u8; 16]>,
+    priv retired_salts: Map<str, bool>,
+    priv retired_salt_counts: Map<u64, u64>,
+    priv replay_by_kid: Map<u64, SFrameReplayWindow>,
+}
+
+pub fn SFrameSession.new(
+    room_id: str,
+    epoch: u32,
+    sender_slot: u16,
+    group_epoch_secret: [u8; 32],
+) -> SFrameSession needs { bloodchat.crypto.Crypto } fails { SFrameError } {
+    let local_session_salt = fresh_session_salt()?
+    let local_key = SFrameKey.derive_from_group(room_id, epoch, sender_slot, group_epoch_secret, local_session_salt)
+    SFrameSession {
+        room_id: room_id.clone(),
+        active_epoch: epoch,
+        sender_slot,
+        local_session_salt,
+        local_key,
+        revoked_epochs: [],
+        active_salt_by_kid: Map.new<u64, [u8; 16]>(),
+        retired_salts: Map.new<str, bool>(),
+        retired_salt_counts: Map.new<u64, u64>(),
+        replay_by_kid: Map.new<u64, SFrameReplayWindow>(),
+    }
+}
+
+pub fn SFrameSession.is_epoch_revoked(sess: SFrameSession, epoch: u32) -> bool {
+    for i in 0..sess.revoked_epochs.len() {
+        if sess.revoked_epochs[i] == epoch { return true }
+    }
+    false
+}
+
+/// Encrypts a local media frame under the session's active epoch key.
+pub fn SFrameSession.seal(
+    mut sess: SFrameSession,
+    plaintext: [u8],
+    metadata: [u8],
+) -> Vec<u8> needs { bloodchat.crypto.Crypto } fails { SFrameError } {
+    sess.local_key.seal_frame(plaintext, metadata)?
+}
+
+/// Opens a remote peer's media frame using the peer's per-session `peer_session_salt`
+/// (exchanged on the reliable call-control stream), rejecting revoked epochs, replayed counters,
+/// and bad AEAD tags while accepting out-of-order datagrams within the 64-frame sliding window.
+pub fn SFrameSession.open_from_peer(
+    mut sess: SFrameSession,
+    peer_slot: u16,
+    group_epoch_secret: [u8; 32],
+    peer_session_salt: [u8; 16],
+    frame: [u8],
+    metadata: [u8],
+) -> (SFrameHeader, Vec<u8>) needs { bloodchat.crypto.Crypto } fails { SFrameError } {
+    let (hdr, _hlen) = decode_sframe_header(frame)?
+    let frame_epoch = kid_epoch(hdr.kid)
+    if sess.is_epoch_revoked(frame_epoch) || frame_epoch < sess.active_epoch {
+        fail .RevokedEpoch
+    }
+    let expected_kid = make_sframe_kid(sess.active_epoch, peer_slot)
+    if hdr.kid != expected_kid { fail .UnknownKeyId }
+
+    // Reject any salt that was previously retired by a newer session for this KID.
+    let incoming_salt_key = kid_salt_key(hdr.kid, peer_session_salt)
+    if (try sess.retired_salts.get(incoming_salt_key)) is .Ok(_) {
+        fail .ReplayDetected
+    }
+
+    // Determine whether this is the current active salt or a fresh rejoin salt.
+    let prev_salt_opt: Option<[u8; 16]> = match try sess.active_salt_by_kid.get(hdr.kid) {
+        .Ok(s) => .Some(s)
+        .Err(_) => .None
+    }
+    let salt_changed = match prev_salt_opt {
+        .Some(prev) => !std.bytes.eq(prev, peer_session_salt)
+        .None => false
+    }
+
+    let win = if salt_changed {
+        SFrameReplayWindow { initialized: false, highest: 0, mask: 0 }
+    } else {
+        match try sess.replay_by_kid.get(hdr.kid) {
+            .Ok(w) => w
+            .Err(_) => SFrameReplayWindow { initialized: false, highest: 0, mask: 0 }
+        }
+    }
+    if !replay_window_check(win, hdr.ctr) {
+        fail .ReplayDetected
+    }
+
+    let retired_for_kid: u64 = match try sess.retired_salt_counts.get(hdr.kid) {
+        .Ok(c) => c
+        .Err(_) => 0
+    }
+    if salt_changed && prev_salt_opt is .Some(_) && retired_for_kid >= SFRAME_MAX_RETIRED_SALTS {
+        fail .TooLarge
+    }
+
+    let peer_key = SFrameKey.derive_from_group(
+        sess.room_id,
+        sess.active_epoch,
+        peer_slot,
+        group_epoch_secret,
+        peer_session_salt,
+    )
+    defer SFrameKey.wipe(move peer_key)
+
+    let (verified_hdr, plain) = peer_key.open_frame(frame, metadata)?
+    // Update salt state and replay window ONLY AFTER AEAD authentication succeeds.
+    if salt_changed {
+        if prev_salt_opt is .Some(old_salt) {
+            sess.retired_salts.insert(kid_salt_key(verified_hdr.kid, old_salt), true)
+            sess.retired_salt_counts.insert(verified_hdr.kid, retired_for_kid + 1)
+        }
+    }
+    sess.active_salt_by_kid.insert(verified_hdr.kid, peer_session_salt)
+    sess.replay_by_kid.insert(verified_hdr.kid, replay_window_record(win, verified_hdr.ctr))
+    (verified_hdr, plain)
+}
+
+/// Creates an `SFrameSession` directly from a room's `bloodchat.ext_rooms.GroupCipher`,
+/// deriving the canonical `sender_slot` from `cipher.active_members` and refusing revoked members.
+pub fn SFrameSession.from_group_cipher(
+    cipher: bloodchat.ext_rooms.GroupCipher,
+    group_epoch_secret: [u8; 32],
+) -> SFrameSession needs { bloodchat.crypto.Crypto } fails { SFrameError } {
+    let .Some(slot) = member_slot_in_group(cipher, cipher.local_pub) else {
+        fail .RevokedEpoch
+    }
+    SFrameSession.new(cipher.room_id, cipher.epoch, slot, group_epoch_secret)?
+}
+
+/// Rotates an `SFrameSession` directly from an updated `bloodchat.ext_rooms.GroupCipher` after
+/// a room join or revocation, wiping the old epoch key, generating a fresh `local_session_salt`,
+/// and adopting the member's canonical slot in the new epoch.
+pub fn SFrameSession.rotate_from_group_cipher(
+    move sess: SFrameSession,
+    cipher: bloodchat.ext_rooms.GroupCipher,
+    new_group_epoch_secret: [u8; 32],
+) -> SFrameSession needs { bloodchat.crypto.Crypto } fails { SFrameError } {
+    if cipher.room_id != sess.room_id || cipher.epoch <= sess.active_epoch {
+        SFrameSession.wipe(move sess)
+        fail .RevokedEpoch
+    }
+    let .Some(new_slot) = member_slot_in_group(cipher, cipher.local_pub) else {
+        SFrameSession.wipe(move sess)
+        fail .RevokedEpoch
+    }
+    let SFrameSession {
+        room_id,
+        active_epoch,
+        sender_slot: _,
+        local_session_salt: _,
+        local_key,
+        revoked_epochs,
+        active_salt_by_kid: _,
+        retired_salts: _,
+        retired_salt_counts: _,
+        replay_by_kid: _,
+    } = sess
+    SFrameKey.wipe(move local_key)
+    let next_salt = fresh_session_salt()?
+    let next_revoked = revoked_epochs.clone()
+    next_revoked.push(active_epoch)
+    let next_key = SFrameKey.derive_from_group(room_id, cipher.epoch, new_slot, new_group_epoch_secret, next_salt)
+    SFrameSession {
+        room_id,
+        active_epoch: cipher.epoch,
+        sender_slot: new_slot,
+        local_session_salt: next_salt,
+        local_key: next_key,
+        revoked_epochs: next_revoked,
+        active_salt_by_kid: Map.new<u64, [u8; 16]>(),
+        retired_salts: Map.new<str, bool>(),
+        retired_salt_counts: Map.new<u64, u64>(),
+        replay_by_kid: Map.new<u64, SFrameReplayWindow>(),
+    }
+}
+
+pub fn SFrameSession.wipe(move sess: SFrameSession) {
+    let SFrameSession {
+        room_id: _,
+        active_epoch: _,
+        sender_slot: _,
+        local_session_salt: _,
+        local_key,
+        revoked_epochs: _,
+        active_salt_by_kid: _,
+        retired_salts: _,
+        retired_salt_counts: _,
+        replay_by_kid: _,
+    } = sess
+    SFrameKey.wipe(move local_key)
+}
+
+test "SFrameKey binds session_salt directly into the AEAD encryption key independently of the nonce" {
+    provide {
+        std.sys.Random.Live,
+        bloodchat.crypto.Crypto.PureBlood,
+    } {
+        let sec = [0x44u8; 32]
+        let salt_a = [0x11u8; 16]
+        let salt_b = [0x22u8; 16]
+        let ka = SFrameKey.derive_from_group("salt-key-room", 1, 1, sec, salt_a)
+        defer SFrameKey.wipe(move ka)
+        let kb = SFrameKey.derive_from_group("salt-key-room", 1, 1, sec, salt_b)
+        defer SFrameKey.wipe(move kb)
+
+        // Compare ka.aead_key and kb.aead_key using the EXACT SAME nonce and AAD!
+        let fixed_nonce = [0x55u8; 12]
+        let ct = bloodchat.crypto.Crypto.aead_seal(ka.aead_key, fixed_nonce, "same-aad", "same-msg")?
+        let ok_plain = bloodchat.crypto.Crypto.aead_open(ka.aead_key, fixed_nonce, "same-aad", ct)?
+        assert std.bytes.eq(ok_plain, "same-msg")
+        assert (try bloodchat.crypto.Crypto.aead_open(kb.aead_key, fixed_nonce, "same-aad", ct)) is .Err(_)
+    }
+}
