@@ -1,0 +1,180 @@
+namespace bloodchat.crypto.audited;
+
+// The header vectors of RFC 9605 run in pkg/ext_media and use no crypto. Its
+// encryption vectors use AES suites and the RFC's key schedule, so none apply to
+// this suite: ChaCha20-Poly1305 with BloodChat's own key schedule.
+
+priv struct Sender { room: str, epoch: u32, slot: u16, secret: [u8; 32], salt: [u8; 16] }
+
+priv fn media_key(s: Sender) -> bloodchat.ext_media.SFrameKey needs { bloodchat.crypto.Crypto } {
+    bloodchat.ext_media.SFrameKey.derive_from_group(s.room, s.epoch, s.slot, s.secret, s.salt)
+}
+
+priv fn known_sender() -> Sender {
+    let secret = [0u8; 32]
+    for i in 0..32 { secret[i] = i.to_u8() }
+    let salt = [0u8; 16]
+    for i in 0..16 { salt[i] = 0xa0u8 + i.to_u8() }
+    Sender { room: "known-room", epoch: 1, slot: 2, secret, salt }
+}
+
+priv struct Media { data: Vec<u8>, metadata: Vec<u8> }
+
+priv fn seal_all(s: Sender, media: Vec<Media>) -> Vec<Vec<u8>> needs { bloodchat.crypto.Crypto } fails { bloodchat.ext_media.SFrameError } {
+    let key = media_key(s)
+    defer bloodchat.ext_media.SFrameKey.wipe(move key)
+    let frames: Vec<Vec<u8>> = []
+    for m in media { frames.push(key.seal_frame(m.data, m.metadata)?) }
+    frames
+}
+
+// Opens the other layer's frames and compares them with this layer's own.
+priv fn matches_all(s: Sender, media: Vec<Media>, own: Vec<Vec<u8>>, other: Vec<Vec<u8>>) needs { bloodchat.crypto.Crypto, std.test.Asserts } fails { bloodchat.ext_media.SFrameError } {
+    let key = media_key(s)
+    defer bloodchat.ext_media.SFrameKey.wipe(move key)
+    assert own.len() == media.len()
+    assert other.len() == media.len()
+    for i in 0..media.len() {
+        assert std.bytes.eq(other[i], own[i])
+        let (header, data) = key.open_frame(other[i], media[i].metadata)?
+        assert header == bloodchat.ext_media.SFrameHeader { kid: key.kid, ctr: i }
+        assert std.bytes.eq(data, media[i].data)
+    }
+}
+
+test "both layers seal the same media frames and open each other's" {
+    // Frame n has n bytes, which passes every block boundary and moves the
+    // counter from inside the first header byte to one and then two more bytes.
+    // A video key frame and the longest frame allowed follow.
+    let media: Vec<Media> = []
+    for size in 0..258u64 { media.push(Media { data: Vec.filled<u8>(size, 0x5au8), metadata: Vec.filled<u8>(size % 20, 0xa5u8) }) }
+    for size in [60_000u64, bloodchat.ext_media.SFRAME_MAX_FRAME_LEN] { media.push(Media { data: Vec.filled<u8>(size, 0x5au8), metadata: Vec.filled<u8>(9, 0xa5u8) }) }
+    provide { std.sys.Random.Fixed } {
+        // KIDs of every length an epoch and a slot can give.
+        for (epoch, slot) in [(0u32, 0u16), (0, 7), (0, 8), (0, 256), (1, 2), (0x100, 1), (0x1_0000, 1), (0xffff_ffff, 0xffff)] {
+            let sender = Sender { room: "media-room", epoch, slot, secret: [0x11u8; 32], salt: [0x22u8; 16] }
+            let pure = provide { bloodchat.crypto.Crypto.PureBlood } { seal_all(sender, media)? }
+            let audited = provide { bloodchat.crypto.Crypto.Audited } { seal_all(sender, media)? }
+            provide { bloodchat.crypto.Crypto.PureBlood } { matches_all(sender, media, pure, audited)? }
+            provide { bloodchat.crypto.Crypto.Audited } { matches_all(sender, media, audited, pure)? }
+        }
+    }
+}
+
+priv fn refusal(s: Sender, frame: [u8], metadata: [u8]) -> str needs { bloodchat.crypto.Crypto } {
+    let key = media_key(s)
+    defer bloodchat.ext_media.SFrameKey.wipe(move key)
+    match try key.open_frame(frame, metadata) {
+        .Ok(_) => "opened",
+        .Err(e) => match e {
+            .InvalidHeader => "header",
+            .InvalidFrame => "frame",
+            .UnknownKeyId => "key id",
+            .AuthFailed => "authentication",
+            .TooLarge => "size",
+            _ => "other",
+        },
+    }
+}
+
+test "both layers agree on drawn media frames and refuse them when altered" (_seed: u64, mut t: std.Tape) {
+    let salt = [0u8; 16]
+    for i in 0..16 { salt[i] = t.draw<u8>() }
+    // The shifts make short KIDs as likely as long ones.
+    let epoch = t.draw<u32>() >> t.pick(32).to_u32()
+    let slot = t.draw<u16>() >> t.pick(16).to_u16()
+    let sender = Sender { room: std.enc.hex_str(t.bytes(20)), epoch, slot, secret: drawn_bytes(mut t), salt }
+    let media: Vec<Media> = []
+    for _ in 0..1 + t.pick(12) { media.push(Media { data: t.bytes(300), metadata: t.bytes(40) }) }
+    provide { std.sys.Random.Fixed } {
+        let pure = provide { bloodchat.crypto.Crypto.PureBlood } { seal_all(sender, media)? }
+        let audited = provide { bloodchat.crypto.Crypto.Audited } { seal_all(sender, media)? }
+        provide { bloodchat.crypto.Crypto.PureBlood } { matches_all(sender, media, pure, audited)? }
+        provide { bloodchat.crypto.Crypto.Audited } { matches_all(sender, media, audited, pure)? }
+
+        let last = media.len() - 1
+        let frame = audited[last].clone()
+        let metadata = media[last].metadata.clone()
+        let bit = 1u8 << t.pick(8).to_u8()
+        let part = t.pick(5)
+        if part == 0 { let i = t.pick(frame.len()); frame[i] = frame[i] ^ bit }
+        else if part == 1 { metadata.push(bit) }
+        else if part == 2 { let i = t.pick(32); sender.secret[i] = sender.secret[i] ^ bit }
+        else if part == 3 { let i = t.pick(16); sender.salt[i] = sender.salt[i] ^ bit }
+        else { frame.truncate(t.pick(frame.len())) }
+        let by_pure = provide { bloodchat.crypto.Crypto.PureBlood } { refusal(sender, frame, metadata) }
+        let by_audited = provide { bloodchat.crypto.Crypto.Audited } { refusal(sender, frame, metadata) }
+        assert by_audited == by_pure
+        assert by_audited != "opened"
+    }
+}
+
+priv fn refuses_bad_frames() needs { bloodchat.crypto.Crypto, std.test.Asserts } fails { bloodchat.ext_media.SFrameError } {
+    let sender = known_sender()
+    let key = media_key(sender)
+    defer bloodchat.ext_media.SFrameKey.wipe(move key)
+    let frame = key.seal_frame("media", "audio/opus")?
+    assert refusal(sender, frame, "audio/opus") == "opened"
+    assert refusal(sender, frame, "audio/opux") == "authentication"
+    // The header is a0 01 00 02: a three-byte KID and the counter 0.
+    assert frame.len() == 4 + 5 + 16
+    for (at, error) in [(0u64, "authentication"), (3, "key id"), (4, "authentication"), (8, "authentication"), (9, "authentication"), (24, "authentication")] {
+        let bad = frame.clone()
+        bad[at] = bad[at] ^ 1u8
+        assert refusal(sender, bad, "audio/opus") == error
+    }
+    for (len, error) in [(0u64, "header"), (3, "header"), (4, "frame"), (19, "frame"), (20, "authentication"), (24, "authentication")] {
+        assert refusal(sender, frame.view_of()[..len], "audio/opus") == error
+    }
+    let long = frame.clone()
+    long.push(0u8)
+    assert refusal(sender, long, "audio/opus") == "authentication"
+    assert refusal(sender, Vec.zeroed_u8(bloodchat.ext_media.SFRAME_MAX_FRAME_LEN + 34), "") == "size"
+    assert (try key.seal_frame(Vec.zeroed_u8(bloodchat.ext_media.SFRAME_MAX_FRAME_LEN + 1), "")) is .Err(.TooLarge)
+
+    let other = known_sender()
+    other.secret[31] = other.secret[31] ^ 1u8
+    assert refusal(other, frame, "audio/opus") == "authentication"
+    other = known_sender()
+    other.salt[15] = other.salt[15] ^ 1u8
+    assert refusal(other, frame, "audio/opus") == "authentication"
+    other = known_sender()
+    other.room = "other-room"
+    assert refusal(other, frame, "audio/opus") == "authentication"
+    other = known_sender()
+    other.epoch = 2
+    assert refusal(other, frame, "audio/opus") == "key id"
+}
+
+test "both layers refuse the same bad media frames with the same error" {
+    provide { std.sys.Random.Fixed, bloodchat.crypto.Crypto.PureBlood } { refuses_bad_frames()? }
+    provide { bloodchat.crypto.Crypto.Audited } { refuses_bad_frames()? }
+}
+
+// Made outside Blood from known_sender(): the key schedule and header with
+// Python's hashlib and hmac, the encryption with libsodium (PyNaCl) and again
+// with pyca/cryptography. The last two counters are out of reach of seal_frame,
+// which counts from 0, so those frames are only opened.
+priv fn known_frames() needs { bloodchat.crypto.Crypto, std.test.Asserts } fails { std.Malformed, bloodchat.ext_media.SFrameError } {
+    let key = media_key(known_sender())
+    defer bloodchat.ext_media.SFrameKey.wipe(move key)
+    for (ctr, hex) in [
+        (0u64, "a00100027b5d788e73a312001a31739bc68887ad685044662e574fd6038e5c1b961ce9e941"),
+        (256, "a9010002010080699b2e11e40e12f82bfaa11709a341cc4b311d74fabd155f50aaac6650ad38d2"),
+        (0x1_0000_0000, "ac0100020100000000819828cbe3738834b56462b447ea990ccb3b4120f6894b8008d30a830ecd755eca"),
+        (0xffff_ffff_ffff_ffff, "af010002ffffffffffffffff406d88eaf6f721713773ec2d74686d372200f5e0ebd2d0efa78417a7e674131c3d"),
+    ] {
+        if ctr <= 256 {
+            while key.current_ctr() < ctr { let _ = key.seal_frame("", "")? }
+            assert std.enc.hex_str(key.seal_frame("known media frame", "audio/opus")?) == hex
+        }
+        let (header, data) = key.open_frame(std.enc.hex_decode_vec(hex)?, "audio/opus")?
+        assert header.ctr == ctr
+        assert std.bytes.eq(data, "known media frame")
+    }
+}
+
+test "both layers give the known media frames" {
+    provide { std.sys.Random.Fixed, bloodchat.crypto.Crypto.PureBlood } { known_frames()? }
+    provide { bloodchat.crypto.Crypto.Audited } { known_frames()? }
+}
