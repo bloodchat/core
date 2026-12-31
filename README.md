@@ -1,8 +1,13 @@
 # BloodChat Core — Open-Source Post-Quantum Encrypted P2P Chat & I2P Messaging Engine
 
-[![BloodChat Development: activity on Colnera](https://colnera.com/embed/projects/01a2be5d-f0a8-798d-bd04-4191762e415c/card.png?theme=dark&accent=e93c07&bg=transparent)](https://colnera.com/explore/bloodchat-core)
+<a href="https://colnera.com/explore/bloodchat-core">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://colnera.com/embed/projects/01a2be5d-f0a8-798d-bd04-4191762e415c/card.png?theme=dark&amp;accent=ff0000&amp;bg=transparent">
+    <img alt="BloodChat Development: activity on Colnera" src="https://colnera.com/embed/projects/01a2be5d-f0a8-798d-bd04-4191762e415c/card.png?theme=light&amp;accent=ff0000&amp;bg=transparent" width="440">
+  </picture>
+</a>
 
-[![Blood v0.0.28+](https://img.shields.io/badge/Blood-v0.0.28%2B-18181b?style=for-the-badge)](https://github.com/anomalyco/blood) [![Hybrid PQ X25519MLKEM768](https://img.shields.io/badge/Hybrid_PQ-X25519MLKEM768_(FIPS_203)-b91c1c?style=for-the-badge)](WHITEPAPER.md) [![OpenSSL 3.5+ FFI](https://img.shields.io/badge/Prod_Crypto-OpenSSL_3.5%2B_FFI-18181b?style=for-the-badge)](WHITEPAPER.md) [![I2P SAMv3.3](https://img.shields.io/badge/Blind_Relay-I2P_SAMv3.3-18181b?style=for-the-badge)](https://geti2p.net/)
+[![Framework Docs](https://img.shields.io/badge/Docs-bloodchat.github.io-dc2626?style=for-the-badge&logo=bookstack&logoColor=white)](https://bloodchat.github.io/docs.html) [![Blood v0.0.28+](https://img.shields.io/badge/Blood-v0.0.28%2B-18181b?style=for-the-badge)](https://github.com/anomalyco/blood) [![Hybrid PQ X25519MLKEM768](https://img.shields.io/badge/Hybrid_PQ-X25519MLKEM768_(FIPS_203)-b91c1c?style=for-the-badge)](WHITEPAPER.md) [![OpenSSL 3.5+ FFI](https://img.shields.io/badge/Prod_Crypto-OpenSSL_3.5%2B_FFI-18181b?style=for-the-badge)](WHITEPAPER.md) [![I2P SAMv3.3](https://img.shields.io/badge/Blind_Relay-I2P_SAMv3.3-18181b?style=for-the-badge)](https://geti2p.net/)
 
 **BloodChat Core** is an open-source, **post-quantum, end-to-end encrypted peer-to-peer (P2P) chat and private communications engine** written in **[Blood](https://github.com/anomalyco/blood)** (`v0.0.28+`). Designed as an embeddable, sans-I/O library (`bloodchat-core` + opt-in extensions + C ABI `bloodchat.h`), it powers **serverless encrypted messaging, offline-synced Merkle DAG group rooms, resumable file transfer, and SFrame (RFC 9605) audio/video**—using **[I2P](https://geti2p.net/)** exclusively as its decentralized, zero-knowledge blind relay layer.
 
@@ -155,10 +160,12 @@ Pick an unblocked task (`T001`–`T022`) on **[colnera.com/explore/bloodchat-cor
 
 ---
 
-## Disclaimer & Limitation of Liability
+## Disclaimer, Risk Disclosure & MIT License
 
-BloodChat is provided **"AS IS"**, without warranty of any kind, express or implied, including but not limited to the warranties of merchantability, fitness for a particular purpose, security, or non-infringement.
+BloodChat is experimental, open-source software licensed under the **MIT License** and provided strictly **"AS IS"**, without warranty of any kind, express or implied—including without limitation merchantability, fitness for a particular purpose, security, availability, or non-infringement.
 
-In no event shall the authors, maintainers, or contributors be held liable or responsible for any claim, damages, data loss, privacy or security breach, legal consequence, or other liability—whether in an action of contract, tort, or otherwise—arising from, out of, or in connection with the use, misuse, or inability to use this framework or any application built upon it.
+In no event shall the authors, maintainers, or contributors be held liable or responsible for any claim, damages, data or key loss, privacy or security breach, legal or regulatory consequence, or other liability—whether in contract, tort, or otherwise—arising from, out of, or in connection with the use, misuse, or inability to use this framework or any application built upon it.
 
-Users and integrators assume all risk and are solely responsible for evaluating suitability for their threat model, verifying third-party/cryptographic dependencies, and complying with all applicable laws in their jurisdiction. This project is experimental and has not undergone an independent security audit.
+Users and integrators assume all risk and are solely responsible for evaluating suitability for their threat model, verifying cryptographic/third-party dependencies (`OpenSSL 3.5+`, `i2pd`), and complying with all applicable laws in their jurisdiction. This project has not undergone an independent third-party security audit.
+
+-> **[Read the full Legal Disclaimer, Risk Disclosure & MIT License](https://bloodchat.github.io/disclaimer.html)**

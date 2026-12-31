@@ -1,0 +1,1060 @@
+namespace bloodchat.ext_rooms;
+
+priv fn make_seed(tag: u8) -> [u8; 32] {
+    let out = [0u8; 32]
+    for i in 0..32 {
+        out[i] = ((tag.to_u64() * 37 + i * 13 + 7) & 0xFFu64).to_u8()
+    }
+    out
+}
+
+priv fn sample_peer_b32() -> bloodchat.core.PeerAddr fails { bloodchat.core.InvalidPeer } {
+    bloodchat.core.PeerAddr.parse("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.b32.i2p")?
+}
+
+test "private room signed bloodchat://join invite URI round-trips, verifies, and rejects tampering or expiry" {
+    provide {
+        std.sys.Random.Live,
+        bloodchat.crypto.Crypto.PureBlood,
+    } {
+        let seed = make_seed(1)
+        let inviter_key = bloodchat.crypto.SecretKey.take(mut seed)
+        defer bloodchat.crypto.SecretKey.wipe(move inviter_key)
+
+        let peer = sample_peer_b32()?
+        let invite = create_invite("secret-room-1", peer, inviter_key, 1, 2000000000)?
+        let uri = format_invite_uri(invite)?
+        assert std.text.starts_with(uri, "bloodchat://join/secret-room-1?peer=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.b32.i2p&token=")
+
+        let parsed = parse_invite_uri(uri)?
+        verify_invite(parsed, 1500000000)?
+        assert parsed.room_id == "secret-room-1"
+        assert parsed.epoch == 1
+        assert parsed.inviter_peer.as_str() == peer.as_str()
+
+        assert (try verify_invite(parsed, 2000000001)) is .Err(.InviteExpired)
+
+        let tampered = RoomInvite {
+            room_id: parsed.room_id.clone(),
+            inviter_peer: bloodchat.core.PeerAddr.parse(parsed.inviter_peer.as_str())?,
+            inviter_pub: parsed.inviter_pub,
+            epoch: 2,
+            expires_at_ns: parsed.expires_at_ns,
+            nonce: parsed.nonce,
+            signature: parsed.signature,
+        }
+        assert (try verify_invite(tampered, 1500000000)) is .Err(.InvalidSignature)
+
+        assert (try parse_invite_uri("bloodchat://join/room1?peer=example.com&token=01")) is .Err(.InvalidInvite)
+        assert (try parse_invite_uri("https://join/room1?peer=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.b32.i2p&token=01")) is .Err(.InvalidInvite)
+    }
+}
+
+test "GroupCipher prevents nonce reuse, impersonation, and message loss, and rotates on join and revocation" {
+    provide {
+        std.sys.Random.Live,
+        bloodchat.crypto.Crypto.PureBlood,
+    } {
+        let sa = make_seed(10)
+        let sb = make_seed(11)
+        let sc = make_seed(12)
+        let sd = make_seed(13)
+        let ka = bloodchat.crypto.SecretKey.take(mut sa)
+        defer bloodchat.crypto.SecretKey.wipe(move ka)
+        let kb = bloodchat.crypto.SecretKey.take(mut sb)
+        defer bloodchat.crypto.SecretKey.wipe(move kb)
+        let kc = bloodchat.crypto.SecretKey.take(mut sc)
+        defer bloodchat.crypto.SecretKey.wipe(move kc)
+        let kd = bloodchat.crypto.SecretKey.take(mut sd)
+        defer bloodchat.crypto.SecretKey.wipe(move kd)
+
+        let pub_a = bloodchat.crypto.Crypto.sign_public(ka)
+        let pub_b = bloodchat.crypto.Crypto.sign_public(kb)
+        let pub_c = bloodchat.crypto.Crypto.sign_public(kc)
+        let pub_d = bloodchat.crypto.Crypto.sign_public(kd)
+        let members: Vec<[u8; 32]> = [pub_a, pub_b, pub_c]
+
+        // Regression 1: two init calls with identical inputs produce distinct salts & ciphertexts (zero nonce reuse).
+        let r1 = make_seed(90)
+        let r2 = make_seed(90)
+        let a_restart1 = GroupCipher.init("room-alpha", pub_a, 1, mut r1, members)?
+        defer GroupCipher.wipe(move a_restart1)
+        let a_restart2 = GroupCipher.init("room-alpha", pub_a, 1, mut r2, members)?
+        defer GroupCipher.wipe(move a_restart2)
+        assert !std.bytes.eq(a_restart1.local_salt, a_restart2.local_salt)
+        let dup1 = a_restart1.seal("identical-plaintext")?
+        let dup2 = a_restart2.seal("identical-plaintext")?
+        assert !std.bytes.eq(dup1.ciphertext, dup2.ciphertext)
+
+        let sec1_a = make_seed(90)
+        let sec1_b = make_seed(90)
+        let sec1_c = make_seed(90)
+        let alice = GroupCipher.init("room-alpha", pub_a, 1, mut sec1_a, members)?
+        let bob = GroupCipher.init("room-alpha", pub_b, 1, mut sec1_b, members) catch {
+            e => { GroupCipher.wipe(move alice); fail e }
+        }
+        let carol = GroupCipher.init("room-alpha", pub_c, 1, mut sec1_c, members) catch {
+            e => { GroupCipher.wipe(move alice); GroupCipher.wipe(move bob); fail e }
+        }
+        defer GroupCipher.wipe(move carol)
+
+        let ev_late_epoch1_res = try {
+            let p0 = encode_payload(.ChatText { text: "msg-0" })?
+            let p1 = encode_payload(.ChatText { text: "msg-1" })?
+            let p2 = encode_payload(.ChatText { text: "msg-2-late" })?
+            let m0 = alice.seal(p0)?
+            let m1 = alice.seal(p1)?
+            let m2 = alice.seal(p2)?
+            let ev0 = create_room_event("room-alpha", ka, m0, [], 1)?
+            let ev1 = create_room_event("room-alpha", ka, m1, [ev0.event_id], 2)?
+            let ev2 = create_room_event("room-alpha", ka, m2, [ev1.event_id], 3)?
+
+            // Tampered event_id MUST fail verify_room_event(.InvalidEvent) even with a valid signature over the tampered ID!
+            let bad_id = ev0.event_id
+            bad_id[0] = bad_id[0] ^ 0xFFu8
+            let bad_sig_msg = std.bytes.Bytes.new()
+            bad_sig_msg.push_str("bloodchat-room-event-sig-v1")
+            bad_sig_msg.push_bytes(bad_id)
+            let tampered_id_ev = RoomEvent {
+                event_id: bad_id,
+                room_id: "room-alpha",
+                epoch: 1,
+                author_pub: pub_a,
+                sender_salt: ev0.sender_salt,
+                msg_index: 0,
+                parents: [],
+                lamport_ts: 1,
+                ciphertext: ev0.ciphertext.clone(),
+                signature: bloodchat.crypto.Crypto.sign(ka, bad_sig_msg.view_of()),
+            }
+            assert (try verify_room_event(tampered_id_ev)) is .Err(.InvalidEvent)
+
+            // Regression 3 (impersonation): Carol tries to forge an event claiming author_pub = Alice!
+            let forged_ev = RoomEvent {
+                event_id: ev0.event_id,
+                room_id: "room-alpha",
+                epoch: 1,
+                author_pub: pub_a,
+                sender_salt: ev0.sender_salt,
+                msg_index: 0,
+                parents: [],
+                lamport_ts: 1,
+                ciphertext: ev0.ciphertext.clone(),
+                signature: bloodchat.crypto.Crypto.sign(kc, ev0.event_id),
+            }
+            assert (try bob.open_event(forged_ev)) is .Err(.InvalidSignature)
+
+            // Regression 2 (out-of-order): msg 1 arrives BEFORE msg 0 -> BOTH decrypt cleanly!
+            let got1 = bob.open_event(decode_room_event(encode_room_event(ev1)?)?)?
+            let got0 = bob.open_event(decode_room_event(encode_room_event(ev0)?)?)?
+            assert std.bytes.eq(got1, p1)
+            assert std.bytes.eq(got0, p0)
+
+            // Replay of msg 0 is still rejected
+            assert (try bob.open_event(ev0)) is .Err(.ReplayDetected)
+
+            encode_room_event(ev2)?
+        }
+        let late_epoch1_wire = match ev_late_epoch1_res {
+            .Ok(w) => w
+            .Err(e) => { GroupCipher.wipe(move alice); GroupCipher.wipe(move bob); fail e }
+        }
+
+        // Revoke Carol -> rotate epoch to 2 for Alice and Bob only
+        let sec2_a = make_seed(91)
+        let sec2_b = make_seed(91)
+        let alice2 = GroupCipher.rotate_on_revoke(move alice, pub_c, mut sec2_a) catch {
+            e => { GroupCipher.wipe(move bob); fail e }
+        }
+        let bob2 = GroupCipher.rotate_on_revoke(move bob, pub_c, mut sec2_b) catch {
+            e => { GroupCipher.wipe(move alice2); fail e }
+        }
+
+        assert alice2.epoch == 2 && bob2.epoch == 2
+        assert alice2.is_revoked(pub_c) && !alice2.is_active(pub_c)
+
+        let epoch2_res = try {
+            // Regression 2 (offline catch-up): late-arriving epoch-1 event STILL decrypts after rotation!
+            let late_ev = decode_room_event(late_epoch1_wire)?
+            let late_plain = bob2.open_event(late_ev)?
+            assert std.bytes.eq(late_plain, encode_payload(.ChatText { text: "msg-2-late" })?)
+
+            // Epoch-2 message decrypts cleanly for active Bob
+            let p_e2 = encode_payload(.AppCustom { kind: "app/poll", data: std.bytes.of_str("vote=yes") })?
+            let m_e2 = alice2.seal(p_e2)?
+            let ev_e2 = create_room_event("room-alpha", ka, m_e2, [], 4)?
+            let ev_e2_wire = encode_room_event(ev_e2)?
+            let bob_e2 = bob2.open_event(decode_room_event(ev_e2_wire)?)?
+            assert std.bytes.eq(bob_e2, p_e2)
+
+            // Excluded Carol building an epoch-2 cipher with the OLD epoch-1 secret MUST fail AuthFailed
+            let old_sec_for_e2 = make_seed(90)
+            let carol_stale_e2 = GroupCipher.init("room-alpha", pub_c, 2, mut old_sec_for_e2, [pub_a, pub_b, pub_c])?
+            defer GroupCipher.wipe(move carol_stale_e2)
+            assert (try carol_stale_e2.open_event(decode_room_event(ev_e2_wire)?)) is .Err(.AuthFailed)
+
+            // Revoked Carol trying to keep posting new events marked as epoch 1 is rejected as MemberRevoked!
+            let carol_e1_post = carol.seal("sneaky-old-epoch-post")?
+            let carol_e1_ev = create_room_event("room-alpha", kc, carol_e1_post, [], 5)?
+            assert (try bob2.open_event(decode_room_event(encode_room_event(carol_e1_ev)?)?)) is .Err(.MemberRevoked)
+
+            // Peer catching up after revocation: creator-only membership rules + causal visibility.
+            let catchup_dag = RoomDag.new_with_creator("room-alpha", pub_a, [pub_a, pub_b, pub_c])?
+            // Non-creator Bob attempting to emit MemberRevoke is ignored by RoomDag.apply_membership_event!
+            let bob_rev_s = bob2.seal(encode_payload(.MemberRevoke { member: pub_a, new_epoch: 3 })?)?
+            let bob_rev_ev = create_room_event("room-alpha", kb, bob_rev_s, [], 1)?
+            assert !catchup_dag.apply_membership_event(bob_rev_ev, .MemberRevoke { member: pub_a, new_epoch: 3 })?
+
+            let carol_pre_s = carol.seal("legit-pre-revoke")?
+            let carol_pre_ev = create_room_event("room-alpha", kc, carol_pre_s, [], 1)?
+            let rev_s = alice2.seal(encode_payload(.MemberRevoke { member: pub_c, new_epoch: 2 })?)?
+            let rev_ev = create_room_event("room-alpha", ka, rev_s, [carol_pre_ev.event_id], 2)?
+            // Out-of-order: rev_ev arrives before its parent carol_pre_ev -> buffered as orphan, then promoted!
+            assert !catchup_dag.insert(decode_room_event(encode_room_event(rev_ev)?)?)?
+            assert catchup_dag.apply_membership_event(rev_ev, .MemberRevoke { member: pub_c, new_epoch: 2 })?
+            assert catchup_dag.insert(decode_room_event(encode_room_event(carol_pre_ev)?)?)?
+            assert catchup_dag.pending_orphans.is_empty() && catchup_dag.visible_len() == 2
+            let opened_pre = bob2.open_event_in_dag(decode_room_event(encode_room_event(carol_pre_ev)?)?, catchup_dag)?
+            assert std.bytes.eq(opened_pre, "legit-pre-revoke")
+            let _ = catchup_dag.insert(decode_room_event(encode_room_event(carol_e1_ev)?)?)?
+            assert !catchup_dag.is_event_visible(carol_e1_ev)
+            assert catchup_dag.visible_len() == 2
+            assert (try bob2.open_event_in_dag(carol_e1_ev, catchup_dag)) is .Err(.MemberRevoked)
+
+            // Live message 100 arriving before missed message 0 (gap > 64): BOTH open cleanly (no lost catch-up!).
+            let missed0_ev = create_room_event("room-alpha", ka, alice2.seal("missed-0")?, [], 6)?
+            let k_skip: u32 = 0
+            while k_skip < 99 {
+                let _ = alice2.seal("skip")?
+                k_skip += 1
+            }
+            let live100_ev = create_room_event("room-alpha", ka, alice2.seal("live-100")?, [], 7)?
+            assert std.bytes.eq(bob2.open_event(live100_ev)?, "live-100")
+            assert std.bytes.eq(bob2.open_event(missed0_ev)?, "missed-0")
+
+            (ev_e2_wire, rev_ev.event_id, encode_room_event(carol_e1_ev)?, catchup_dag)
+        }
+        let (ev_e2_wire, rev_ev_id, carol_e1_wire, catchup_dag) = match epoch2_res {
+            .Ok(v) => v
+            .Err(e) => { GroupCipher.wipe(move alice2); GroupCipher.wipe(move bob2); fail e }
+        }
+
+        // New member Dave joins -> rotate_on_join starts epoch 3 with a fresh secret!
+        // Dave CANNOT decrypt earlier epoch-1 or epoch-2 messages, and CAN decrypt epoch-3 messages.
+        let sec3_a = make_seed(92)
+        let sec3_b = make_seed(92)
+        let sec3_d = make_seed(92)
+        let alice3 = GroupCipher.rotate_on_join(move alice2, pub_d, mut sec3_a) catch {
+            e => { GroupCipher.wipe(move bob2); fail e }
+        }
+        let bob3 = GroupCipher.rotate_on_join(move bob2, pub_d, mut sec3_b) catch {
+            e => { GroupCipher.wipe(move alice3); fail e }
+        }
+        let epoch3_res = try {
+            let dave3 = GroupCipher.init("room-alpha", pub_d, 3, mut sec3_d, [pub_a, pub_b, pub_d])?
+            defer GroupCipher.wipe(move dave3)
+            assert alice3.epoch == 3 && bob3.epoch == 3 && alice3.is_active(pub_d)
+            assert (try dave3.open_event(decode_room_event(ev_e2_wire)?)) is .Err(.EpochMismatch)
+            let e3_msg = alice3.seal("welcome-dave-epoch3")?
+            let e3_ev = create_room_event("room-alpha", ka, e3_msg, [], 8)?
+            let dave_opened = dave3.open_event(decode_room_event(encode_room_event(e3_ev)?)?)?
+            assert std.bytes.eq(dave_opened, "welcome-dave-epoch3")
+        }
+        match epoch3_res {
+            .Ok(_) => {}
+            .Err(e) => { GroupCipher.wipe(move alice3); GroupCipher.wipe(move bob3); fail e }
+        }
+
+        // Previously revoked Carol rejoins via a new creator invite + MemberJoin + rotate_on_join (epoch 4)!
+        let sec4_a = make_seed(93)
+        let sec4_b = make_seed(93)
+        let sec4_c = make_seed(93)
+        let alice4 = GroupCipher.rotate_on_join(move alice3, pub_c, mut sec4_a) catch {
+            e => { GroupCipher.wipe(move bob3); fail e }
+        }
+        defer GroupCipher.wipe(move alice4)
+        let bob4 = GroupCipher.rotate_on_join(move bob3, pub_c, mut sec4_b)?
+        defer GroupCipher.wipe(move bob4)
+        let carol4 = GroupCipher.init("room-alpha", pub_c, 4, mut sec4_c, [pub_a, pub_b, pub_d, pub_c])?
+        defer GroupCipher.wipe(move carol4)
+        assert alice4.epoch == 4 && alice4.is_active(pub_c) && !alice4.is_revoked(pub_c)
+        assert (try carol4.open_event(decode_room_event(ev_e2_wire)?)) is .Err(.EpochMismatch)
+
+        let peer_c = sample_peer_b32()?
+        let rejoin_payload = RoomPayload.MemberJoin { member: pub_c, peer: peer_c.as_str() }
+        let rejoin_ev = create_room_event("room-alpha", ka, alice4.seal(encode_payload(rejoin_payload)?)?, [rev_ev_id], 3)?
+        assert catchup_dag.insert(decode_room_event(encode_room_event(rejoin_ev)?)?)?
+        assert catchup_dag.apply_membership_event(rejoin_ev, .MemberJoin { member: pub_c, peer: peer_c.as_str() })?
+        let carol_back_ev = create_room_event("room-alpha", kc, carol4.seal("carol-is-back")?, [rejoin_ev.event_id], 4)?
+        assert catchup_dag.insert(decode_room_event(encode_room_event(carol_back_ev)?)?)?
+        assert catchup_dag.is_event_visible(carol_back_ev)
+        assert !catchup_dag.is_event_visible(decode_room_event(carol_e1_wire)?)
+        assert std.bytes.eq(bob4.open_event_in_dag(carol_back_ev, catchup_dag)?, "carol-is-back")
+    }
+}
+
+test "Merkle DAG enforces membership, bounds lamport_ts, and merges concurrent branches deterministically" {
+    provide {
+        std.sys.Random.Live,
+        bloodchat.crypto.Crypto.PureBlood,
+    } {
+        let sa = make_seed(20)
+        let sb = make_seed(21)
+        let so = make_seed(22)
+        let ka = bloodchat.crypto.SecretKey.take(mut sa)
+        defer bloodchat.crypto.SecretKey.wipe(move ka)
+        let kb = bloodchat.crypto.SecretKey.take(mut sb)
+        defer bloodchat.crypto.SecretKey.wipe(move kb)
+        let ko = bloodchat.crypto.SecretKey.take(mut so)
+        defer bloodchat.crypto.SecretKey.wipe(move ko)
+        let pa = bloodchat.crypto.Crypto.sign_public(ka)
+        let pb = bloodchat.crypto.Crypto.sign_public(kb)
+        let po = bloodchat.crypto.Crypto.sign_public(ko)
+        let members: Vec<[u8; 32]> = [pa, pb]
+
+        let seca = make_seed(95)
+        let secb = make_seed(95)
+        let seco = make_seed(95)
+        let ca = GroupCipher.init("dag-room", pa, 1, mut seca, members)?
+        defer GroupCipher.wipe(move ca)
+        let cb = GroupCipher.init("dag-room", pb, 1, mut secb, members)?
+        defer GroupCipher.wipe(move cb)
+        let co = GroupCipher.init("dag-room", po, 1, mut seco, [po])?
+        defer GroupCipher.wipe(move co)
+
+        let root_sealed = ca.seal(encode_payload(.ChatText { text: "root" })?)?
+        let root_ev = create_room_event("dag-room", ka, root_sealed, [], 1)?
+
+        let b1_sealed = ca.seal(encode_payload(.ChatText { text: "branch-A" })?)?
+        let b1_ev = create_room_event("dag-room", ka, b1_sealed, [root_ev.event_id], 2)?
+
+        let b2_sealed = cb.seal(encode_payload(.ChatReaction { target_event_id: root_ev.event_id, emoji: "+1" })?)?
+        let b2_ev = create_room_event("dag-room", kb, b2_sealed, [root_ev.event_id], 2)?
+
+        let merge_sealed = ca.seal(encode_payload(.ChatText { text: "merged" })?)?
+        let merge_ev = create_room_event("dag-room", ka, merge_sealed, [b1_ev.event_id, b2_ev.event_id], 3)?
+
+        // Outsider event is rejected by RoomDag.insert
+        let outsider_sealed = co.seal(encode_payload(.ChatText { text: "spam" })?)?
+        let outsider_ev = create_room_event("dag-room", ko, outsider_sealed, [], 2)?
+
+        // Overflow/huge lamport_ts jump is rejected by RoomDag.insert
+        let huge_ts_sealed = ca.seal(encode_payload(.ChatText { text: "huge-ts" })?)?
+        let huge_ts_ev = create_room_event("dag-room", ka, huge_ts_sealed, [], 0xFFFFFFFFFFFFFFFFu64)?
+
+        let dag1 = RoomDag.new_with_members("dag-room", members)?
+        assert !dag1.insert(decode_room_event(encode_room_event(outsider_ev)?)?)?
+        assert !dag1.is_event_visible(outsider_ev)
+        assert dag1.len() == 0 && dag1.visible_len() == 0
+        assert (try dag1.insert(huge_ts_ev)) is .Err(.InvalidEvent)
+
+        assert dag1.insert(decode_room_event(encode_room_event(root_ev)?)?)?
+        assert dag1.insert(decode_room_event(encode_room_event(b1_ev)?)?)?
+        assert dag1.insert(decode_room_event(encode_room_event(b2_ev)?)?)?
+        assert dag1.insert(decode_room_event(encode_room_event(merge_ev)?)?)?
+
+        let dag2 = RoomDag.new_with_members("dag-room", members)?
+        // Out-of-order insertion buffers orphans until parents arrive, then promotes them automatically!
+        assert !dag2.insert(decode_room_event(encode_room_event(b2_ev)?)?)?
+        assert dag2.insert(decode_room_event(encode_room_event(root_ev)?)?)?
+        assert !dag2.insert(decode_room_event(encode_room_event(merge_ev)?)?)?
+        assert dag2.insert(decode_room_event(encode_room_event(b1_ev)?)?)?
+        assert dag2.pending_orphans.is_empty() && dag2.visible_len() == 4
+
+        let o1 = dag1.canonical_order()
+        let o2 = dag2.canonical_order()
+        assert o1.len() == 4 && o2.len() == 4
+        for i in 0..4 {
+            assert std.bytes.eq(o1[i], o2[i])
+        }
+        assert std.bytes.eq(dag1.merkle_root(), dag2.merkle_root())
+        assert dag1.heads().len() == 1
+        assert std.bytes.eq(dag1.heads()[0], merge_ev.event_id)
+
+        // Busy room with > 16 concurrent open heads: select_parents caps at MAX_PARENTS (16) cleanly!
+        let busy_dag = RoomDag.new_with_members("dag-room", members)?
+        let h_i: u32 = 0
+        while h_i < 20 {
+            let hs = ca.seal("concurrent-${h_i}")?
+            let hev = create_room_event("dag-room", ka, hs, [], 1)?
+            assert busy_dag.insert(move hev)?
+            h_i += 1
+        }
+        assert busy_dag.heads().len() == 20
+        let capped_parents = busy_dag.select_parents()
+        assert capped_parents.len() == MAX_PARENTS
+        let merge_busy = create_room_event("dag-room", ka, ca.seal("merge-20")?, capped_parents, 2)?
+        assert busy_dag.insert(move merge_busy)?
+
+        let ext = RoomExtension.new()
+        assert ext.protocol_id() == "bc/rooms/1"
+    }
+}
+
+test "outsider high-timestamp events and orphan flooding cannot block room members" {
+    provide {
+        std.sys.Random.Live,
+        bloodchat.crypto.Crypto.PureBlood,
+    } {
+        let sa = make_seed(40)
+        let so = make_seed(41)
+        let ka = bloodchat.crypto.SecretKey.take(mut sa)
+        defer bloodchat.crypto.SecretKey.wipe(move ka)
+        let ko = bloodchat.crypto.SecretKey.take(mut so)
+        defer bloodchat.crypto.SecretKey.wipe(move ko)
+        let pa = bloodchat.crypto.Crypto.sign_public(ka)
+        let po = bloodchat.crypto.Crypto.sign_public(ko)
+
+        let sec = make_seed(42)
+        let ca = GroupCipher.init("dos-room", pa, 1, mut sec, [pa])?
+        defer GroupCipher.wipe(move ca)
+        let osec = make_seed(43)
+        let co = GroupCipher.init("dos-room", po, 1, mut osec, [po])?
+        defer GroupCipher.wipe(move co)
+
+        // Case 1: two outsider events with lamport_ts 1,000,000 and 2,000,000 must NOT block Alice!
+        let dag = RoomDag.new_with_creator("dos-room", pa, [pa])?
+        assert dag.insert(create_room_event("dos-room", ka, ca.seal("one")?, [], 1)?)?
+        let o1 = create_room_event("dos-room", ko, co.seal("x")?, [], 1000000)?
+        let o1_id = o1.event_id
+        assert !dag.insert(move o1)?
+        assert !dag.insert(create_room_event("dos-room", ko, co.seal("y")?, [o1_id], 2000000)?)?
+        assert dag.visible_len() == 1
+        assert dag.next_lamport_ts() == 2
+        let mine = create_room_event("dos-room", ka, ca.seal("two")?, dag.select_parents(), dag.next_lamport_ts())?
+        assert dag.insert(move mine)?
+        assert dag.visible_len() == 2
+
+        // Case 2: outsider floods MAX_PENDING_ORPHANS (256) events with made-up parents;
+        // member Alice's out-of-order orphan STILL buffers (evicting an outsider entry) and promotes!
+        let flood_dag = RoomDag.new_with_creator("dos-room", pa, [pa])?
+        let fake_parent = [0xABu8; 32]
+        let i: u64 = 0
+        while i < MAX_PENDING_ORPHANS {
+            let spam = create_room_event("dos-room", ko, co.seal("spam-${i}")?, [fake_parent], 1)?
+            assert !flood_dag.insert(move spam)?
+            i += 1
+        }
+        assert flood_dag.pending_orphans.len() == MAX_PENDING_ORPHANS
+        // Extra outsider event is refused without displacing anyone
+        let extra_spam = create_room_event("dos-room", ko, co.seal("extra")?, [fake_parent], 1)?
+        assert (try flood_dag.insert(move extra_spam)) is .Err(.TooLarge)
+
+        // Member Alice's child arrives before its parent -> evicts an outsider orphan and buffers cleanly!
+        let a_parent = create_room_event("dos-room", ka, ca.seal("parent")?, [], 1)?
+        let a_child = create_room_event("dos-room", ka, ca.seal("child")?, [a_parent.event_id], 2)?
+        assert !flood_dag.insert(move a_child)?
+        assert flood_dag.insert(move a_parent)?
+        assert flood_dag.visible_len() == 2
+    }
+}
+
+test "RoomDag visible history and merkle_root are invariant to event arrival order" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    provide {
+        SeededRandom(424242),
+        bloodchat.crypto.Crypto.PureBlood,
+    } {
+        let sa = make_seed(30)
+        let sb = make_seed(31)
+        let sc = make_seed(32)
+        let ka = bloodchat.crypto.SecretKey.take(mut sa)
+        defer bloodchat.crypto.SecretKey.wipe(move ka)
+        let kb = bloodchat.crypto.SecretKey.take(mut sb)
+        defer bloodchat.crypto.SecretKey.wipe(move kb)
+        let kc = bloodchat.crypto.SecretKey.take(mut sc)
+        defer bloodchat.crypto.SecretKey.wipe(move kc)
+        let pa = bloodchat.crypto.Crypto.sign_public(ka)
+        let pb = bloodchat.crypto.Crypto.sign_public(kb)
+        let pc = bloodchat.crypto.Crypto.sign_public(kc)
+        let members: Vec<[u8; 32]> = [pa, pb, pc]
+
+        let seca = make_seed(80)
+        let secb = make_seed(80)
+        let secc = make_seed(80)
+        let ca = GroupCipher.init("order-room", pa, 1, mut seca, members)?
+        defer GroupCipher.wipe(move ca)
+        let cb = GroupCipher.init("order-room", pb, 1, mut secb, members)?
+        defer GroupCipher.wipe(move cb)
+        let cc = GroupCipher.init("order-room", pc, 1, mut secc, members)?
+        defer GroupCipher.wipe(move cc)
+
+        let root = create_room_event("order-room", ka, ca.seal("root")?, [], 1)?
+        let carol_valid = create_room_event("order-room", kc, cc.seal("carol-before-revoke")?, [root.event_id], 2)?
+        let bob_mid = create_room_event("order-room", kb, cb.seal("bob-mid")?, [carol_valid.event_id], 3)?
+        let rev_ev = create_room_event(
+            "order-room",
+            ka,
+            ca.seal(encode_payload(.MemberRevoke { member: pc, new_epoch: 2 })?)?,
+            [bob_mid.event_id],
+            4,
+        )?
+        // Concurrent/forged event from Carol NOT an ancestor of rev_ev -> must be excluded in EVERY order!
+        let carol_forged = create_room_event("order-room", kc, cc.seal("carol-concurrent-forged")?, [root.event_id], 2)?
+
+        let wires: Vec<Vec<u8>> = [
+            encode_room_event(root)?,
+            encode_room_event(carol_valid)?,
+            encode_room_event(bob_mid)?,
+            encode_room_event(rev_ev)?,
+            encode_room_event(carol_forged)?,
+        ]
+
+        // Canonical reference DAG
+        let ref_dag = RoomDag.new_with_creator("order-room", pa, members)?
+        for i in 0..5 {
+            let ev = decode_room_event(wires[i])?
+            let _ = ref_dag.insert(move ev)?
+        }
+        assert ref_dag.apply_membership_event(decode_room_event(wires[3])?, .MemberRevoke { member: pc, new_epoch: 2 })?
+        assert ref_dag.pending_orphans.is_empty() && ref_dag.visible_len() == 4
+        let ref_root = ref_dag.merkle_root()
+
+        // Shuffle arrival order using std.Tape
+        let order: Vec<u64> = [0, 1, 2, 3, 4]
+        let i: u64 = 4
+        while i > 0 {
+            let j = t.pick(i + 1)
+            let tmp = order[i]
+            order[i] = order[j]
+            order[j] = tmp
+            i -= 1
+        }
+
+        let perm_dag = RoomDag.new_with_creator("order-room", pa, members)?
+        for k in 0..5 {
+            let idx = order[k]
+            let ev = decode_room_event(wires[idx])?
+            let _ = perm_dag.insert(move ev)?
+            if idx == 3 {
+                let rev_copy = decode_room_event(wires[3])?
+                let _ = perm_dag.apply_membership_event(rev_copy, .MemberRevoke { member: pc, new_epoch: 2 })?
+            }
+        }
+        assert perm_dag.pending_orphans.is_empty()
+        assert perm_dag.visible_len() == 4
+        assert !perm_dag.is_event_visible(decode_room_event(wires[4])?)
+        assert std.bytes.eq(perm_dag.merkle_root(), ref_root)
+    }
+}
+
+/// Runs a 2-round-trip wire reconciliation between `requester` and `responder` OVER `SimNet`!
+priv fn simnet_reconcile_over_wire(
+    mut net: bloodchat.core.SimNet,
+    req_peer: u32,
+    resp_peer: u32,
+    mut req_set: bloodchat.ext_sync.ReconcileSet,
+    resp_set: bloodchat.ext_sync.ReconcileSet,
+) needs { bloodchat.crypto.Crypto } fails { RoomError } {
+    // Round trip 1: requester encodes ReconcileDigest and sends it over SimNet
+    let d_wire = bloodchat.ext_sync.encode_reconcile_digest(req_set.build_digest()) catch { _ => fail .InvalidEvent }
+    if !net.send(req_peer, resp_peer, d_wire) { return }
+    let .Some(p_req1) = net.deliver_next() else { return }
+    let parsed_d = bloodchat.ext_sync.decode_reconcile_digest(p_req1.payload) catch { _ => fail .InvalidEvent }
+
+    let r1 = resp_set.respond_step1(parsed_d)
+    let r1_wire = bloodchat.ext_sync.encode_step1_reply(r1) catch { _ => fail .InvalidEvent }
+    if !net.send(resp_peer, req_peer, r1_wire) { return }
+    let .Some(p_rep1) = net.deliver_next() else { return }
+    let parsed_r1 = bloodchat.ext_sync.decode_step1_reply(p_rep1.payload) catch { _ => fail .InvalidEvent }
+
+    let (maybe_req2, rej1) = req_set.apply_step1_and_build_step2(parsed_r1)
+    assert rej1 == 0
+    if maybe_req2 is .Some(req2) {
+        // Round trip 2 over SimNet for any remaining differing prefix buckets
+        let req2_wire = bloodchat.ext_sync.encode_step2_request(req2) catch { _ => fail .InvalidEvent }
+        if !net.send(req_peer, resp_peer, req2_wire) { return }
+        let .Some(p_req2) = net.deliver_next() else { return }
+        let parsed_req2 = bloodchat.ext_sync.decode_step2_request(p_req2.payload) catch { _ => fail .InvalidEvent }
+
+        let r2 = resp_set.respond_step2(parsed_req2)
+        let r2_wire = bloodchat.ext_sync.encode_step2_reply(r2) catch { _ => fail .InvalidEvent }
+        if !net.send(resp_peer, req_peer, r2_wire) { return }
+        let .Some(p_rep2) = net.deliver_next() else { return }
+        let parsed_r2 = bloodchat.ext_sync.decode_step2_reply(p_rep2.payload) catch { _ => fail .InvalidEvent }
+
+        let rej2 = req_set.apply_step2(parsed_r2)
+        assert rej2 == 0
+    }
+}
+
+priv fn run_25_peer_i2p_sim(seed: u64) -> ([u8; 32], u64, u64, u64) needs { bloodchat.crypto.Crypto } fails { RoomError } {
+    let peer_count: u32 = 25
+    let net = bloodchat.core.SimNet.new(peer_count, bloodchat.core.SimConfig.i2p_default(seed))
+
+    let pubs: Vec<[u8; 32]> = []
+    let p: u32 = 0
+    while p < peer_count {
+        let s = make_seed((p + 1).to_u8())
+        let k = bloodchat.crypto.SecretKey.take(mut s)
+        let pk = bloodchat.crypto.Crypto.sign_public(k)
+        bloodchat.crypto.SecretKey.wipe(move k)
+        pubs.push(pk)
+        p += 1
+    }
+
+    let dags: Vec<RoomDag> = []
+    let sync_sets: Vec<bloodchat.ext_sync.ReconcileSet> = []
+    let idx_init: u32 = 0
+    while idx_init < peer_count {
+        dags.push(RoomDag.new_with_members("sim-room-25", pubs)?)
+        sync_sets.push(bloodchat.ext_sync.ReconcileSet.new())
+        idx_init += 1
+    }
+
+    // Phase 1: 5 peers (20..24) go offline; peers 23 & 24 will be revoked via a real MemberRevoke event.
+    let off: u32 = 20
+    while off < 25 {
+        net.set_online(off, false)
+        off += 1
+    }
+
+    // Peers 0..9 publish epoch-1 encrypted signed room events into the I2P SimNet
+    let online_random_drops: u64 = 0
+    let epoch1_sec = make_seed(111)
+    let sender: u32 = 0
+    while sender < 10 {
+        let s = make_seed((sender + 1).to_u8())
+        let sk = bloodchat.crypto.SecretKey.take(mut s)
+        defer bloodchat.crypto.SecretKey.wipe(move sk)
+        let es = epoch1_sec
+        let gc = GroupCipher.init("sim-room-25", pubs[sender.to_u64()], 1, mut es, pubs)?
+        let sealed = gc.seal(encode_payload(.ChatText { text: "epoch1-from-${sender}" })?) catch {
+            e => { GroupCipher.wipe(move gc); fail e }
+        }
+        GroupCipher.wipe(move gc)
+        let ev = create_room_event(
+            "sim-room-25",
+            sk,
+            sealed,
+            dags[sender.to_u64()].select_parents(),
+            dags[sender.to_u64()].next_lamport_ts(),
+        )?
+        let wire = encode_room_event(ev)?
+        let _ = sync_sets[sender.to_u64()].insert_ciphertext(wire)
+        let _ = dags[sender.to_u64()].insert(move ev)?
+
+        let dst: u32 = 0
+        while dst < peer_count {
+            if dst != sender {
+                if !net.send(sender, dst, wire) && dst < 20 {
+                    online_random_drops += 1
+                }
+            }
+            dst += 1
+        }
+        sender += 1
+    }
+
+    // Trigger simulated I2P tunnel rebuild drops mid-flight on peers 3, 7, 12
+    let rebuild_drops: u64 = net.trigger_tunnel_rebuild(3)
+        + net.trigger_tunnel_rebuild(7)
+        + net.trigger_tunnel_rebuild(12)
+
+    // Deliver surviving in-flight I2P packets
+    loop {
+        let .Some(pkt) = net.deliver_next() else { break }
+        let ev = decode_room_event(pkt.payload)?
+        let dst = pkt.to_peer.to_u64()
+        let _ = sync_sets[dst].insert_ciphertext(pkt.payload)
+        let _ = dags[dst].insert(move ev)?
+    }
+
+    // Phase 2: Peer 0 emits a real signed MemberRevoke event for peer 24 and calls real rotate_on_revoke!
+    let s0 = make_seed(1)
+    let sk0 = bloodchat.crypto.SecretKey.take(mut s0)
+    defer bloodchat.crypto.SecretKey.wipe(move sk0)
+
+    let es1_p0 = epoch1_sec
+    let gc0_e1 = GroupCipher.init("sim-room-25", pubs[0], 1, mut es1_p0, pubs)?
+    let revoke_sealed = gc0_e1.seal(encode_payload(.MemberRevoke { member: pubs[24], new_epoch: 2 })?) catch {
+        e => { GroupCipher.wipe(move gc0_e1); fail e }
+    }
+    let revoke_ev = create_room_event(
+        "sim-room-25",
+        sk0,
+        revoke_sealed,
+        dags[0].select_parents(),
+        dags[0].next_lamport_ts(),
+    ) catch {
+        e => { GroupCipher.wipe(move gc0_e1); fail e }
+    }
+    let revoke_wire = encode_room_event(revoke_ev) catch {
+        e => { GroupCipher.wipe(move gc0_e1); fail e }
+    }
+    let _ = sync_sets[0].insert_ciphertext(revoke_wire)
+    let _ = dags[0].insert(move revoke_ev) catch {
+        e => { GroupCipher.wipe(move gc0_e1); fail e }
+    }
+
+    // Real GroupCipher.rotate_on_revoke on peer 0 -> epoch 2
+    let epoch2_sec = make_seed(222)
+    let es2_p0 = epoch2_sec
+    let gc0_e2 = GroupCipher.rotate_on_revoke(move gc0_e1, pubs[24], mut es2_p0)?
+    defer GroupCipher.wipe(move gc0_e2)
+
+    let post_revoke_sealed = gc0_e2.seal(encode_payload(.ChatText { text: "post-revoke-secret" })?)?
+    let ev_e2 = create_room_event(
+        "sim-room-25",
+        sk0,
+        post_revoke_sealed,
+        dags[0].select_parents(),
+        dags[0].next_lamport_ts(),
+    )?
+    let wire_e2 = encode_room_event(ev_e2)?
+    let _ = sync_sets[0].insert_ciphertext(wire_e2)
+    let _ = dags[0].insert(move ev_e2)?
+
+    // Verify revoked peer 24 building an epoch-2 cipher with the OLD epoch-1 secret fails AuthFailed!
+    let es1_p24 = epoch1_sec
+    let gc24 = GroupCipher.init("sim-room-25", pubs[24], 2, mut es1_p24, pubs)?
+    defer GroupCipher.wipe(move gc24)
+    assert (try gc24.open_event(decode_room_event(wire_e2)?)) is .Err(.AuthFailed)
+
+    let es1_p1 = epoch1_sec
+    let gc1_e1 = GroupCipher.init("sim-room-25", pubs[1], 1, mut es1_p1, pubs)?
+    let es2_p1 = epoch2_sec
+    let gc1_e2 = GroupCipher.rotate_on_revoke(move gc1_e1, pubs[24], mut es2_p1)?
+    defer GroupCipher.wipe(move gc1_e2)
+    let opened_e2 = gc1_e2.open_event(decode_room_event(wire_e2)?)?
+    assert std.bytes.eq(opened_e2, encode_payload(.ChatText { text: "post-revoke-secret" })?)
+
+    // Phase 3: Offline active peers 20, 21, 22 rejoin; run wire reconciliation OVER SimNet!
+    net.set_online(20, true)
+    net.set_online(21, true)
+    net.set_online(22, true)
+    let sync_net = bloodchat.core.SimNet.new(peer_count, bloodchat.core.SimConfig {
+        seed: seed + 1,
+        min_latency_ns: bloodchat.core.I2P_MIN_LATENCY_NS,
+        max_latency_ns: bloodchat.core.I2P_MAX_LATENCY_NS,
+        drop_bps: 0, // reliable SAM stream reconciliation over I2P latency
+    })
+
+    let hub = bloodchat.ext_sync.ReconcileSet.new()
+    let r: u32 = 0
+    while r < 23 {
+        simnet_reconcile_over_wire(mut sync_net, 24, r, mut hub, sync_sets[r.to_u64()])?
+        r += 1
+    }
+    let r2: u32 = 0
+    while r2 < 23 {
+        simnet_reconcile_over_wire(mut sync_net, r2, 24, mut sync_sets[r2.to_u64()], hub)?
+        r2 += 1
+    }
+    assert sync_net.delivered_count > 0
+
+    // Apply all wire-reconciled events into each active peer's RoomDag
+    let k: u32 = 0
+    while k < 23 {
+        let ki = k.to_u64()
+        for idx in 0..sync_sets[ki].records.len() {
+            let rec = sync_sets[ki].records[idx]
+            let ev = decode_room_event(rec.ciphertext)?
+            let _ = dags[ki].insert(move ev)?
+        }
+        k += 1
+    }
+
+    let root0 = dags[0].merkle_root()
+    let len0 = dags[0].visible_len()
+    assert len0 == 12 // 10 epoch-1 events + 1 MemberRevoke event + 1 epoch-2 event
+    let c: u32 = 1
+    while c < 23 {
+        assert dags[c.to_u64()].pending_orphans.is_empty()
+        assert dags[c.to_u64()].visible_len() == len0
+        assert std.bytes.eq(dags[c.to_u64()].merkle_root(), root0)
+        c += 1
+    }
+
+    (root0, len0, online_random_drops, rebuild_drops)
+}
+
+priv fn seeded_next_bytes(st: std.sync.Shared<std.sync.Mutex<u64>>, n: u64) -> Vec<u8> {
+    st.with_mutex(|mut x: u64| {
+        let out = std.bytes.Bytes.with_capacity(n)
+        let i: u64 = 0
+        while i < n {
+            x = x ^ (x >> 12)
+            x = x ^ (x << 25)
+            x = x ^ (x >> 27)
+            let mixed = x.wrapping_mul(2685821657736338717u64)
+            out.push_byte((mixed & 0xFFu64).to_u8())
+            i += 1
+        }
+        out.into_vec()
+    })
+}
+
+priv layer SeededRandom(seed: u64): std.sys.Random {
+    let st: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex(seed);
+
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        seeded_next_bytes(st, n)
+    }
+}
+
+test "25-peer I2P SimNet latency, tunnel-drop, rejoin, and revocation suite converges identically from fixed seeds" {
+    let (root_a, count_a, rand_drops_a, rebuild_drops_a) = provide {
+        SeededRandom(20261230),
+        bloodchat.crypto.Crypto.PureBlood,
+    } {
+        run_25_peer_i2p_sim(20261230)?
+    }
+    let (root_b, count_b, rand_drops_b, rebuild_drops_b) = provide {
+        SeededRandom(20261230),
+        bloodchat.crypto.Crypto.PureBlood,
+    } {
+        run_25_peer_i2p_sim(20261230)?
+    }
+    assert std.bytes.eq(root_a, root_b)
+    assert count_a == count_b
+    assert rand_drops_a == rand_drops_b
+    assert rebuild_drops_a == rebuild_drops_b
+    assert rand_drops_a > 0
+    assert rebuild_drops_a > 0
+}
+
+// ---------------------------------------------------------------------------
+// pkg/verify exhaustive model-checking proof + real GroupCipher conformance property
+// ---------------------------------------------------------------------------
+
+@derive(Copy, std.Eq, std.Hash)
+priv struct RoomModelState {
+    active_mask: u8,
+    revoked_mask: u8,
+    key_holders_mask: u8,
+    epoch: u8,
+    max_epoch_seen: u8,
+    revoked_decrypted: bool,
+}
+
+@derive(Copy, std.Eq)
+priv enum RoomAction {
+    Join(u8),
+    Revoke(u8),
+    SendEpochMsg(u8),
+}
+
+@derive(Copy)
+priv struct RoomMembershipModel {
+    max_peers: u8,
+    max_epoch: u8,
+}
+
+impl verify.Model<RoomModelState, RoomAction> for RoomMembershipModel {
+    fn init(_m: Self, mut out: Vec<RoomModelState>) {
+        out.push(RoomModelState {
+            active_mask: 1u8,
+            revoked_mask: 0u8,
+            key_holders_mask: 1u8,
+            epoch: 1u8,
+            max_epoch_seen: 1u8,
+            revoked_decrypted: false,
+        })
+    }
+
+    fn actions(m: Self, s: RoomModelState, mut out: Vec<RoomAction>) {
+        let p: u8 = 0
+        while p < m.max_peers {
+            let bit = 1u8 << p
+            if (s.active_mask & bit) == 0u8 && s.epoch < m.max_epoch {
+                out.push(.Join(p))
+            }
+            if p > 0u8 && (s.active_mask & bit) != 0u8 && s.epoch < m.max_epoch {
+                out.push(.Revoke(p))
+            }
+            if (s.active_mask & bit) != 0u8 {
+                out.push(.SendEpochMsg(p))
+            }
+            p += 1
+        }
+    }
+
+    fn step(m: Self, s: RoomModelState, a: RoomAction) -> Option<RoomModelState> {
+        match a {
+            .Join(p) => {
+                if p >= m.max_peers || s.epoch >= m.max_epoch { return .None }
+                let bit = 1u8 << p
+                if (s.active_mask & bit) != 0u8 {
+                    return .None
+                }
+                let next_active = s.active_mask | bit
+                let next_revoked = s.revoked_mask & (0xFFu8 ^ bit)
+                let next_epoch = s.epoch + 1u8
+                .Some(RoomModelState {
+                    active_mask: next_active,
+                    revoked_mask: next_revoked,
+                    key_holders_mask: next_active,
+                    epoch: next_epoch,
+                    max_epoch_seen: if next_epoch > s.max_epoch_seen { next_epoch } else { s.max_epoch_seen },
+                    revoked_decrypted: s.revoked_decrypted,
+                })
+            }
+            .Revoke(p) => {
+                if p >= m.max_peers || p == 0u8 || s.epoch >= m.max_epoch { return .None }
+                let bit = 1u8 << p
+                if (s.active_mask & bit) == 0u8 { return .None }
+                let next_active = s.active_mask & (0xFFu8 ^ bit)
+                let next_revoked = s.revoked_mask | bit
+                let next_epoch = s.epoch + 1u8
+                .Some(RoomModelState {
+                    active_mask: next_active,
+                    revoked_mask: next_revoked,
+                    key_holders_mask: next_active,
+                    epoch: next_epoch,
+                    max_epoch_seen: if next_epoch > s.max_epoch_seen { next_epoch } else { s.max_epoch_seen },
+                    revoked_decrypted: s.revoked_decrypted,
+                })
+            }
+            .SendEpochMsg(sender) => {
+                let bit = 1u8 << sender
+                if (s.active_mask & bit) == 0u8 { return .None }
+                let leaked = (s.key_holders_mask & s.revoked_mask) != 0u8
+                .Some(RoomModelState {
+                    active_mask: s.active_mask,
+                    revoked_mask: s.revoked_mask,
+                    key_holders_mask: s.key_holders_mask,
+                    epoch: s.epoch,
+                    max_epoch_seen: s.max_epoch_seen,
+                    revoked_decrypted: s.revoked_decrypted || leaked,
+                })
+            }
+        }
+    }
+
+    fn check(_m: Self, s: RoomModelState, mut broken: Vec<verify.FailureId>) {
+        if (s.active_mask & s.revoked_mask) != 0u8 {
+            broken.push(verify.FailureId.invariant("membership", .Custom("active_and_revoked_overlap")))
+        }
+        if (s.key_holders_mask & s.revoked_mask) != 0u8 {
+            broken.push(verify.FailureId.invariant("key_rotation", .Custom("revoked_member_holds_epoch_key")))
+        }
+        if s.key_holders_mask != s.active_mask {
+            broken.push(verify.FailureId.invariant("key_rotation", .Custom("active_key_holder_mismatch")))
+        }
+        if s.epoch < s.max_epoch_seen {
+            broken.push(verify.FailureId.invariant("epoch_monotonicity", .Custom("epoch_regressed")))
+        }
+        if s.revoked_decrypted {
+            broken.push(verify.FailureId.invariant("forward_secrecy", .Custom("revoked_peer_decrypted")))
+        }
+    }
+}
+
+test "pkg/verify exhaustively proves membership and key-rotation invariants and checks real GroupCipher conformance" {
+    // 1. Exhaustive state-space model check
+    let model = RoomMembershipModel { max_peers: 4, max_epoch: 4 }
+    let sp = verify.spec<RoomMembershipModel, RoomModelState, RoomAction>(model)
+    let _space = sp.explore(verify.ExploreOptions {
+        name: "room_membership_and_key_rotation",
+        max_states: .None,
+        max_depth: .None,
+        deadlock: false,
+    })
+
+    // 2. Real GroupCipher conformance property via verify.property: drives actual add_member,
+    // rotate_on_revoke, seal, and open_event — fails immediately if GroupCipher rotation breaks!
+    provide {
+        std.sys.Random.Live,
+        bloodchat.crypto.Crypto.PureBlood,
+    } {
+        let s0 = make_seed(50)
+        let s1 = make_seed(51)
+        let s2 = make_seed(52)
+        let k0 = bloodchat.crypto.SecretKey.take(mut s0)
+        defer bloodchat.crypto.SecretKey.wipe(move k0)
+        let k1 = bloodchat.crypto.SecretKey.take(mut s1)
+        defer bloodchat.crypto.SecretKey.wipe(move k1)
+        let k2 = bloodchat.crypto.SecretKey.take(mut s2)
+        defer bloodchat.crypto.SecretKey.wipe(move k2)
+        let p0 = bloodchat.crypto.Crypto.sign_public(k0)
+        let p1 = bloodchat.crypto.Crypto.sign_public(k1)
+        let p2 = bloodchat.crypto.Crypto.sign_public(k2)
+
+        let sec1_a = make_seed(101)
+        let sec1_b = make_seed(101)
+        let sec1_c = make_seed(101)
+        let gc0 = GroupCipher.init("verify-room", p0, 1, mut sec1_a, [p0, p1, p2])?
+        let gc1 = GroupCipher.init("verify-room", p1, 1, mut sec1_b, [p0, p1, p2]) catch {
+            e => { GroupCipher.wipe(move gc0); fail e }
+        }
+        let gc2_revoked = GroupCipher.init("verify-room", p2, 1, mut sec1_c, [p0, p1, p2]) catch {
+            e => { GroupCipher.wipe(move gc0); GroupCipher.wipe(move gc1); fail e }
+        }
+        defer GroupCipher.wipe(move gc2_revoked)
+
+        // Revoke p2 via real rotate_on_revoke on active peers gc0 & gc1
+        let sec2_a = make_seed(102)
+        let sec2_b = make_seed(102)
+        let gc0_r = GroupCipher.rotate_on_revoke(move gc0, p2, mut sec2_a) catch {
+            e => { GroupCipher.wipe(move gc1); fail e }
+        }
+        defer GroupCipher.wipe(move gc0_r)
+        let gc1_r = GroupCipher.rotate_on_revoke(move gc1, p2, mut sec2_b)?
+        defer GroupCipher.wipe(move gc1_r)
+
+        assert gc0_r.epoch == 2 && gc1_r.epoch == 2
+        assert !gc0_r.is_active(p2) && gc0_r.is_revoked(p2)
+        assert gc0_r.is_active(p0) && gc0_r.is_active(p1)
+
+        // Active peer p0 seals post-revocation event -> active p1 opens it, revoked p2 CANNOT!
+        let post_s = gc0_r.seal("post-revoke-check")?
+        let post_ev = create_room_event("verify-room", k0, post_s, [], 1)?
+        let opened = gc1_r.open_event(decode_room_event(encode_room_event(post_ev)?)?)?
+        assert std.bytes.eq(opened, "post-revoke-check")
+        let stale_e2_sec = make_seed(101)
+        let gc2_stale_e2 = GroupCipher.init("verify-room", p2, 2, mut stale_e2_sec, [p0, p1, p2])?
+        defer GroupCipher.wipe(move gc2_stale_e2)
+        assert (try gc2_stale_e2.open_event(decode_room_event(encode_room_event(post_ev)?)?)) is .Err(.AuthFailed)
+        assert (try gc2_revoked.open_event(post_ev)) is .Err(.EpochMismatch)
+    }
+}
+
+test "room payload, event, and invite URI decoders fuzzing with std.Tape never panic" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let len = t.pick(256)
+    let buf = std.bytes.Bytes.new()
+    for _ in 0..len {
+        buf.push_byte(t.draw<u8>())
+    }
+    let view = buf.view_of()
+    let r1 = try decode_payload(view)
+    let r2 = try decode_room_event(view)
+    assert (r1 is .Ok(_) || r1 is .Err(_)) && (r2 is .Ok(_) || r2 is .Err(_))
+    if (try std.text.from_utf8_slice(view)) is .Ok(s) {
+        let r3 = try parse_invite_uri(s)
+        assert r3 is .Ok(_) || r3 is .Err(_)
+    }
+}
+
+priv layer DummyKemBackendRooms(): bloodchat.crypto.KemBackend {
+    fn generate(mut _pk: [u8], mut _sk: [u8], _coins: [u8]) -> i32 { -1 }
+    fn encap(mut _ct: [u8], mut _ss: [u8], _pk: [u8], _coins: [u8]) -> i32 { -1 }
+    fn decap(mut _ss: [u8], _ct: [u8], _sk: [u8]) -> i32 { -1 }
+}
+
+test "ext-rooms creates invites and signed DAG events directly from ext-identity IdentityRecord" {
+    provide {
+        std.sys.Random.Live,
+        DummyKemBackendRooms,
+        bloodchat.crypto.Crypto.PureBlood,
+    } {
+        let valid_pub_b64 = "QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQQ=="
+        let alice = bloodchat.ext_identity.IdentityRecord.generate(false, valid_pub_b64, [])?
+        defer bloodchat.ext_identity.IdentityRecord.wipe(move alice)
+
+        let inv = create_invite_from_identity("id-room", alice, 1, 9000000000)?
+        let uri = format_invite_uri(inv)?
+        let parsed = parse_invite_uri(uri)?
+        verify_invite(parsed, 1000000000)?
+        assert std.bytes.eq(parsed.inviter_pub, alice.public.ed25519_pub)
+
+        let sec = make_seed(77)
+        let gc = GroupCipher.init("id-room", alice.public.ed25519_pub, 1, mut sec, [alice.public.ed25519_pub])?
+        defer GroupCipher.wipe(move gc)
+        let sealed = gc.seal(encode_payload(.ChatText { text: "from identity" })?)?
+        let ev = create_room_event_from_identity("id-room", alice, sealed, [], 1)?
+        verify_room_event(ev)?
+        assert std.bytes.eq(ev.author_pub, alice.public.ed25519_pub)
+    }
+}

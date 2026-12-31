@@ -1,4 +1,9 @@
 Package {
     name: "bloodchat.ext_directory"
     caps: []
+    test_caps: [.Random]
+    deps: [
+        Dep { name: "bloodchat.core", allow_ffi: true }
+        Dep { name: "bloodchat.crypto", allow_ffi: true }
+    ]
 }

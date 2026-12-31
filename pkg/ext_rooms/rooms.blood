@@ -1,0 +1,1668 @@
+namespace bloodchat.ext_rooms;
+
+pub const PROTOCOL_ID: str = "bc/rooms/1";
+pub const INVITE_PREFIX: str = "bloodchat://join/";
+pub const MAX_ROOM_ID_LEN: u64 = 64;
+pub const MAX_TEXT_LEN: u64 = 16384;
+pub const MAX_CUSTOM_KIND_LEN: u64 = 128;
+pub const MAX_CUSTOM_DATA_LEN: u64 = 65536;
+pub const MAX_PARENTS: u64 = 16;
+pub const MAX_CIPHERTEXT_LEN: u64 = 131072;
+pub const MAX_RATCHET_SKIP: u32 = 4096;
+pub const MAX_ARCHIVED_EPOCHS: u64 = 4;
+pub const MAX_LAMPORT_JUMP: u64 = 1000000;
+pub const MAX_PENDING_ORPHANS: u64 = 256;
+
+@derive(Copy, std.Eq)
+pub enum RoomError {
+    InvalidInvite,
+    InviteExpired,
+    InvalidSignature,
+    InvalidPayload,
+    InvalidEvent,
+    AuthFailed,
+    EpochMismatch,
+    MemberRevoked,
+    UnknownSender,
+    ReplayDetected,
+    TooLarge,
+    CryptoFailed,
+}
+
+// ---------------------------------------------------------------------------
+// Helpers: canonical encoding, hex, byte comparison
+// ---------------------------------------------------------------------------
+
+priv fn push_u16_be(mut out: std.bytes.Bytes, v: u16) {
+    out.push_byte(((v >> 8) & 0xFFu16).to_u8())
+    out.push_byte((v & 0xFFu16).to_u8())
+}
+
+priv fn push_u32_be(mut out: std.bytes.Bytes, v: u32) {
+    out.push_byte(((v >> 24) & 0xFFu32).to_u8())
+    out.push_byte(((v >> 16) & 0xFFu32).to_u8())
+    out.push_byte(((v >> 8) & 0xFFu32).to_u8())
+    out.push_byte((v & 0xFFu32).to_u8())
+}
+
+priv fn push_u64_be(mut out: std.bytes.Bytes, v: u64) {
+    out.push_byte(((v >> 56) & 0xFFu64).to_u8())
+    out.push_byte(((v >> 48) & 0xFFu64).to_u8())
+    out.push_byte(((v >> 40) & 0xFFu64).to_u8())
+    out.push_byte(((v >> 32) & 0xFFu64).to_u8())
+    out.push_byte(((v >> 24) & 0xFFu64).to_u8())
+    out.push_byte(((v >> 16) & 0xFFu64).to_u8())
+    out.push_byte(((v >> 8) & 0xFFu64).to_u8())
+    out.push_byte((v & 0xFFu64).to_u8())
+}
+
+priv fn read_u16_be(data: [u8], pos: u64) -> u16 fails { RoomError } {
+    if pos + 2 > data.len { fail .InvalidPayload }
+    (data[pos].to_u16() << 8) | data[pos + 1].to_u16()
+}
+
+priv fn read_u32_be(data: [u8], pos: u64) -> u32 fails { RoomError } {
+    if pos + 4 > data.len { fail .InvalidPayload }
+    (data[pos].to_u32() << 24)
+        | (data[pos + 1].to_u32() << 16)
+        | (data[pos + 2].to_u32() << 8)
+        | data[pos + 3].to_u32()
+}
+
+priv fn read_u64_be(data: [u8], pos: u64) -> u64 fails { RoomError } {
+    if pos + 8 > data.len { fail .InvalidPayload }
+    (data[pos].to_u64() << 56)
+        | (data[pos + 1].to_u64() << 48)
+        | (data[pos + 2].to_u64() << 40)
+        | (data[pos + 3].to_u64() << 32)
+        | (data[pos + 4].to_u64() << 24)
+        | (data[pos + 5].to_u64() << 16)
+        | (data[pos + 6].to_u64() << 8)
+        | data[pos + 7].to_u64()
+}
+
+priv fn read_arr32(data: [u8], pos: u64) -> [u8; 32] fails { RoomError } {
+    if pos + 32 > data.len { fail .InvalidPayload }
+    let out = [0u8; 32]
+    for i in 0..32 { out[i] = data[pos + i] }
+    out
+}
+
+priv fn read_arr64(data: [u8], pos: u64) -> [u8; 64] fails { RoomError } {
+    if pos + 64 > data.len { fail .InvalidPayload }
+    let out = [0u8; 64]
+    for i in 0..64 { out[i] = data[pos + i] }
+    out
+}
+
+priv fn eq_arr32(a: [u8; 32], b: [u8; 32]) -> bool {
+    std.bytes.eq(a, b)
+}
+
+/// Lexicographic comparison of two 32-byte IDs: returns -1 if a < b, 0 if equal, 1 if a > b.
+priv fn cmp_arr32(a: [u8; 32], b: [u8; 32]) -> i32 {
+    for i in 0..32 {
+        if a[i] < b[i] { return -1 }
+        if a[i] > b[i] { return 1 }
+    }
+    0
+}
+
+priv fn is_valid_room_id(room_id: str) -> bool {
+    let n = room_id.len()
+    if n == 0 || n > MAX_ROOM_ID_LEN { return false }
+    for i in 0..n {
+        let c = room_id.byte(i)
+        let ok = (c >= 'a' && c <= 'z')
+            || (c >= 'A' && c <= 'Z')
+            || (c >= '0' && c <= '9')
+            || c == '-' || c == '_'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn hex_nibble(v: u8) -> u8 {
+    if v < 10u8 { '0' + v } else { 'a' + (v - 10u8) }
+}
+
+priv fn encode_hex(data: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..data.len {
+        let b = data[i]
+        out.push_byte(hex_nibble((b >> 4) & 0x0Fu8))
+        out.push_byte(hex_nibble(b & 0x0Fu8))
+    }
+    out.to_str() catch { std.Malformed { .. } => "0" }
+}
+
+priv fn decode_hex_char(c: u8) -> u8 fails { RoomError } {
+    if c >= '0' && c <= '9' { return c - '0' }
+    if c >= 'a' && c <= 'f' { return c - 'a' + 10u8 }
+    if c >= 'A' && c <= 'F' { return c - 'A' + 10u8 }
+    fail .InvalidInvite
+}
+
+priv fn decode_hex(s: str) -> Vec<u8> fails { RoomError } {
+    let bs = std.bytes.of_str(s)
+    if bs.len() % 2 != 0 { fail .InvalidInvite }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < bs.len() {
+        let hi = decode_hex_char(bs[i])?
+        let lo = decode_hex_char(bs[i + 1])?
+        out.push_byte((hi << 4) | lo)
+        i += 2
+    }
+    out.into_vec()
+}
+
+// ---------------------------------------------------------------------------
+// 1. Signed Private Room Invites: bloodchat://join/<room_id>?peer=<b32>&token=<hex>
+// ---------------------------------------------------------------------------
+
+pub struct RoomInvite {
+    pub room_id: str,
+    pub inviter_peer: bloodchat.core.PeerAddr,
+    pub inviter_pub: [u8; 32],
+    pub epoch: u32,
+    pub expires_at_ns: u64,
+    pub nonce: [u8; 16],
+    pub signature: [u8; 64],
+}
+
+priv fn invite_transcript(
+    room_id: str,
+    peer_str: str,
+    inviter_pub: [u8; 32],
+    epoch: u32,
+    expires_at_ns: u64,
+    nonce: [u8; 16],
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("bloodchat-room-invite-v1")
+    push_u16_be(mut out, room_id.len().to_u16())
+    out.push_str(room_id)
+    push_u16_be(mut out, peer_str.len().to_u16())
+    out.push_str(peer_str)
+    out.push_bytes(inviter_pub)
+    push_u32_be(mut out, epoch)
+    push_u64_be(mut out, expires_at_ns)
+    out.push_bytes(nonce)
+    out.into_vec()
+}
+
+/// Creates a signed private room invite referencing the inviter's `.b32.i2p` address.
+pub fn create_invite(
+    room_id: str,
+    inviter_peer: bloodchat.core.PeerAddr,
+    inviter_sign_key: bloodchat.crypto.SecretKey,
+    epoch: u32,
+    expires_at_ns: u64,
+) -> RoomInvite needs { bloodchat.crypto.Crypto } fails { RoomError } {
+    if !is_valid_room_id(room_id) { fail .InvalidInvite }
+    let inviter_pub = bloodchat.crypto.Crypto.sign_public(inviter_sign_key)
+    let rnd = bloodchat.crypto.Crypto.random_bytes(16) catch { _ => fail .CryptoFailed }
+    if rnd.len() != 16 { fail .CryptoFailed }
+    let nonce = [0u8; 16]
+    for i in 0..16 { nonce[i] = rnd[i] }
+
+    let peer_str = inviter_peer.as_str()
+    let msg = invite_transcript(room_id, peer_str, inviter_pub, epoch, expires_at_ns, nonce)
+    let signature = bloodchat.crypto.Crypto.sign(inviter_sign_key, msg)
+    let owned_peer = bloodchat.core.PeerAddr.parse(peer_str) catch {
+        bloodchat.core.InvalidPeer {} => fail .InvalidInvite
+    }
+    RoomInvite {
+        room_id: room_id.clone(),
+        inviter_peer: owned_peer,
+        inviter_pub,
+        epoch,
+        expires_at_ns,
+        nonce,
+        signature,
+    }
+}
+
+/// Encodes a signed invite as `bloodchat://join/<room_id>?peer=<b32>&token=<hex>`.
+pub fn format_invite_uri(invite: RoomInvite) -> str fails { RoomError } {
+    if !is_valid_room_id(invite.room_id) { fail .InvalidInvite }
+    let token_buf = std.bytes.Bytes.new()
+    token_buf.push_byte(1u8) // token format version
+    token_buf.push_bytes(invite.inviter_pub)
+    push_u32_be(mut token_buf, invite.epoch)
+    push_u64_be(mut token_buf, invite.expires_at_ns)
+    token_buf.push_bytes(invite.nonce)
+    token_buf.push_bytes(invite.signature)
+    let token_hex = encode_hex(token_buf.view_of())
+    let peer_str = invite.inviter_peer.as_str()
+    "${INVITE_PREFIX}${invite.room_id}?peer=${peer_str}&token=${token_hex}"
+}
+
+/// Parses a `bloodchat://join/<room_id>?peer=<b32>&token=<hex>` invite URI.
+pub fn parse_invite_uri(uri: str) -> RoomInvite fails { RoomError } {
+    if uri.len() > 1024 { fail .TooLarge }
+    if !std.text.starts_with(uri, INVITE_PREFIX) { fail .InvalidInvite }
+    let bs = std.bytes.of_str(uri)
+    let prefix_len = INVITE_PREFIX.len()
+
+    let q_pos: Option<u64> = .None
+    for i in prefix_len..bs.len() {
+        if bs[i] == '?' {
+            q_pos = .Some(i)
+            break
+        }
+    }
+    let .Some(q) = q_pos else { fail .InvalidInvite }
+    let room_id = std.text.from_utf8_slice(bs[prefix_len..q]) catch {
+        std.Malformed { .. } => fail .InvalidInvite
+    }
+    if !is_valid_room_id(room_id) { fail .InvalidInvite }
+
+    let amp_pos: Option<u64> = .None
+    for i in (q + 1)..bs.len() {
+        if bs[i] == '&' {
+            amp_pos = .Some(i)
+            break
+        }
+    }
+    let .Some(amp) = amp_pos else { fail .InvalidInvite }
+    let part1 = std.text.from_utf8_slice(bs[(q + 1)..amp]) catch {
+        std.Malformed { .. } => fail .InvalidInvite
+    }
+    let part2 = std.text.from_utf8_slice(bs[(amp + 1)..bs.len()]) catch {
+        std.Malformed { .. } => fail .InvalidInvite
+    }
+
+    if !std.text.starts_with(part1, "peer=") || !std.text.starts_with(part2, "token=") {
+        fail .InvalidInvite
+    }
+    let p1_bs = std.bytes.of_str(part1)
+    let p2_bs = std.bytes.of_str(part2)
+    let peer_str = std.text.from_utf8_slice(p1_bs[5..p1_bs.len()]) catch {
+        std.Malformed { .. } => fail .InvalidInvite
+    }
+    let token_hex = std.text.from_utf8_slice(p2_bs[6..p2_bs.len()]) catch {
+        std.Malformed { .. } => fail .InvalidInvite
+    }
+    let inviter_peer = bloodchat.core.PeerAddr.parse(peer_str) catch {
+        bloodchat.core.InvalidPeer {} => fail .InvalidInvite
+    }
+
+    let token = decode_hex(token_hex)?
+    // 1 + 32 + 4 + 8 + 16 + 64 = 125 bytes
+    if token.len() != 125 || token[0] != 1u8 { fail .InvalidInvite }
+    let inviter_pub = read_arr32(token, 1)?
+    let epoch = read_u32_be(token, 33)?
+    let expires_at_ns = read_u64_be(token, 37)?
+    let nonce = [0u8; 16]
+    for i in 0..16 { nonce[i] = token[45 + i] }
+    let signature = read_arr64(token, 61)?
+
+    RoomInvite {
+        room_id,
+        inviter_peer,
+        inviter_pub,
+        epoch,
+        expires_at_ns,
+        nonce,
+        signature,
+    }
+}
+
+/// Verifies the invite's Ed25519 signature and expiration timestamp.
+pub fn verify_invite(invite: RoomInvite, now_ns: u64) needs { bloodchat.crypto.Crypto } fails { RoomError } {
+    if !is_valid_room_id(invite.room_id) { fail .InvalidInvite }
+    if invite.expires_at_ns != 0 && now_ns > invite.expires_at_ns { fail .InviteExpired }
+    let msg = invite_transcript(
+        invite.room_id,
+        invite.inviter_peer.as_str(),
+        invite.inviter_pub,
+        invite.epoch,
+        invite.expires_at_ns,
+        invite.nonce,
+    )
+    if !bloodchat.crypto.Crypto.verify(invite.inviter_pub, msg, invite.signature) {
+        fail .InvalidSignature
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Typed Room Payloads (chat/text, chat/reaction, app/*, membership)
+// ---------------------------------------------------------------------------
+
+pub enum RoomPayload {
+    ChatText { text: str },
+    ChatReaction { target_event_id: [u8; 32], emoji: str },
+    AppCustom { kind: str, data: Vec<u8> },
+    MemberJoin { member: [u8; 32], peer: str },
+    MemberRevoke { member: [u8; 32], new_epoch: u32 },
+}
+
+pub fn encode_payload(payload: RoomPayload) -> Vec<u8> fails { RoomError } {
+    let out = std.bytes.Bytes.new()
+    match payload {
+        .ChatText { text } => {
+            if text.len() > MAX_TEXT_LEN { fail .TooLarge }
+            out.push_byte(1u8)
+            push_u32_be(mut out, text.len().to_u32())
+            out.push_str(text)
+        }
+        .ChatReaction { target_event_id, emoji } => {
+            if emoji.len() == 0 || emoji.len() > 64 { fail .InvalidPayload }
+            out.push_byte(2u8)
+            out.push_bytes(target_event_id)
+            push_u16_be(mut out, emoji.len().to_u16())
+            out.push_str(emoji)
+        }
+        .AppCustom { kind, data } => {
+            if !std.text.starts_with(kind, "app/") || kind.len() > MAX_CUSTOM_KIND_LEN {
+                fail .InvalidPayload
+            }
+            if data.len() > MAX_CUSTOM_DATA_LEN { fail .TooLarge }
+            out.push_byte(3u8)
+            push_u16_be(mut out, kind.len().to_u16())
+            out.push_str(kind)
+            push_u32_be(mut out, data.len().to_u32())
+            out.push_bytes(data)
+        }
+        .MemberJoin { member, peer } => {
+            let _ = bloodchat.core.PeerAddr.parse(peer) catch {
+                bloodchat.core.InvalidPeer {} => fail .InvalidPayload
+            }
+            out.push_byte(4u8)
+            out.push_bytes(member)
+            push_u16_be(mut out, peer.len().to_u16())
+            out.push_str(peer)
+        }
+        .MemberRevoke { member, new_epoch } => {
+            out.push_byte(5u8)
+            out.push_bytes(member)
+            push_u32_be(mut out, new_epoch)
+        }
+    }
+    out.into_vec()
+}
+
+pub fn decode_payload(raw: [u8]) -> RoomPayload fails { RoomError } {
+    if raw.len < 2 { fail .InvalidPayload }
+    let tag = raw[0]
+    if tag == 1u8 {
+        let n = read_u32_be(raw, 1)?.to_u64()
+        if n > MAX_TEXT_LEN || 5 + n != raw.len { fail .InvalidPayload }
+        let text = std.text.from_utf8_slice(raw[5..(5 + n)]) catch {
+            std.Malformed { .. } => fail .InvalidPayload
+        }
+        return .ChatText { text }
+    }
+    if tag == 2u8 {
+        let target_event_id = read_arr32(raw, 1)?
+        let n = read_u16_be(raw, 33)?.to_u64()
+        if n == 0 || n > 64 || 35 + n != raw.len { fail .InvalidPayload }
+        let emoji = std.text.from_utf8_slice(raw[35..(35 + n)]) catch {
+            std.Malformed { .. } => fail .InvalidPayload
+        }
+        return .ChatReaction { target_event_id, emoji }
+    }
+    if tag == 3u8 {
+        let klen = read_u16_be(raw, 1)?.to_u64()
+        if klen == 0 || klen > MAX_CUSTOM_KIND_LEN || 3 + klen + 4 > raw.len { fail .InvalidPayload }
+        let kind = std.text.from_utf8_slice(raw[3..(3 + klen)]) catch {
+            std.Malformed { .. } => fail .InvalidPayload
+        }
+        if !std.text.starts_with(kind, "app/") { fail .InvalidPayload }
+        let dlen = read_u32_be(raw, 3 + klen)?.to_u64()
+        let start = 7 + klen
+        if dlen > MAX_CUSTOM_DATA_LEN || start + dlen != raw.len { fail .InvalidPayload }
+        let buf = std.bytes.Bytes.new()
+        buf.push_bytes(raw[start..(start + dlen)])
+        return .AppCustom { kind, data: buf.into_vec() }
+    }
+    if tag == 4u8 {
+        let member = read_arr32(raw, 1)?
+        let plen = read_u16_be(raw, 33)?.to_u64()
+        if 35 + plen != raw.len { fail .InvalidPayload }
+        let peer = std.text.from_utf8_slice(raw[35..(35 + plen)]) catch {
+            std.Malformed { .. } => fail .InvalidPayload
+        }
+        let _ = bloodchat.core.PeerAddr.parse(peer) catch {
+            bloodchat.core.InvalidPeer {} => fail .InvalidPayload
+        }
+        return .MemberJoin { member, peer }
+    }
+    if tag == 5u8 {
+        if raw.len != 37 { fail .InvalidPayload }
+        let member = read_arr32(raw, 1)?
+        let new_epoch = read_u32_be(raw, 33)?
+        return .MemberRevoke { member, new_epoch }
+    }
+    fail .InvalidPayload
+}
+
+// ---------------------------------------------------------------------------
+// 3. GroupCipher v0.1: Ratcheted Sender Keys with Epoch Rotation on Revocation
+// ---------------------------------------------------------------------------
+
+priv fn derive_msg_key(
+    room_id: str,
+    epoch: u32,
+    sender_pub: [u8; 32],
+    sender_salt: [u8; 16],
+    msg_index: u32,
+    epoch_secret: [u8; 32],
+) -> bloodchat.crypto.SecretKey needs { bloodchat.crypto.Crypto } {
+    let info = std.bytes.Bytes.new()
+    info.push_str("bloodchat-sender-msg-key-v3:")
+    info.push_str(room_id)
+    push_u32_be(mut info, epoch)
+    info.push_bytes(sender_salt)
+    push_u32_be(mut info, msg_index)
+    bloodchat.crypto.Crypto.hkdf(sender_pub, epoch_secret, info.view_of())
+}
+
+priv fn fresh_group_salt() -> [u8; 16] needs { bloodchat.crypto.Crypto } fails { RoomError } {
+    let rnd = bloodchat.crypto.Crypto.random_bytes(16) catch { _ => fail .CryptoFailed }
+    if rnd.len() != 16 { fail .CryptoFailed }
+    let out = [0u8; 16]
+    for i in 0..16 { out[i] = rnd[i] }
+    out
+}
+
+priv fn sender_aead_nonce(epoch: u32, msg_index: u32) -> [u8; 12] {
+    let nonce = [0u8; 12]
+    nonce[4] = ((epoch >> 24) & 0xFFu32).to_u8()
+    nonce[5] = ((epoch >> 16) & 0xFFu32).to_u8()
+    nonce[6] = ((epoch >> 8) & 0xFFu32).to_u8()
+    nonce[7] = (epoch & 0xFFu32).to_u8()
+    nonce[8] = ((msg_index >> 24) & 0xFFu32).to_u8()
+    nonce[9] = ((msg_index >> 16) & 0xFFu32).to_u8()
+    nonce[10] = ((msg_index >> 8) & 0xFFu32).to_u8()
+    nonce[11] = (msg_index & 0xFFu32).to_u8()
+    nonce
+}
+
+priv fn sender_aead_aad(
+    room_id: str,
+    epoch: u32,
+    sender_pub: [u8; 32],
+    sender_salt: [u8; 16],
+    msg_index: u32,
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("bloodchat-group-aead-v2:")
+    out.push_str(room_id)
+    push_u32_be(mut out, epoch)
+    out.push_bytes(sender_pub)
+    out.push_bytes(sender_salt)
+    push_u32_be(mut out, msg_index)
+    out.into_vec()
+}
+
+pub struct SealedGroupMessage {
+    pub epoch: u32,
+    pub sender_pub: [u8; 32],
+    pub sender_salt: [u8; 16],
+    pub msg_index: u32,
+    pub ciphertext: Vec<u8>,
+}
+
+priv struct ArchivedEpoch {
+    epoch: u32,
+    epoch_secret: Vec<u8>,
+    members: Vec<[u8; 32]>,
+}
+
+/// Linear Sender Keys group cipher for a single room member.
+/// Enforces explicit wiping of epoch secrets via `GroupCipher.wipe`, mixes a fresh per-session
+/// random `local_salt` to prevent nonce reuse on restarts, derives per-message keys in O(1)
+/// (supporting arbitrary message indices and late joiners without underflow), detects replays
+/// by `event_id` (preserving out-of-order and offline catch-up messages), retains up to
+/// `MAX_ARCHIVED_EPOCHS` old epoch secrets + member lists, and verifies Ed25519 signatures
+/// (`open_event` / `open_event_in_dag`) before decrypting.
+pub linear struct GroupCipher {
+    pub room_id: str,
+    pub local_pub: [u8; 32],
+    pub epoch: u32,
+    pub local_salt: [u8; 16],
+    priv epoch_secret: Vec<u8>,
+    priv archived_epochs: Vec<ArchivedEpoch>,
+    priv own_index: u32,
+    pub active_members: Vec<[u8; 32]>,
+    pub revoked_members: Vec<[u8; 32]>,
+    priv seen_event_ids: Map<str, bool>,
+}
+
+priv fn contains_member(list: Vec<[u8; 32]>, member: [u8; 32]) -> bool {
+    for i in 0..list.len() {
+        if eq_arr32(list[i], member) { return true }
+    }
+    false
+}
+
+/// Initializes a `GroupCipher` for `local_pub` at `epoch` with `epoch_secret`, a fresh
+/// per-session 16-byte random salt, and `active_members`.
+pub fn GroupCipher.init(
+    room_id: str,
+    local_pub: [u8; 32],
+    epoch: u32,
+    mut epoch_secret: [u8; 32],
+    active_members: Vec<[u8; 32]>,
+) -> GroupCipher needs { bloodchat.crypto.Crypto } fails { RoomError } {
+    if !is_valid_room_id(room_id) { fail .InvalidPayload }
+    let local_salt = fresh_group_salt()?
+    let sec_vec = std.bytes.Bytes.new()
+    sec_vec.push_bytes(epoch_secret)
+    for i in 0..32 { epoch_secret[i] = 0u8 }
+
+    GroupCipher {
+        room_id: room_id.clone(),
+        local_pub,
+        epoch,
+        local_salt,
+        epoch_secret: sec_vec.into_vec(),
+        archived_epochs: [],
+        own_index: 0,
+        active_members: active_members.clone(),
+        revoked_members: [],
+        seen_event_ids: Map.new<str, bool>(),
+    }
+}
+
+pub fn GroupCipher.is_revoked(cipher: GroupCipher, member: [u8; 32]) -> bool {
+    contains_member(cipher.revoked_members, member)
+}
+
+pub fn GroupCipher.is_active(cipher: GroupCipher, member: [u8; 32]) -> bool {
+    contains_member(cipher.active_members, member) && !contains_member(cipher.revoked_members, member)
+}
+
+/// Rotates to a new epoch when `joined_member` joins (or rejoins after a previous revocation).
+/// Every join starts a fresh epoch with a new secret so the joining member cannot read prior
+/// epochs, while allowing a previously revoked member to return via a new creator invite.
+pub fn GroupCipher.rotate_on_join(
+    move cipher: GroupCipher,
+    joined_member: [u8; 32],
+    mut new_epoch_secret: [u8; 32],
+) -> GroupCipher needs { bloodchat.crypto.Crypto } fails { RoomError } {
+    let GroupCipher {
+        room_id,
+        local_pub,
+        epoch,
+        local_salt: _,
+        epoch_secret,
+        archived_epochs,
+        own_index: _,
+        active_members,
+        revoked_members,
+        seen_event_ids,
+    } = cipher
+
+    let next_archived: Vec<ArchivedEpoch> = []
+    let start_idx: u64 = if archived_epochs.len() >= MAX_ARCHIVED_EPOCHS {
+        archived_epochs.len() - (MAX_ARCHIVED_EPOCHS - 1)
+    } else {
+        0
+    }
+    let i: u64 = 0
+    while i < archived_epochs.len() {
+        if i >= start_idx {
+            next_archived.push(ArchivedEpoch {
+                epoch: archived_epochs[i].epoch,
+                epoch_secret: archived_epochs[i].epoch_secret.clone(),
+                members: archived_epochs[i].members.clone(),
+            })
+        }
+        archived_epochs[i].epoch_secret.zeroize()
+        i += 1
+    }
+    next_archived.push(ArchivedEpoch {
+        epoch,
+        epoch_secret,
+        members: active_members.clone(),
+    })
+
+    let next_active = active_members.clone()
+    if !contains_member(next_active, joined_member) {
+        next_active.push(joined_member)
+    }
+    let next_revoked: Vec<[u8; 32]> = []
+    for j in 0..revoked_members.len() {
+        if !eq_arr32(revoked_members[j], joined_member) {
+            next_revoked.push(revoked_members[j])
+        }
+    }
+
+    let next_epoch = epoch + 1
+    let next_salt = fresh_group_salt() catch {
+        e => {
+            for k in 0..next_archived.len() { next_archived[k].epoch_secret.zeroize() }
+            for k in 0..32 { new_epoch_secret[k] = 0u8 }
+            fail e
+        }
+    }
+    let sec_vec = std.bytes.Bytes.new()
+    sec_vec.push_bytes(new_epoch_secret)
+    for j in 0..32 { new_epoch_secret[j] = 0u8 }
+
+    GroupCipher {
+        room_id,
+        local_pub,
+        epoch: next_epoch,
+        local_salt: next_salt,
+        epoch_secret: sec_vec.into_vec(),
+        archived_epochs: next_archived,
+        own_index: 0,
+        active_members: next_active,
+        revoked_members: next_revoked,
+        seen_event_ids,
+    }
+}
+
+/// Encrypts `plaintext` under the local sender's per-message key for the current epoch.
+pub fn GroupCipher.seal(
+    mut cipher: GroupCipher,
+    plaintext: [u8],
+) -> SealedGroupMessage needs { bloodchat.crypto.Crypto } fails { RoomError } {
+    if !cipher.is_active(cipher.local_pub) { fail .MemberRevoked }
+    let idx = cipher.own_index
+    let sec = [0u8; 32]
+    for i in 0..32 { sec[i] = cipher.epoch_secret[i] }
+    let msg_key = derive_msg_key(cipher.room_id, cipher.epoch, cipher.local_pub, cipher.local_salt, idx, sec)
+    for i in 0..32 { sec[i] = 0u8 }
+    defer bloodchat.crypto.SecretKey.wipe(move msg_key)
+
+    let nonce = sender_aead_nonce(cipher.epoch, idx)
+    let aad = sender_aead_aad(cipher.room_id, cipher.epoch, cipher.local_pub, cipher.local_salt, idx)
+    let ciphertext = bloodchat.crypto.Crypto.aead_seal(msg_key, nonce, aad, plaintext) catch {
+        _ => fail .CryptoFailed
+    }
+    cipher.own_index += 1
+    SealedGroupMessage {
+        epoch: cipher.epoch,
+        sender_pub: cipher.local_pub,
+        sender_salt: cipher.local_salt,
+        msg_index: idx,
+        ciphertext,
+    }
+}
+
+priv fn GroupCipher.find_epoch_secret_for_member(
+    cipher: GroupCipher,
+    epoch: u32,
+    member: [u8; 32],
+) -> Option<[u8; 32]> fails { RoomError } {
+    if epoch == cipher.epoch {
+        if cipher.is_revoked(member) { fail .MemberRevoked }
+        if !cipher.is_active(member) { fail .UnknownSender }
+        let out = [0u8; 32]
+        for i in 0..32 { out[i] = cipher.epoch_secret[i] }
+        return .Some(out)
+    }
+    if epoch > cipher.epoch {
+        fail .EpochMismatch
+    }
+    for i in 0..cipher.archived_epochs.len() {
+        if cipher.archived_epochs[i].epoch == epoch {
+            if !contains_member(cipher.archived_epochs[i].members, member) {
+                fail .UnknownSender
+            }
+            let out = [0u8; 32]
+            for j in 0..32 { out[j] = cipher.archived_epochs[i].epoch_secret[j] }
+            return .Some(out)
+        }
+    }
+    .None
+}
+
+/// Private helper: opens a `RoomEvent` after verifying its signature, epoch membership,
+/// and `event_id`-based replay protection (O(1) key derivation, zero underflow).
+priv fn GroupCipher.open_verified_event(
+    mut cipher: GroupCipher,
+    ev: RoomEvent,
+    allow_revoked_pre_epoch: bool,
+) -> Vec<u8> needs { bloodchat.crypto.Crypto } fails { RoomError } {
+    if ev.room_id != cipher.room_id { fail .InvalidEvent }
+    verify_room_event(ev)?
+    if cipher.is_revoked(ev.author_pub) && !(allow_revoked_pre_epoch && ev.epoch < cipher.epoch) {
+        fail .MemberRevoked
+    }
+    let .Some(sec) = cipher.find_epoch_secret_for_member(ev.epoch, ev.author_pub)? else {
+        fail .EpochMismatch
+    }
+
+    let eid_key = encode_hex(ev.event_id)
+    if (try cipher.seen_event_ids.get(eid_key)) is .Ok(_) {
+        for i in 0..32 { sec[i] = 0u8 }
+        fail .ReplayDetected
+    }
+
+    let msg_key = derive_msg_key(cipher.room_id, ev.epoch, ev.author_pub, ev.sender_salt, ev.msg_index, sec)
+    for i in 0..32 { sec[i] = 0u8 }
+    defer bloodchat.crypto.SecretKey.wipe(move msg_key)
+
+    let nonce = sender_aead_nonce(ev.epoch, ev.msg_index)
+    let aad = sender_aead_aad(cipher.room_id, ev.epoch, ev.author_pub, ev.sender_salt, ev.msg_index)
+    let plain = bloodchat.crypto.Crypto.aead_open(msg_key, nonce, aad, ev.ciphertext) catch {
+        _ => fail .AuthFailed
+    }
+    cipher.seen_event_ids.insert(eid_key, true)
+    plain
+}
+
+/// Verifies `ev`'s Ed25519 signature, epoch membership, and `event_id` uniqueness BEFORE decrypting.
+/// Refuses any event from a revoked member (use `open_event_in_dag` for causal pre-revocation catch-up).
+pub fn GroupCipher.open_event(
+    mut cipher: GroupCipher,
+    ev: RoomEvent,
+) -> Vec<u8> needs { bloodchat.crypto.Crypto } fails { RoomError } {
+    cipher.open_verified_event(ev, false)?
+}
+
+/// Opens `ev` in the context of `dag`: checks that `ev` belongs to the DAG's canonical visible
+/// history (so a revoked member's pre-revocation ancestor opens cleanly, while post-revocation
+/// old-epoch posts are rejected).
+pub fn GroupCipher.open_event_in_dag(
+    mut cipher: GroupCipher,
+    ev: RoomEvent,
+    dag: RoomDag,
+) -> Vec<u8> needs { bloodchat.crypto.Crypto } fails { RoomError } {
+    if !dag.is_event_visible(ev) {
+        fail .MemberRevoked
+    }
+    let allow_revoked = cipher.is_revoked(ev.author_pub) && ev.epoch < cipher.epoch
+    cipher.open_verified_event(ev, allow_revoked)?
+}
+
+/// Immediately rotates the room's Sender Keys epoch upon revoking `revoked_member`:
+/// increments `epoch`, removes `revoked_member` from `active_members`, archives the previous
+/// epoch secret + member list (bounded to `MAX_ARCHIVED_EPOCHS`), generates a fresh `local_salt`,
+/// and installs `new_epoch_secret` for remaining active members only.
+pub fn GroupCipher.rotate_on_revoke(
+    move cipher: GroupCipher,
+    revoked_member: [u8; 32],
+    mut new_epoch_secret: [u8; 32],
+) -> GroupCipher needs { bloodchat.crypto.Crypto } fails { RoomError } {
+    let GroupCipher {
+        room_id,
+        local_pub,
+        epoch,
+        local_salt: _,
+        epoch_secret,
+        archived_epochs,
+        own_index: _,
+        active_members,
+        revoked_members,
+        seen_event_ids,
+    } = cipher
+
+    let next_archived: Vec<ArchivedEpoch> = []
+    let start_idx: u64 = if archived_epochs.len() >= MAX_ARCHIVED_EPOCHS {
+        archived_epochs.len() - (MAX_ARCHIVED_EPOCHS - 1)
+    } else {
+        0
+    }
+    let i: u64 = 0
+    while i < archived_epochs.len() {
+        if i >= start_idx {
+            next_archived.push(ArchivedEpoch {
+                epoch: archived_epochs[i].epoch,
+                epoch_secret: archived_epochs[i].epoch_secret.clone(),
+                members: archived_epochs[i].members.clone(),
+            })
+        }
+        archived_epochs[i].epoch_secret.zeroize()
+        i += 1
+    }
+    next_archived.push(ArchivedEpoch {
+        epoch,
+        epoch_secret,
+        members: active_members.clone(),
+    })
+
+    let next_active: Vec<[u8; 32]> = []
+    for j in 0..active_members.len() {
+        if !eq_arr32(active_members[j], revoked_member) {
+            next_active.push(active_members[j])
+        }
+    }
+    let next_revoked = revoked_members.clone()
+    if !contains_member(next_revoked, revoked_member) {
+        next_revoked.push(revoked_member)
+    }
+
+    let next_epoch = epoch + 1
+    let next_salt = fresh_group_salt() catch {
+        e => {
+            for k in 0..next_archived.len() { next_archived[k].epoch_secret.zeroize() }
+            for k in 0..32 { new_epoch_secret[k] = 0u8 }
+            fail e
+        }
+    }
+    let sec_vec = std.bytes.Bytes.new()
+    sec_vec.push_bytes(new_epoch_secret)
+    for j in 0..32 { new_epoch_secret[j] = 0u8 }
+
+    GroupCipher {
+        room_id,
+        local_pub,
+        epoch: next_epoch,
+        local_salt: next_salt,
+        epoch_secret: sec_vec.into_vec(),
+        archived_epochs: next_archived,
+        own_index: 0,
+        active_members: next_active,
+        revoked_members: next_revoked,
+        seen_event_ids,
+    }
+}
+
+/// Wipes all secret key material held by `GroupCipher`, including archived epoch secrets.
+pub fn GroupCipher.wipe(move cipher: GroupCipher) {
+    let GroupCipher {
+        room_id: _,
+        local_pub: _,
+        epoch: _,
+        local_salt: _,
+        epoch_secret,
+        archived_epochs,
+        own_index: _,
+        active_members: _,
+        revoked_members: _,
+        seen_event_ids: _,
+    } = cipher
+    epoch_secret.zeroize()
+    for i in 0..archived_epochs.len() {
+        archived_epochs[i].epoch_secret.zeroize()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Sharded Merkle DAG (Deterministic Multi-Branch Merge)
+// ---------------------------------------------------------------------------
+
+pub struct RoomEvent {
+    pub event_id: [u8; 32],
+    pub room_id: str,
+    pub epoch: u32,
+    pub author_pub: [u8; 32],
+    pub sender_salt: [u8; 16],
+    pub msg_index: u32,
+    pub parents: Vec<[u8; 32]>,
+    pub lamport_ts: u64,
+    pub ciphertext: Vec<u8>,
+    pub signature: [u8; 64],
+}
+
+priv fn sort_parents_canonical(parents: Vec<[u8; 32]>) -> Vec<[u8; 32]> {
+    let out = parents.clone()
+    let n = out.len()
+    let i: u64 = 0
+    while i < n {
+        let j = i + 1
+        while j < n {
+            if cmp_arr32(out[j], out[i]) < 0 {
+                let tmp = out[i]
+                out[i] = out[j]
+                out[j] = tmp
+            }
+            j += 1
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn compute_event_id(
+    room_id: str,
+    epoch: u32,
+    author_pub: [u8; 32],
+    sender_salt: [u8; 16],
+    msg_index: u32,
+    parents: Vec<[u8; 32]>,
+    lamport_ts: u64,
+    ciphertext: [u8],
+) -> [u8; 32] needs { bloodchat.crypto.Crypto } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("bloodchat-room-event-body-v2")
+    push_u16_be(mut out, room_id.len().to_u16())
+    out.push_str(room_id)
+    push_u32_be(mut out, epoch)
+    out.push_bytes(author_pub)
+    out.push_bytes(sender_salt)
+    push_u32_be(mut out, msg_index)
+    push_u16_be(mut out, parents.len().to_u16())
+    for i in 0..parents.len() {
+        out.push_bytes(parents[i])
+    }
+    push_u64_be(mut out, lamport_ts)
+    push_u32_be(mut out, ciphertext.len.to_u32())
+    out.push_bytes(ciphertext)
+    bloodchat.crypto.Crypto.blake2s(out.view_of())
+}
+
+priv fn event_sig_transcript(event_id: [u8; 32]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("bloodchat-room-event-sig-v1")
+    out.push_bytes(event_id)
+    out.into_vec()
+}
+
+/// Creates a signed, content-addressed `RoomEvent` from a `SealedGroupMessage`.
+pub fn create_room_event(
+    room_id: str,
+    author_sign_key: bloodchat.crypto.SecretKey,
+    sealed: SealedGroupMessage,
+    parents: Vec<[u8; 32]>,
+    lamport_ts: u64,
+) -> RoomEvent needs { bloodchat.crypto.Crypto } fails { RoomError } {
+    if !is_valid_room_id(room_id) { fail .InvalidEvent }
+    if parents.len() > MAX_PARENTS { fail .TooLarge }
+    if sealed.ciphertext.len() > MAX_CIPHERTEXT_LEN { fail .TooLarge }
+    let author_pub = bloodchat.crypto.Crypto.sign_public(author_sign_key)
+    if !eq_arr32(author_pub, sealed.sender_pub) { fail .InvalidEvent }
+
+    let sorted_parents = sort_parents_canonical(parents)
+    let event_id = compute_event_id(
+        room_id,
+        sealed.epoch,
+        author_pub,
+        sealed.sender_salt,
+        sealed.msg_index,
+        sorted_parents,
+        lamport_ts,
+        sealed.ciphertext,
+    )
+    let sig_msg = event_sig_transcript(event_id)
+    let signature = bloodchat.crypto.Crypto.sign(author_sign_key, sig_msg)
+    RoomEvent {
+        event_id,
+        room_id: room_id.clone(),
+        epoch: sealed.epoch,
+        author_pub,
+        sender_salt: sealed.sender_salt,
+        msg_index: sealed.msg_index,
+        parents: sorted_parents,
+        lamport_ts,
+        ciphertext: sealed.ciphertext.clone(),
+        signature,
+    }
+}
+
+/// Verifies `RoomEvent` content hash (`event_id`) and Ed25519 signature.
+pub fn verify_room_event(ev: RoomEvent) needs { bloodchat.crypto.Crypto } fails { RoomError } {
+    if !is_valid_room_id(ev.room_id) { fail .InvalidEvent }
+    if ev.parents.len() > MAX_PARENTS { fail .TooLarge }
+    if ev.ciphertext.len() > MAX_CIPHERTEXT_LEN { fail .TooLarge }
+    let expected_id = compute_event_id(
+        ev.room_id,
+        ev.epoch,
+        ev.author_pub,
+        ev.sender_salt,
+        ev.msg_index,
+        ev.parents,
+        ev.lamport_ts,
+        ev.ciphertext,
+    )
+    if !eq_arr32(expected_id, ev.event_id) { fail .InvalidEvent }
+    let sig_msg = event_sig_transcript(ev.event_id)
+    if !bloodchat.crypto.Crypto.verify(ev.author_pub, sig_msg, ev.signature) {
+        fail .InvalidSignature
+    }
+}
+
+pub fn encode_room_event(ev: RoomEvent) -> Vec<u8> fails { RoomError } {
+    if !is_valid_room_id(ev.room_id) || ev.parents.len() > MAX_PARENTS || ev.ciphertext.len() > MAX_CIPHERTEXT_LEN {
+        fail .InvalidEvent
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("BCRE")
+    out.push_byte(2u8)
+    out.push_bytes(ev.event_id)
+    push_u16_be(mut out, ev.room_id.len().to_u16())
+    out.push_str(ev.room_id)
+    push_u32_be(mut out, ev.epoch)
+    out.push_bytes(ev.author_pub)
+    out.push_bytes(ev.sender_salt)
+    push_u32_be(mut out, ev.msg_index)
+    push_u16_be(mut out, ev.parents.len().to_u16())
+    for i in 0..ev.parents.len() {
+        out.push_bytes(ev.parents[i])
+    }
+    push_u64_be(mut out, ev.lamport_ts)
+    push_u32_be(mut out, ev.ciphertext.len().to_u32())
+    out.push_bytes(ev.ciphertext)
+    out.push_bytes(ev.signature)
+    out.into_vec()
+}
+
+pub fn decode_room_event(raw: [u8]) -> RoomEvent fails { RoomError } {
+    if raw.len < 4 + 1 + 32 + 2 { fail .InvalidEvent }
+    if raw[0] != 'B' || raw[1] != 'C' || raw[2] != 'R' || raw[3] != 'E' || raw[4] != 2u8 {
+        fail .InvalidEvent
+    }
+    let event_id = read_arr32(raw, 5)?
+    let rlen = read_u16_be(raw, 37)?.to_u64()
+    if rlen == 0 || rlen > MAX_ROOM_ID_LEN || 39 + rlen + 58 > raw.len { fail .InvalidEvent }
+    let room_id = std.text.from_utf8_slice(raw[39..(39 + rlen)]) catch {
+        std.Malformed { .. } => fail .InvalidEvent
+    }
+    if !is_valid_room_id(room_id) { fail .InvalidEvent }
+    let pos = 39 + rlen
+    let epoch = read_u32_be(raw, pos)?
+    pos += 4
+    let author_pub = read_arr32(raw, pos)?
+    pos += 32
+    let sender_salt = [0u8; 16]
+    for i in 0..16 { sender_salt[i] = raw[pos + i] }
+    pos += 16
+    let msg_index = read_u32_be(raw, pos)?
+    pos += 4
+    let pcount = read_u16_be(raw, pos)?.to_u64()
+    pos += 2
+    if pcount > MAX_PARENTS || pos + pcount * 32 + 12 > raw.len { fail .InvalidEvent }
+    let parents: Vec<[u8; 32]> = []
+    for _ in 0..pcount {
+        parents.push(read_arr32(raw, pos)?)
+        pos += 32
+    }
+    let lamport_ts = read_u64_be(raw, pos)?
+    pos += 8
+    let clen = read_u32_be(raw, pos)?.to_u64()
+    pos += 4
+    if clen > MAX_CIPHERTEXT_LEN || pos + clen + 64 != raw.len { fail .InvalidEvent }
+    let cbuf = std.bytes.Bytes.new()
+    cbuf.push_bytes(raw[pos..(pos + clen)])
+    pos += clen
+    let signature = read_arr64(raw, pos)?
+
+    RoomEvent {
+        event_id,
+        room_id,
+        epoch,
+        author_pub,
+        sender_salt,
+        msg_index,
+        parents,
+        lamport_ts,
+        ciphertext: cbuf.into_vec(),
+        signature,
+    }
+}
+
+pub struct MembershipChange {
+    pub event_id: [u8; 32],
+    pub member: [u8; 32],
+    pub is_join: bool,
+    pub new_epoch: u32,
+}
+
+/// Per-room append-only Merkle DAG with:
+/// - Bounded orphan waiting list (`pending_orphans`) so events are admitted only once all parents
+///   are present and parent-relative Lamport bounds always run identically regardless of arrival order.
+/// - Creator-authorized membership changes (`MemberJoin` / `MemberRevoke` signed by `creator_pub`).
+/// - Ancestor-derived visible history (`is_event_visible`), so `canonical_order`, `heads`, and
+///   `merkle_root` converge identically across all peers in every arrival order.
+pub struct RoomDag {
+    pub room_id: str,
+    pub creator_pub: [u8; 32],
+    pub events: Vec<RoomEvent>,
+    pub pending_orphans: Vec<RoomEvent>,
+    pub initial_members: Vec<[u8; 32]>,
+    pub membership_changes: Vec<MembershipChange>,
+    pub max_lamport_ts: u64,
+    priv seen: Map<str, u64>,
+    priv pending_seen: Map<str, bool>,
+}
+
+/// Creates a `RoomDag` with `creator_pub` as the room creator (authorized to emit join/revoke
+/// events) and `initial_members` as initial room members (always includes `creator_pub`).
+pub fn RoomDag.new_with_creator(
+    room_id: str,
+    creator_pub: [u8; 32],
+    initial_members: Vec<[u8; 32]>,
+) -> RoomDag fails { RoomError } {
+    if !is_valid_room_id(room_id) { fail .InvalidEvent }
+    let init = initial_members.clone()
+    if !contains_member(init, creator_pub) {
+        init.push(creator_pub)
+    }
+    RoomDag {
+        room_id: room_id.clone(),
+        creator_pub,
+        events: [],
+        pending_orphans: [],
+        initial_members: init,
+        membership_changes: [],
+        max_lamport_ts: 0,
+        seen: Map.new<str, u64>(),
+        pending_seen: Map.new<str, bool>(),
+    }
+}
+
+/// Convenience constructor using `members[0]` as `creator_pub`.
+pub fn RoomDag.new_with_members(room_id: str, members: Vec<[u8; 32]>) -> RoomDag fails { RoomError } {
+    let creator = if members.is_empty() { [0u8; 32] } else { members[0] }
+    RoomDag.new_with_creator(room_id, creator, members)?
+}
+
+pub fn RoomDag.new(room_id: str) -> RoomDag fails { RoomError } {
+    RoomDag.new_with_creator(room_id, [0u8; 32], [])?
+}
+
+/// Applies a decrypted `MemberJoin` or `MemberRevoke` payload from `ev` ONLY IF `ev` is signed
+/// by `dag.creator_pub` (the room creator). Returns `true` if applied, `false` if unauthorized or ignored.
+pub fn RoomDag.apply_membership_event(
+    mut dag: RoomDag,
+    ev: RoomEvent,
+    payload: RoomPayload,
+) -> bool needs { bloodchat.crypto.Crypto } fails { RoomError } {
+    if ev.room_id != dag.room_id { fail .InvalidEvent }
+    verify_room_event(ev)?
+    if !eq_arr32(ev.author_pub, dag.creator_pub) {
+        return false
+    }
+    // Avoid recording duplicate membership changes for the same event_id
+    for i in 0..dag.membership_changes.len() {
+        if eq_arr32(dag.membership_changes[i].event_id, ev.event_id) {
+            return false
+        }
+    }
+    let applied = match payload {
+        .MemberJoin { member, peer: _ } => {
+            dag.membership_changes.push(MembershipChange {
+                event_id: ev.event_id,
+                member,
+                is_join: true,
+                new_epoch: ev.epoch,
+            })
+            true
+        }
+        .MemberRevoke { member, new_epoch } => {
+            dag.membership_changes.push(MembershipChange {
+                event_id: ev.event_id,
+                member,
+                is_join: false,
+                new_epoch,
+            })
+            true
+        }
+        _ => false
+    }
+    if applied {
+        dag.drain_ready_orphans()
+    }
+    applied
+}
+
+priv fn RoomDag.is_known_member(dag: RoomDag, author_pub: [u8; 32]) -> bool {
+    if eq_arr32(author_pub, dag.creator_pub) || contains_member(dag.initial_members, author_pub) {
+        return true
+    }
+    for i in 0..dag.membership_changes.len() {
+        let mc = dag.membership_changes[i]
+        if mc.is_join && eq_arr32(mc.member, author_pub) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn RoomDag.is_author_admitted_by_ancestors(dag: RoomDag, ev: RoomEvent) -> bool {
+    if eq_arr32(ev.author_pub, dag.creator_pub) || contains_member(dag.initial_members, ev.author_pub) {
+        return true
+    }
+    for i in 0..dag.membership_changes.len() {
+        let mc = dag.membership_changes[i]
+        if mc.is_join && eq_arr32(mc.member, ev.author_pub) && dag.has_event(mc.event_id) {
+            for j in 0..ev.parents.len() {
+                let p = ev.parents[j]
+                if eq_arr32(p, mc.event_id) || dag.is_ancestor(mc.event_id, p) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn RoomDag.evict_non_member_orphan(mut dag: RoomDag) -> bool {
+    let victim: Option<u64> = for i in 0..dag.pending_orphans.len() {
+        if !dag.is_known_member(dag.pending_orphans[i].author_pub) {
+            break .Some(i)
+        }
+    } else {
+        .None
+    }
+    let .Some(v_idx) = victim else { return false }
+    let next_pending: Vec<RoomEvent> = []
+    let next_seen = Map.new<str, bool>()
+    for i in 0..dag.pending_orphans.len() {
+        if i == v_idx { continue }
+        let ev = dag.pending_orphans[i]
+        let cloned = RoomEvent {
+            event_id: ev.event_id,
+            room_id: ev.room_id.clone(),
+            epoch: ev.epoch,
+            author_pub: ev.author_pub,
+            sender_salt: ev.sender_salt,
+            msg_index: ev.msg_index,
+            parents: ev.parents.clone(),
+            lamport_ts: ev.lamport_ts,
+            ciphertext: ev.ciphertext.clone(),
+            signature: ev.signature,
+        }
+        next_seen.insert(encode_hex(cloned.event_id), true)
+        next_pending.push(move cloned)
+    }
+    dag.pending_orphans = next_pending
+    dag.pending_seen = next_seen
+    true
+}
+
+/// Returns true iff `ancestor_id` is reachable by walking parent links backward from `descendant_id`.
+pub fn RoomDag.is_ancestor(dag: RoomDag, ancestor_id: [u8; 32], descendant_id: [u8; 32]) -> bool {
+    if eq_arr32(ancestor_id, descendant_id) { return false }
+    let visited = Map.new<str, bool>()
+    let stack: Vec<[u8; 32]> = [descendant_id]
+    while !stack.is_empty() {
+        let .Ok(cur) = try stack.pop() else { break }
+        let ck = encode_hex(cur)
+        if (try visited.get(ck)) is .Ok(_) { continue }
+        visited.insert(ck.clone(), true)
+        if (try dag.seen.get(ck)) is .Ok(idx) {
+            let ev = dag.events[idx]
+            for i in 0..ev.parents.len() {
+                let p = ev.parents[i]
+                if eq_arr32(p, ancestor_id) { return true }
+                stack.push(p)
+            }
+        }
+    }
+    false
+}
+
+/// Determines from `dag`'s full ancestor graph whether `ev` belongs to the canonical visible history:
+/// - Room creator events are always visible.
+/// - Non-creator author must be an initial member OR have a creator-signed `MemberJoin` ancestor.
+/// - For every creator-signed `MemberRevoke` of `ev.author_pub` present in `dag`, `ev` is visible
+///   iff `ev` is a causal ancestor of that revocation OR a causal descendant of a subsequent
+///   creator-signed `MemberJoin` (allowing a revoked member to return via a new invite).
+pub fn RoomDag.is_event_visible(dag: RoomDag, ev: RoomEvent) -> bool {
+    if eq_arr32(ev.author_pub, dag.creator_pub) {
+        return true
+    }
+    let was_admitted = contains_member(dag.initial_members, ev.author_pub)
+    if !was_admitted {
+        for i in 0..dag.membership_changes.len() {
+            let mc = dag.membership_changes[i]
+            if mc.is_join && eq_arr32(mc.member, ev.author_pub) && dag.has_event(mc.event_id) {
+                if dag.is_ancestor(mc.event_id, ev.event_id) {
+                    was_admitted = true
+                    break
+                }
+            }
+        }
+    }
+    if !was_admitted {
+        return false
+    }
+
+    // Check every creator-signed revocation of `ev.author_pub` currently in the DAG.
+    for i in 0..dag.membership_changes.len() {
+        let rev = dag.membership_changes[i]
+        if !rev.is_join && eq_arr32(rev.member, ev.author_pub) && dag.has_event(rev.event_id) {
+            if dag.is_ancestor(ev.event_id, rev.event_id) {
+                // Legitimate pre-revocation event causally before `rev`.
+                continue
+            }
+            // Otherwise, allowed ONLY if a later creator-signed Join (after `rev`) is an ancestor of `ev`.
+            let rejoined_after = for j in 0..dag.membership_changes.len() {
+                let jn = dag.membership_changes[j]
+                if jn.is_join && eq_arr32(jn.member, ev.author_pub) && dag.has_event(jn.event_id) {
+                    if dag.is_ancestor(rev.event_id, jn.event_id) && dag.is_ancestor(jn.event_id, ev.event_id) {
+                        break true
+                    }
+                }
+            } else {
+                false
+            }
+            if !rejoined_after {
+                return false
+            }
+        }
+    }
+    true
+}
+
+pub fn RoomDag.len(dag: RoomDag) -> u64 {
+    dag.events.len()
+}
+
+pub fn RoomDag.visible_len(dag: RoomDag) -> u64 {
+    let n: u64 = 0
+    for i in 0..dag.events.len() {
+        if dag.is_event_visible(dag.events[i]) { n += 1 }
+    }
+    n
+}
+
+pub fn RoomDag.has_event(dag: RoomDag, event_id: [u8; 32]) -> bool {
+    let k = encode_hex(event_id)
+    (try dag.seen.get(k)) is .Ok(_)
+}
+
+priv fn RoomDag.all_parents_present(dag: RoomDag, ev: RoomEvent) -> bool {
+    for i in 0..ev.parents.len() {
+        if !dag.has_event(ev.parents[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn RoomDag.admit_ready_event(mut dag: RoomDag, move ev: RoomEvent) -> bool fails { RoomError } {
+    let k = encode_hex(ev.event_id)
+    if (try dag.seen.get(k)) is .Ok(_) {
+        return false
+    }
+    // All parents are guaranteed present here -> parent-relative Lamport check ALWAYS runs!
+    let parent_max: u64 = 0
+    for i in 0..ev.parents.len() {
+        let pk = encode_hex(ev.parents[i])
+        if (try dag.seen.get(pk)) is .Ok(pidx) {
+            if dag.events[pidx].lamport_ts > parent_max {
+                parent_max = dag.events[pidx].lamport_ts
+            }
+        }
+    }
+    if ev.lamport_ts > parent_max && (ev.lamport_ts - parent_max) > MAX_LAMPORT_JUMP {
+        fail .InvalidEvent
+    }
+    if ev.lamport_ts > dag.max_lamport_ts {
+        dag.max_lamport_ts = ev.lamport_ts
+    }
+    let idx = dag.events.len()
+    dag.events.push(move ev)
+    dag.seen.insert(k, idx)
+    true
+}
+
+priv fn RoomDag.drain_ready_orphans(mut dag: RoomDag) {
+    loop {
+        let promoted = false
+        let still_pending: Vec<RoomEvent> = []
+        let next_pending_seen = Map.new<str, bool>()
+        for i in 0..dag.pending_orphans.len() {
+            let ev = dag.pending_orphans[i]
+            let cloned = RoomEvent {
+                event_id: ev.event_id,
+                room_id: ev.room_id.clone(),
+                epoch: ev.epoch,
+                author_pub: ev.author_pub,
+                sender_salt: ev.sender_salt,
+                msg_index: ev.msg_index,
+                parents: ev.parents.clone(),
+                lamport_ts: ev.lamport_ts,
+                ciphertext: ev.ciphertext.clone(),
+                signature: ev.signature,
+            }
+            if dag.all_parents_present(cloned) && dag.is_author_admitted_by_ancestors(cloned) {
+                let res = try dag.admit_ready_event(move cloned)
+                if res is .Ok(_) {
+                    promoted = true
+                }
+            } else {
+                next_pending_seen.insert(encode_hex(cloned.event_id), true)
+                still_pending.push(move cloned)
+            }
+        }
+        dag.pending_orphans = still_pending
+        dag.pending_seen = next_pending_seen
+        if !promoted { break }
+    }
+}
+
+/// Verifies `ev`'s signature and timestamp bounds. If all parents are already in `dag` AND
+/// `ev`'s author is admitted by its ancestors, admits `ev` immediately and promotes any waiting
+/// orphans; otherwise buffers `ev` in the bounded `pending_orphans` list (evicting non-member
+/// entries first when full so outsiders cannot block room members).
+pub fn RoomDag.insert(mut dag: RoomDag, move ev: RoomEvent) -> bool needs { bloodchat.crypto.Crypto } fails { RoomError } {
+    if ev.room_id != dag.room_id { fail .InvalidEvent }
+    if ev.lamport_ts == 0u64 || ev.lamport_ts == 0xFFFFFFFFFFFFFFFFu64 { fail .InvalidEvent }
+    verify_room_event(ev)?
+
+    let k = encode_hex(ev.event_id)
+    if (try dag.seen.get(k)) is .Ok(_) {
+        return false
+    }
+    if (try dag.pending_seen.get(k)) is .Ok(_) {
+        return false
+    }
+
+    if !dag.all_parents_present(ev) || !dag.is_author_admitted_by_ancestors(ev) {
+        if dag.pending_orphans.len() >= MAX_PENDING_ORPHANS {
+            if !dag.is_known_member(ev.author_pub) { fail .TooLarge }
+            if !dag.evict_non_member_orphan() { fail .TooLarge }
+        }
+        dag.pending_seen.insert(k, true)
+        dag.pending_orphans.push(move ev)
+        return false
+    }
+
+    let inserted = dag.admit_ready_event(move ev)?
+    if inserted {
+        dag.drain_ready_orphans()
+    }
+    inserted
+}
+
+/// Returns the current visible DAG frontier (visible events with no visible children), sorted canonically.
+pub fn RoomDag.heads(dag: RoomDag) -> Vec<[u8; 32]> {
+    let referenced = Map.new<str, bool>()
+    for i in 0..dag.events.len() {
+        let ev = dag.events[i]
+        if !dag.is_event_visible(ev) { continue }
+        for j in 0..ev.parents.len() {
+            referenced.insert(encode_hex(ev.parents[j]), true)
+        }
+    }
+    let out: Vec<[u8; 32]> = []
+    for i in 0..dag.events.len() {
+        let ev = dag.events[i]
+        if !dag.is_event_visible(ev) { continue }
+        let id = ev.event_id
+        if (try referenced.get(encode_hex(id))) is .Err(_) {
+            out.push(id)
+        }
+    }
+    sort_parents_canonical(out)
+}
+
+/// Returns up to `MAX_PARENTS` (16) canonical visible frontier heads for creating a new event,
+/// preventing `TooLarge` errors in busy rooms with more than 16 concurrent open heads.
+pub fn RoomDag.select_parents(dag: RoomDag) -> Vec<[u8; 32]> {
+    let all_heads = dag.heads()
+    if all_heads.len() <= MAX_PARENTS {
+        return all_heads
+    }
+    let out: Vec<[u8; 32]> = []
+    for i in 0..MAX_PARENTS {
+        out.push(all_heads[i])
+    }
+    out
+}
+
+/// Returns the next Lamport timestamp computed strictly from `select_parents()` (visible parents),
+/// so outsider or invisible events can never skew a member's next timestamp.
+pub fn RoomDag.next_lamport_ts(dag: RoomDag) -> u64 {
+    let parents = dag.select_parents()
+    let parent_max: u64 = 0
+    for i in 0..parents.len() {
+        let pk = encode_hex(parents[i])
+        if (try dag.seen.get(pk)) is .Ok(pidx) {
+            if dag.events[pidx].lamport_ts > parent_max {
+                parent_max = dag.events[pidx].lamport_ts
+            }
+        }
+    }
+    if parent_max >= 0xFFFFFFFFFFFFFFFEu64 {
+        0xFFFFFFFFFFFFFFFEu64
+    } else {
+        parent_max + 1
+    }
+}
+
+/// Deterministic topological order of all VISIBLE events in the DAG.
+/// Ties between concurrent branches are broken by `(lamport_ts, event_id)` lexicographically,
+/// guaranteeing identical convergence across all peers regardless of arrival order.
+pub fn RoomDag.canonical_order(dag: RoomDag) -> Vec<[u8; 32]> {
+    let n = dag.events.len()
+    let visible: Vec<bool> = []
+    let visible_total: u64 = 0
+    for i in 0..n {
+        let v = dag.is_event_visible(dag.events[i])
+        visible.push(v)
+        if v { visible_total += 1 }
+    }
+    let placed: Vec<bool> = []
+    for _ in 0..n { placed.push(false) }
+
+    let out: Vec<[u8; 32]> = []
+    let placed_count: u64 = 0
+    while placed_count < visible_total {
+        let best: Option<u64> = .None
+        for i in 0..n {
+            if !visible[i] || placed[i] { continue }
+            let ready = true
+            let ev = dag.events[i]
+            for j in 0..ev.parents.len() {
+                let pk = encode_hex(ev.parents[j])
+                if (try dag.seen.get(pk)) is .Ok(pidx) {
+                    if visible[pidx] && !placed[pidx] {
+                        ready = false
+                        break
+                    }
+                }
+            }
+            if !ready { continue }
+            match best {
+                .None => { best = .Some(i) }
+                .Some(b) => {
+                    let bev = dag.events[b]
+                    if ev.lamport_ts < bev.lamport_ts
+                        || (ev.lamport_ts == bev.lamport_ts && cmp_arr32(ev.event_id, bev.event_id) < 0)
+                    {
+                        best = .Some(i)
+                    }
+                }
+            }
+        }
+        match best {
+            .Some(pick) => {
+                placed[pick] = true
+                out.push(dag.events[pick].event_id)
+                placed_count += 1
+            }
+            .None => {
+                let fallback: Option<u64> = .None
+                for i in 0..n {
+                    if !visible[i] || placed[i] { continue }
+                    match fallback {
+                        .None => { fallback = .Some(i) }
+                        .Some(b) => {
+                            if cmp_arr32(dag.events[i].event_id, dag.events[b].event_id) < 0 {
+                                fallback = .Some(i)
+                            }
+                        }
+                    }
+                }
+                let .Some(pick) = fallback else { break }
+                placed[pick] = true
+                out.push(dag.events[pick].event_id)
+                placed_count += 1
+            }
+        }
+    }
+    out
+}
+
+/// Computes a single deterministic BLAKE2s root digest over the canonical DAG order.
+pub fn RoomDag.merkle_root(dag: RoomDag) -> [u8; 32] needs { bloodchat.crypto.Crypto } {
+    let order = dag.canonical_order()
+    let out = std.bytes.Bytes.new()
+    out.push_str("bloodchat-dag-root-v1:")
+    out.push_str(dag.room_id)
+    for i in 0..order.len() {
+        out.push_bytes(order[i])
+    }
+    bloodchat.crypto.Crypto.blake2s(out.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// 5. RoomExtension (`bc/rooms/1`)
+// ---------------------------------------------------------------------------
+
+pub struct RoomExtension {
+    pub connected_peers: Vec<bloodchat.core.NodeId>,
+    pub inbound_frames: Vec<Vec<u8>>,
+    pub last_tick_ns: u64,
+}
+
+pub fn RoomExtension.new() -> RoomExtension {
+    RoomExtension {
+        connected_peers: [],
+        inbound_frames: [],
+        last_tick_ns: 0,
+    }
+}
+
+impl bloodchat.core.Extension for RoomExtension {
+    fn protocol_id(_ext: Self) -> str { PROTOCOL_ID }
+
+    fn on_peer_connected(mut ext: Self, peer: bloodchat.core.NodeId) {
+        ext.connected_peers.push(peer)
+    }
+
+    fn on_stream_open(mut _ext: Self, _peer: bloodchat.core.NodeId, _stream_id: bloodchat.core.StreamId) {}
+
+    fn on_stream_data(mut ext: Self, _peer: bloodchat.core.NodeId, _stream_id: bloodchat.core.StreamId, data: [u8]) {
+        if ext.inbound_frames.len() < 1024 {
+            let b = std.bytes.Bytes.new()
+            b.push_bytes(data)
+            ext.inbound_frames.push(b.into_vec())
+        }
+    }
+
+    fn on_datagram(mut _ext: Self, _peer: bloodchat.core.NodeId, _data: [u8]) {}
+
+    fn on_tick(mut ext: Self, now_ns: u64) {
+        ext.last_tick_ns = now_ns
+    }
+}
+
+/// Creates a signed private room invite directly from a `bloodchat.ext_identity.IdentityRecord`
+/// using its Ed25519 signing key and `.b32.i2p` relay address.
+pub fn create_invite_from_identity(
+    room_id: str,
+    identity: bloodchat.ext_identity.IdentityRecord,
+    epoch: u32,
+    expires_at_ns: u64,
+) -> RoomInvite needs { bloodchat.crypto.Crypto } fails { RoomError } {
+    let .Some(peer) = identity.public.relay_addr else { fail .InvalidInvite }
+    let sk = identity.ed25519_key() catch { _ => fail .CryptoFailed }
+    defer bloodchat.crypto.SecretKey.wipe(move sk)
+    create_invite(room_id, peer, sk, epoch, expires_at_ns)?
+}
+
+/// Creates a signed, content-addressed `RoomEvent` using a `bloodchat.ext_identity.IdentityRecord`.
+pub fn create_room_event_from_identity(
+    room_id: str,
+    identity: bloodchat.ext_identity.IdentityRecord,
+    sealed: SealedGroupMessage,
+    parents: Vec<[u8; 32]>,
+    lamport_ts: u64,
+) -> RoomEvent needs { bloodchat.crypto.Crypto } fails { RoomError } {
+    let sk = identity.ed25519_key() catch { _ => fail .CryptoFailed }
+    defer bloodchat.crypto.SecretKey.wipe(move sk)
+    create_room_event(room_id, sk, sealed, parents, lamport_ts)?
+}

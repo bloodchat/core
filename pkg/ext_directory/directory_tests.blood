@@ -1,0 +1,73 @@
+namespace bloodchat.ext_directory;
+
+priv fn sample_peer() -> bloodchat.core.PeerAddr fails { bloodchat.core.InvalidPeer } {
+    bloodchat.core.PeerAddr.parse("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.b32.i2p")?
+}
+
+test "signed .i2p public room directory feed encodes, decodes, verifies, and rejects tampering" {
+    provide {
+        std.sys.Random.Live,
+        bloodchat.crypto.Crypto.PureBlood,
+    } {
+        let seed = [0x42u8; 32]
+        let key = bloodchat.crypto.SecretKey.take(mut seed)
+        defer bloodchat.crypto.SecretKey.wipe(move key)
+
+        let peer = sample_peer()?
+        let entries: Vec<DirectoryEntry> = [
+            DirectoryEntry {
+                room_id: "bloodchat-dev",
+                name: "BloodChat Dev",
+                description: "Post-quantum P2P discussion",
+                topic: "development",
+                peer,
+                invite_uri: "bloodchat://join/bloodchat-dev?peer=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.b32.i2p&token=01",
+                member_hint: 42,
+                updated_at_ns: 1700000000,
+            },
+        ]
+
+        let feed = sign_directory_feed(key, "rooms.bloodchat.i2p", 7, 1700000100, move entries)?
+        verify_directory_feed(feed)?
+
+        let wire = encode_directory_feed(feed)?
+        let parsed = decode_directory_feed(wire)?
+        verify_directory_feed(parsed)?
+        assert parsed.feed_host == "rooms.bloodchat.i2p"
+        assert parsed.seq == 7
+        assert parsed.entries.len() == 1
+        assert parsed.entries[0].room_id == "bloodchat-dev"
+
+        // Tampering with seq breaks Ed25519 signature verification
+        let tampered = SignedDirectoryFeed {
+            publisher_pub: parsed.publisher_pub,
+            feed_host: parsed.feed_host.clone(),
+            seq: 8,
+            published_at_ns: parsed.published_at_ns,
+            entries: parsed.entries,
+            signature: parsed.signature,
+        }
+        assert (try verify_directory_feed(tampered)) is .Err(.InvalidSignature)
+
+        // Clearnet hostnames are rejected
+        assert !is_valid_i2p_host("rooms.example.com")
+        assert !is_valid_i2p_host(".i2p")
+        assert is_valid_i2p_host("index.bloodchat.i2p")
+        let empty_entries: Vec<DirectoryEntry> = []
+        assert (try sign_directory_feed(key, "clearnet.example.com", 1, 1, move empty_entries)) is .Err(.InvalidHost)
+
+        let ext = DirectoryExtension.new()
+        assert ext.protocol_id() == "bc/directory/1"
+    }
+}
+
+test "directory feed decoder fuzzing with std.Tape never panics" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let len = t.pick(256)
+    let buf = std.bytes.Bytes.new()
+    for _ in 0..len {
+        buf.push_byte(t.draw<u8>())
+    }
+    let res = try decode_directory_feed(buf.view_of())
+    assert res is .Ok(_) || res is .Err(_)
+}

@@ -1,4 +1,8 @@
 Package {
     name: "bloodchat.i2p_relay"
     caps: []
+    test_caps: [.Net, .Clock, .Scheduler]
+    deps: [
+        Dep { name: "bloodchat.core", allow_ffi: true }
+    ]
 }

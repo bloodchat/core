@@ -1,0 +1,215 @@
+namespace bloodchat.core;
+
+/// Default simulated I2P relay one-way latency bounds (300 ms – 1,000 ms).
+pub const I2P_MIN_LATENCY_NS: u64 = 300000000;
+pub const I2P_MAX_LATENCY_NS: u64 = 1000000000;
+
+/// Configuration for the deterministic I2P-aware `SimNet`.
+@derive(Copy, std.Eq)
+pub struct SimConfig {
+    pub seed: u64,
+    pub min_latency_ns: u64,
+    pub max_latency_ns: u64,
+    /// Per-packet drop probability in basis points (0..=10000), modelling I2P tunnel drops.
+    pub drop_bps: u16,
+}
+
+pub fn SimConfig.i2p_default(seed: u64) -> SimConfig {
+    SimConfig {
+        seed,
+        min_latency_ns: I2P_MIN_LATENCY_NS,
+        max_latency_ns: I2P_MAX_LATENCY_NS,
+        drop_bps: 500, // 5% packet/tunnel drop rate
+    }
+}
+
+pub fn SimConfig.direct_low_latency(seed: u64) -> SimConfig {
+    SimConfig {
+        seed,
+        min_latency_ns: 10000000, // 10 ms
+        max_latency_ns: 40000000, // 40 ms
+        drop_bps: 0,
+    }
+}
+
+/// One in-flight simulated message scheduled for deterministic delivery.
+pub struct SimPacket {
+    pub seq: u64,
+    pub from_peer: u32,
+    pub to_peer: u32,
+    pub deliver_at_ns: u64,
+    pub payload: Vec<u8>,
+}
+
+/// Deterministic I2P-aware discrete-event network simulator (`SimNet`).
+/// Supports fixed-seed PRNG, configurable latency (300–1000 ms), tunnel rebuild drops,
+/// and per-peer offline/rejoin windows with zero OS I/O.
+pub struct SimNet {
+    pub config: SimConfig,
+    pub now_ns: u64,
+    priv rng_state: u64,
+    priv next_seq: u64,
+    priv online: Vec<bool>,
+    priv queue: Vec<SimPacket>,
+    pub sent_count: u64,
+    pub delivered_count: u64,
+    pub dropped_count: u64,
+}
+
+/// Creates a deterministic `SimNet` with `peer_count` peers (all initially online).
+pub fn SimNet.new(peer_count: u32, config: SimConfig) -> SimNet {
+    let online: Vec<bool> = []
+    let i: u32 = 0
+    while i < peer_count {
+        online.push(true)
+        i += 1
+    }
+    let init_seed = if config.seed == 0 { 0x9E3779B97F4A7C15u64 } else { config.seed }
+    SimNet {
+        config,
+        now_ns: 0,
+        rng_state: init_seed,
+        next_seq: 1,
+        online,
+        queue: [],
+        sent_count: 0,
+        delivered_count: 0,
+        dropped_count: 0,
+    }
+}
+
+/// Deterministic xorshift64* PRNG step.
+@overflow(wrap)
+pub fn SimNet.next_u64(mut net: SimNet) -> u64 {
+    let x = net.rng_state
+    x = x ^ (x >> 12)
+    x = x ^ (x << 25)
+    x = x ^ (x >> 27)
+    net.rng_state = x
+    x * 2685821657736338717u64
+}
+
+pub fn SimNet.set_online(mut net: SimNet, peer: u32, is_online: bool) {
+    let idx = peer.to_u64()
+    if idx < net.online.len() {
+        net.online[idx] = is_online
+    }
+}
+
+pub fn SimNet.is_online(net: SimNet, peer: u32) -> bool {
+    let idx = peer.to_u64()
+    if idx < net.online.len() { net.online[idx] } else { false }
+}
+
+/// Simulates an I2P tunnel rebuild on `peer`, dropping all currently in-flight packets
+/// originating from or destined to `peer`.
+pub fn SimNet.trigger_tunnel_rebuild(mut net: SimNet, peer: u32) -> u64 {
+    let kept: Vec<SimPacket> = []
+    let dropped: u64 = 0
+    for i in 0..net.queue.len() {
+        let p = net.queue[i]
+        if p.from_peer == peer || p.to_peer == peer {
+            dropped += 1
+        } else {
+            kept.push(SimPacket {
+                seq: p.seq,
+                from_peer: p.from_peer,
+                to_peer: p.to_peer,
+                deliver_at_ns: p.deliver_at_ns,
+                payload: p.payload.clone(),
+            })
+        }
+    }
+    net.queue = kept
+    net.dropped_count += dropped
+    dropped
+}
+
+/// Enqueues a packet from `from_peer` to `to_peer` with deterministic I2P latency and drop model.
+/// Returns `true` if scheduled, `false` if dropped (offline endpoint or simulated tunnel drop).
+pub fn SimNet.send(mut net: SimNet, from_peer: u32, to_peer: u32, payload: [u8]) -> bool {
+    net.sent_count += 1
+    if !net.is_online(from_peer) || !net.is_online(to_peer) {
+        net.dropped_count += 1
+        return false
+    }
+    let roll = (net.next_u64() % 10000).to_u16()
+    if roll < net.config.drop_bps {
+        net.dropped_count += 1
+        return false
+    }
+    let span = if net.config.max_latency_ns > net.config.min_latency_ns {
+        net.config.max_latency_ns - net.config.min_latency_ns + 1
+    } else {
+        1u64
+    }
+    let delay = net.config.min_latency_ns + (net.next_u64() % span)
+    let deliver_at = net.now_ns + delay
+    let seq = net.next_seq
+    net.next_seq += 1
+    let buf = std.bytes.Bytes.new()
+    buf.push_bytes(payload)
+    net.queue.push(SimPacket {
+        seq,
+        from_peer,
+        to_peer,
+        deliver_at_ns: deliver_at,
+        payload: buf.into_vec(),
+    })
+    true
+}
+
+pub fn SimNet.pending_len(net: SimNet) -> u64 {
+    net.queue.len()
+}
+
+/// Pops and delivers the next earliest packet (tie-breaking by `seq`), advancing `net.now_ns`.
+/// If the destination went offline while the packet was in flight, the packet is dropped and
+/// delivery continues to the next ready packet.
+pub fn SimNet.deliver_next(mut net: SimNet) -> Option<SimPacket> {
+    loop {
+        if net.queue.is_empty() { return .None }
+        let best_idx: u64 = 0
+        for i in 1..net.queue.len() {
+            let cur = net.queue[i]
+            let best = net.queue[best_idx]
+            if cur.deliver_at_ns < best.deliver_at_ns
+                || (cur.deliver_at_ns == best.deliver_at_ns && cur.seq < best.seq)
+            {
+                best_idx = i
+            }
+        }
+        let chosen = net.queue[best_idx]
+        let out = SimPacket {
+            seq: chosen.seq,
+            from_peer: chosen.from_peer,
+            to_peer: chosen.to_peer,
+            deliver_at_ns: chosen.deliver_at_ns,
+            payload: chosen.payload.clone(),
+        }
+        // Remove best_idx from queue
+        let next_q: Vec<SimPacket> = []
+        for i in 0..net.queue.len() {
+            if i != best_idx {
+                let p = net.queue[i]
+                next_q.push(SimPacket {
+                    seq: p.seq,
+                    from_peer: p.from_peer,
+                    to_peer: p.to_peer,
+                    deliver_at_ns: p.deliver_at_ns,
+                    payload: p.payload.clone(),
+                })
+            }
+        }
+        net.queue = next_q
+        if out.deliver_at_ns > net.now_ns {
+            net.now_ns = out.deliver_at_ns
+        }
+        if !net.is_online(out.to_peer) {
+            net.dropped_count += 1
+            continue
+        }
+        net.delivered_count += 1
+        return .Some(out)
+    }
+}

@@ -1,0 +1,467 @@
+namespace bloodchat.i2p_relay;
+
+/// Maximum length of a single SAMv3.3 control line in bytes.
+pub const MAX_SAM_LINE_LEN: u64 = 16384;
+
+/// Maximum length of a SAMv3.3 UDP datagram header line in bytes.
+pub const MAX_SAM_DATAGRAM_HEADER_LEN: u64 = 2048;
+
+@derive(std.Eq)
+pub enum SamError {
+    InvalidLine,
+    TooLarge,
+    InvalidParam,
+    ProtocolError,
+    ResultError { code: str, message: str },
+    NonLoopbackAddress,
+    DatagramsUnavailable,
+    TimedOut,
+    Closed,
+    IoError,
+}
+
+@derive(std.Eq)
+pub struct SamKv {
+    pub key: str,
+    pub value: str,
+}
+
+@derive(std.Eq)
+pub struct SamReply {
+    pub verb: str,
+    pub subverb: str,
+    pub result: Option<str>,
+    pub params: Vec<SamKv>,
+}
+
+pub enum SamCommand {
+    Hello { min: str, max: str },
+    DestGenerate { signature_type: u32 },
+    SessionCreatePrimary { id: str, destination: str, options: Vec<SamKv> },
+    SessionCreateStream { id: str, destination: str, options: Vec<SamKv> },
+    SessionAddStream { id: str, options: Vec<SamKv> },
+    SessionAddDatagram { id: str, host: str, port: u16, options: Vec<SamKv> },
+    StreamConnect { id: str, destination: str, silent: bool },
+    StreamAccept { id: str, silent: bool },
+    NamingLookup { name: str },
+    Ping { payload: str },
+    Pong { payload: str },
+}
+
+pub struct SamDatagram {
+    pub destination: str,
+    pub from_port: u16,
+    pub to_port: u16,
+    pub payload: Vec<u8>,
+}
+
+pub fn SamReply.get(reply: SamReply, key: str) -> Option<str> {
+    for kv in reply.params {
+        if kv.key == key {
+            return .Some(kv.value.clone())
+        }
+    }
+    .None
+}
+
+pub fn SamReply.is_ok(reply: SamReply) -> bool {
+    if reply.result is .Some(r) { r == "OK" } else { false }
+}
+
+pub fn SamReply.require_ok(reply: SamReply) fails { SamError } {
+    if reply.is_ok() { return }
+    let code = if reply.result is .Some(r) { r.clone() } else { "UNKNOWN" }
+    let msg = reply.get("MESSAGE") ?? ""
+    fail .ResultError { code, message: msg }
+}
+
+/// Validates a strict SAM token (keys, IDs, versions): no whitespace, control chars, `"`, or `=`.
+priv fn validate_token(s: str) fails { SamError } {
+    if s.is_empty() { fail .InvalidParam }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b <= 32u8 || b == 127u8 || b == '"' || b == '=' {
+            fail .InvalidParam
+        }
+    }
+}
+
+/// Validates a SAM destination or Base64 private key token: allows `=` Base64 padding,
+/// while still rejecting empty strings, whitespace, control characters, and `"`.
+priv fn validate_destination(s: str) fails { SamError } {
+    if s.is_empty() { fail .InvalidParam }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b <= 32u8 || b == 127u8 || b == '"' {
+            fail .InvalidParam
+        }
+    }
+}
+
+priv fn validate_value(s: str) fails { SamError } {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '\n' || b == '\r' || b == 0u8 {
+            fail .InvalidParam
+        }
+    }
+}
+
+priv fn push_kv(mut out: std.bytes.Bytes, key: str, value: str) fails { SamError } {
+    validate_token(key)?
+    validate_value(value)?
+    out.push_byte(' ')
+    out.push_str(key)
+    out.push_byte('=')
+    let needs_quotes = value.is_empty() || value.contains(" ") || value.contains("\"")
+    if needs_quotes {
+        out.push_byte('"')
+        for i in 0..value.len() {
+            let b = value.byte(i)
+            if b == '"' || b == '\\' {
+                out.push_byte('\\')
+            }
+            out.push_byte(b)
+        }
+        out.push_byte('"')
+    } else {
+        out.push_str(value)
+    }
+}
+
+pub fn encode_command(cmd: SamCommand) -> Vec<u8> fails { SamError } {
+    let out = std.bytes.Bytes.new()
+    match cmd {
+        .Hello { min, max } => {
+            validate_token(min)?
+            validate_token(max)?
+            out.push_str("HELLO VERSION")
+            push_kv(mut out, "MIN", min)?
+            push_kv(mut out, "MAX", max)?
+        }
+        .DestGenerate { signature_type } => {
+            out.push_str("DEST GENERATE SIGNATURE_TYPE=")
+            out.push_u64(signature_type.to_u64())
+        }
+        .SessionCreatePrimary { id, destination, options } => {
+            validate_token(id)?
+            validate_destination(destination)?
+            out.push_str("SESSION CREATE STYLE=PRIMARY")
+            push_kv(mut out, "ID", id)?
+            push_kv(mut out, "DESTINATION", destination)?
+            let has_sig_type = false
+            for opt in options {
+                if opt.key == "SIGNATURE_TYPE" { has_sig_type = true }
+                push_kv(mut out, opt.key, opt.value)?
+            }
+            if destination == "TRANSIENT" && !has_sig_type {
+                out.push_str(" SIGNATURE_TYPE=7")
+            }
+        }
+        .SessionCreateStream { id, destination, options } => {
+            validate_token(id)?
+            validate_destination(destination)?
+            out.push_str("SESSION CREATE STYLE=STREAM")
+            push_kv(mut out, "ID", id)?
+            push_kv(mut out, "DESTINATION", destination)?
+            let has_sig_type = false
+            for opt in options {
+                if opt.key == "SIGNATURE_TYPE" { has_sig_type = true }
+                push_kv(mut out, opt.key, opt.value)?
+            }
+            if destination == "TRANSIENT" && !has_sig_type {
+                out.push_str(" SIGNATURE_TYPE=7")
+            }
+        }
+        .SessionAddStream { id, options } => {
+            validate_token(id)?
+            out.push_str("SESSION ADD STYLE=STREAM")
+            push_kv(mut out, "ID", id)?
+            for opt in options {
+                push_kv(mut out, opt.key, opt.value)?
+            }
+        }
+        .SessionAddDatagram { id, host, port, options } => {
+            validate_token(id)?
+            validate_token(host)?
+            out.push_str("SESSION ADD STYLE=DATAGRAM")
+            push_kv(mut out, "ID", id)?
+            push_kv(mut out, "HOST", host)?
+            out.push_str(" PORT=")
+            out.push_u64(port.to_u64())
+            for opt in options {
+                push_kv(mut out, opt.key, opt.value)?
+            }
+        }
+        .StreamConnect { id, destination, silent } => {
+            validate_token(id)?
+            validate_destination(destination)?
+            out.push_str("STREAM CONNECT")
+            push_kv(mut out, "ID", id)?
+            push_kv(mut out, "DESTINATION", destination)?
+            out.push_str(if silent { " SILENT=true" } else { " SILENT=false" })
+        }
+        .StreamAccept { id, silent } => {
+            validate_token(id)?
+            out.push_str("STREAM ACCEPT")
+            push_kv(mut out, "ID", id)?
+            out.push_str(if silent { " SILENT=true" } else { " SILENT=false" })
+        }
+        .NamingLookup { name } => {
+            validate_destination(name)?
+            out.push_str("NAMING LOOKUP")
+            push_kv(mut out, "NAME", name)?
+        }
+        .Ping { payload } => {
+            validate_value(payload)?
+            out.push_str("PING")
+            if !payload.is_empty() {
+                out.push_byte(' ')
+                out.push_str(payload)
+            }
+        }
+        .Pong { payload } => {
+            validate_value(payload)?
+            out.push_str("PONG")
+            if !payload.is_empty() {
+                out.push_byte(' ')
+                out.push_str(payload)
+            }
+        }
+    }
+    out.push_byte('\n')
+    if out.len() > MAX_SAM_LINE_LEN { fail .TooLarge }
+    out.into_vec()
+}
+
+priv fn skip_spaces(bs: [u8], start: u64) -> u64 {
+    let i = start
+    while i < bs.len && bs[i] == ' ' {
+        i += 1
+    }
+    i
+}
+
+priv fn parse_word(bs: [u8], start: u64) -> (str, u64) fails { SamError } {
+    let i = start
+    while i < bs.len && bs[i] != ' ' && bs[i] != '=' {
+        let b = bs[i]
+        if b < 32u8 || b == 127u8 { fail .InvalidLine }
+        i += 1
+    }
+    if i == start { fail .InvalidLine }
+    let s = std.text.from_utf8_slice(bs[start..i]) catch { std.Malformed { .. } => fail .InvalidLine }
+    (s, i)
+}
+
+/// Parses a whitespace-delimited destination token (may include trailing `=` Base64 padding).
+priv fn parse_destination_word(bs: [u8], start: u64) -> (str, u64) fails { SamError } {
+    let i = start
+    while i < bs.len && bs[i] != ' ' {
+        let b = bs[i]
+        if b < 32u8 || b == 127u8 || b == '"' { fail .InvalidLine }
+        i += 1
+    }
+    if i == start { fail .InvalidLine }
+    let s = std.text.from_utf8_slice(bs[start..i]) catch { std.Malformed { .. } => fail .InvalidLine }
+    (s, i)
+}
+
+priv fn parse_value(bs: [u8], start: u64) -> (str, u64) fails { SamError } {
+    if start >= bs.len { return ("", start) }
+    if bs[start] == '"' {
+        let out = std.bytes.Bytes.new()
+        let i = start + 1
+        let closed = false
+        while i < bs.len {
+            let b = bs[i]
+            if b == '\\' {
+                i += 1
+                if i >= bs.len { fail .InvalidLine }
+                let esc = bs[i]
+                if esc < 32u8 || esc == 127u8 { fail .InvalidLine }
+                out.push_byte(esc)
+                i += 1
+            } else if b == '"' {
+                closed = true
+                i += 1
+                break
+            } else {
+                if b < 32u8 || b == 127u8 { fail .InvalidLine }
+                out.push_byte(b)
+                i += 1
+            }
+        }
+        if !closed { fail .InvalidLine }
+        if i < bs.len && bs[i] != ' ' { fail .InvalidLine }
+        let s = out.to_str() catch { std.Malformed { .. } => fail .InvalidLine }
+        return (s, i)
+    }
+    let i = start
+    while i < bs.len && bs[i] != ' ' {
+        let b = bs[i]
+        if b < 32u8 || b == 127u8 || b == '"' { fail .InvalidLine }
+        i += 1
+    }
+    let s = std.text.from_utf8_slice(bs[start..i]) catch { std.Malformed { .. } => fail .InvalidLine }
+    (s, i)
+}
+
+/// Parses a single SAMv3.3 reply line (with or without trailing `\n` / `\r\n`).
+pub fn parse_reply_line(raw: [u8]) -> SamReply fails { SamError } {
+    if raw.len > MAX_SAM_LINE_LEN { fail .TooLarge }
+    let end = raw.len
+    if end > 0 && raw[end - 1] == '\n' { end -= 1 }
+    if end > 0 && raw[end - 1] == '\r' { end -= 1 }
+    let line = raw[..end]
+    for i in 0..line.len {
+        if line[i] == '\n' || line[i] == '\r' || line[i] == 0u8 {
+            fail .InvalidLine
+        }
+    }
+    let pos = skip_spaces(line, 0)
+    if pos >= line.len { fail .InvalidLine }
+    let (verb, p1) = parse_word(line, pos)?
+    let p2 = skip_spaces(line, p1)
+    if verb == "PING" || verb == "PONG" {
+        let rest = if p2 < line.len {
+            std.text.from_utf8_slice(line[p2..line.len]) catch { std.Malformed { .. } => fail .InvalidLine }
+        } else { "" }
+        let params: Vec<SamKv> = []
+        if !rest.is_empty() {
+            params.push(SamKv { key: "PAYLOAD", value: rest })
+        }
+        return SamReply { verb, subverb: "", result: .None, params }
+    }
+    if p2 >= line.len { fail .InvalidLine }
+    let (subverb, p3) = parse_word(line, p2)?
+    let cursor = skip_spaces(line, p3)
+    let result: Option<str> = .None
+    let params: Vec<SamKv> = []
+    while cursor < line.len {
+        let (key, after_key) = parse_word(line, cursor)?
+        if after_key >= line.len || line[after_key] != '=' {
+            fail .InvalidLine
+        }
+        let (val, after_val) = parse_value(line, after_key + 1)?
+        if key == "RESULT" {
+            result = .Some(val.clone())
+        }
+        params.push(SamKv { key, value: val })
+        cursor = skip_spaces(line, after_val)
+    }
+    SamReply { verb, subverb, result, params }
+}
+
+/// Encodes an outbound SAMv3.3 UDP datagram (`3.0 <session_id> <destination>\n<payload>`).
+pub fn encode_sam_datagram(session_id: str, destination: str, payload: [u8]) -> Vec<u8> fails { SamError } {
+    validate_token(session_id)?
+    validate_destination(destination)?
+    let out = std.bytes.Bytes.new()
+    out.push_str("3.0 ")
+    out.push_str(session_id)
+    out.push_byte(' ')
+    out.push_str(destination)
+    out.push_byte('\n')
+    if out.len() > MAX_SAM_DATAGRAM_HEADER_LEN { fail .TooLarge }
+    out.push_bytes(payload)
+    out.into_vec()
+}
+
+/// Parses an inbound SAMv3.3 UDP datagram (`<destination> [FROM_PORT=n] [TO_PORT=n]\n<payload>`).
+/// Supports Base64 sender destinations containing trailing `=` padding.
+pub fn parse_sam_datagram(raw: [u8]) -> SamDatagram fails { SamError } {
+    let nl: Option<u64> = .None
+    for i in 0..raw.len {
+        if raw[i] == '\n' {
+            nl = .Some(i)
+            break
+        }
+        if i >= MAX_SAM_DATAGRAM_HEADER_LEN { fail .TooLarge }
+    }
+    let .Some(header_end) = nl else { fail .InvalidLine }
+    let trimmed_end = if header_end > 0 && raw[header_end - 1] == '\r' { header_end - 1 } else { header_end }
+    let header = raw[..trimmed_end]
+    let pos = skip_spaces(header, 0)
+    if pos >= header.len { fail .InvalidLine }
+    let (destination, p1) = parse_destination_word(header, pos)?
+    let cursor = skip_spaces(header, p1)
+    let from_port: u16 = 0
+    let to_port: u16 = 0
+    while cursor < header.len {
+        let (key, after_key) = parse_word(header, cursor)?
+        if after_key >= header.len || header[after_key] != '=' {
+            fail .InvalidLine
+        }
+        let (val, after_val) = parse_value(header, after_key + 1)?
+        if key == "FROM_PORT" {
+            from_port = parse_u16(val)?
+        } else if key == "TO_PORT" {
+            to_port = parse_u16(val)?
+        }
+        cursor = skip_spaces(header, after_val)
+    }
+    let payload: Vec<u8> = []
+    for i in (header_end + 1)..raw.len {
+        payload.push(raw[i])
+    }
+    SamDatagram { destination, from_port, to_port, payload }
+}
+
+priv fn parse_u16(s: str) -> u16 fails { SamError } {
+    if s.is_empty() || s.len() > 5 { fail .InvalidLine }
+    let acc: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { fail .InvalidLine }
+        acc = acc * 10 + (b - '0').to_u64()
+        if acc > 65535 { fail .InvalidLine }
+    }
+    acc.to_u16()
+}
+
+/// Converts a 32-byte destination digest into a canonical `.b32.i2p` `PeerAddr`.
+pub fn peer_addr_from_digest(digest: [u8; 32]) -> bloodchat.core.PeerAddr fails { bloodchat.core.InvalidPeer } {
+    let upper = std.enc.base32_str(digest, .StandardNoPad)
+    let out = std.bytes.Bytes.new()
+    for i in 0..upper.len() {
+        let b = upper.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_str(".b32.i2p")
+    let text = out.to_str() catch { std.Malformed { .. } => fail bloodchat.core.InvalidPeer {} }
+    bloodchat.core.PeerAddr.parse(text)?
+}
+
+/// Decodes an I2P Base64 string (alphabet `A-Za-z0-9-~` with `=` padding) to raw bytes.
+pub fn i2p_base64_decode(s: str) -> Vec<u8> fails { SamError } {
+    if s.is_empty() { fail .InvalidParam }
+    let std_b64 = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '-' {
+            std_b64.push_byte('+')
+        } else if b == '~' {
+            std_b64.push_byte('/')
+        } else {
+            std_b64.push_byte(b)
+        }
+    }
+    std.enc.base64_decode_vec(std_b64.view_of(), .Standard) catch {
+        std.Malformed { .. } => fail .InvalidParam
+    }
+}
+
+/// Derives the canonical `.b32.i2p` `PeerAddr` from a SAMv3.3 I2P Base64 public destination
+/// (`lowercase(base32_nopad(SHA-256(i2p_base64_decode(dest)))) + ".b32.i2p"`).
+pub fn peer_addr_from_i2p_destination(dest_b64: str) -> bloodchat.core.PeerAddr fails { SamError } {
+    let raw = i2p_base64_decode(dest_b64)?
+    let digest = std.crypto.sha256(raw)
+    peer_addr_from_digest(digest) catch {
+        bloodchat.core.InvalidPeer {} => fail .InvalidParam
+    }
+}

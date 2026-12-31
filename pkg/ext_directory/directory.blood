@@ -1,0 +1,287 @@
+namespace bloodchat.ext_directory;
+
+pub const PROTOCOL_ID: str = "bc/directory/1";
+pub const MAX_HOST_LEN: u64 = 253;
+pub const MAX_ENTRIES: u64 = 512;
+pub const MAX_FIELD_LEN: u64 = 512;
+
+@derive(Copy, std.Eq)
+pub enum DirectoryError {
+    InvalidHost,
+    InvalidEntry,
+    InvalidFormat,
+    InvalidSignature,
+    TooLarge,
+}
+
+priv fn push_u16_be(mut out: std.bytes.Bytes, v: u16) {
+    out.push_byte(((v >> 8) & 0xFFu16).to_u8())
+    out.push_byte((v & 0xFFu16).to_u8())
+}
+
+priv fn push_u32_be(mut out: std.bytes.Bytes, v: u32) {
+    out.push_byte(((v >> 24) & 0xFFu32).to_u8())
+    out.push_byte(((v >> 16) & 0xFFu32).to_u8())
+    out.push_byte(((v >> 8) & 0xFFu32).to_u8())
+    out.push_byte((v & 0xFFu32).to_u8())
+}
+
+priv fn push_u64_be(mut out: std.bytes.Bytes, v: u64) {
+    out.push_byte(((v >> 56) & 0xFFu64).to_u8())
+    out.push_byte(((v >> 48) & 0xFFu64).to_u8())
+    out.push_byte(((v >> 40) & 0xFFu64).to_u8())
+    out.push_byte(((v >> 32) & 0xFFu64).to_u8())
+    out.push_byte(((v >> 24) & 0xFFu64).to_u8())
+    out.push_byte(((v >> 16) & 0xFFu64).to_u8())
+    out.push_byte(((v >> 8) & 0xFFu64).to_u8())
+    out.push_byte((v & 0xFFu64).to_u8())
+}
+
+priv fn read_u16_be(raw: [u8], pos: u64) -> u16 fails { DirectoryError } {
+    if pos + 2 > raw.len { fail .InvalidFormat }
+    (raw[pos].to_u16() << 8) | raw[pos + 1].to_u16()
+}
+
+priv fn read_u32_be(raw: [u8], pos: u64) -> u32 fails { DirectoryError } {
+    if pos + 4 > raw.len { fail .InvalidFormat }
+    (raw[pos].to_u32() << 24)
+        | (raw[pos + 1].to_u32() << 16)
+        | (raw[pos + 2].to_u32() << 8)
+        | raw[pos + 3].to_u32()
+}
+
+priv fn read_u64_be(raw: [u8], pos: u64) -> u64 fails { DirectoryError } {
+    if pos + 8 > raw.len { fail .InvalidFormat }
+    (raw[pos].to_u64() << 56)
+        | (raw[pos + 1].to_u64() << 48)
+        | (raw[pos + 2].to_u64() << 40)
+        | (raw[pos + 3].to_u64() << 32)
+        | (raw[pos + 4].to_u64() << 24)
+        | (raw[pos + 5].to_u64() << 16)
+        | (raw[pos + 6].to_u64() << 8)
+        | raw[pos + 7].to_u64()
+}
+
+priv fn push_str_u16(mut out: std.bytes.Bytes, s: str) fails { DirectoryError } {
+    if s.len() > MAX_FIELD_LEN { fail .TooLarge }
+    push_u16_be(mut out, s.len().to_u16())
+    out.push_str(s)
+}
+
+priv fn read_str_u16(raw: [u8], pos: u64) -> (str, u64) fails { DirectoryError } {
+    let n = read_u16_be(raw, pos)?.to_u64()
+    if n > MAX_FIELD_LEN || pos + 2 + n > raw.len { fail .InvalidFormat }
+    let s = std.text.from_utf8_slice(raw[(pos + 2)..(pos + 2 + n)]) catch {
+        std.Malformed { .. } => fail .InvalidFormat
+    }
+    (s, pos + 2 + n)
+}
+
+/// Validates that `host` is a canonical lowercase `.i2p` hostname (no clearnet domains).
+pub fn is_valid_i2p_host(host: str) -> bool {
+    let n = host.len()
+    if n <= 4 || n > MAX_HOST_LEN || !std.text.ends_with(host, ".i2p") {
+        return false
+    }
+    if host.byte(0) == '.' || host.byte(0) == '-' { return false }
+    for i in 0..n {
+        let c = host.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '.'
+        if !ok { return false }
+    }
+    true
+}
+
+pub struct DirectoryEntry {
+    pub room_id: str,
+    pub name: str,
+    pub description: str,
+    pub topic: str,
+    pub peer: bloodchat.core.PeerAddr,
+    pub invite_uri: str,
+    pub member_hint: u32,
+    pub updated_at_ns: u64,
+}
+
+pub struct SignedDirectoryFeed {
+    pub publisher_pub: [u8; 32],
+    pub feed_host: str,
+    pub seq: u64,
+    pub published_at_ns: u64,
+    pub entries: Vec<DirectoryEntry>,
+    pub signature: [u8; 64],
+}
+
+priv fn validate_entry(entry: DirectoryEntry) fails { DirectoryError } {
+    if entry.room_id.is_empty() || entry.room_id.len() > 64 { fail .InvalidEntry }
+    if entry.name.is_empty() || entry.name.len() > MAX_FIELD_LEN { fail .InvalidEntry }
+    if entry.description.len() > MAX_FIELD_LEN || entry.topic.len() > MAX_FIELD_LEN { fail .TooLarge }
+    if !std.text.starts_with(entry.invite_uri, "bloodchat://join/") { fail .InvalidEntry }
+    let _ = bloodchat.core.PeerAddr.parse(entry.peer.as_str()) catch {
+        bloodchat.core.InvalidPeer {} => fail .InvalidEntry
+    }
+}
+
+priv fn feed_signing_body(
+    publisher_pub: [u8; 32],
+    feed_host: str,
+    seq: u64,
+    published_at_ns: u64,
+    entries: Vec<DirectoryEntry>,
+) -> Vec<u8> fails { DirectoryError } {
+    if !is_valid_i2p_host(feed_host) { fail .InvalidHost }
+    if entries.len() > MAX_ENTRIES { fail .TooLarge }
+    let out = std.bytes.Bytes.new()
+    out.push_str("bloodchat-directory-feed-v1")
+    out.push_bytes(publisher_pub)
+    push_str_u16(mut out, feed_host)?
+    push_u64_be(mut out, seq)
+    push_u64_be(mut out, published_at_ns)
+    push_u16_be(mut out, entries.len().to_u16())
+    for i in 0..entries.len() {
+        let e = entries[i]
+        validate_entry(e)?
+        push_str_u16(mut out, e.room_id)?
+        push_str_u16(mut out, e.name)?
+        push_str_u16(mut out, e.description)?
+        push_str_u16(mut out, e.topic)?
+        push_str_u16(mut out, e.peer.as_str())?
+        push_str_u16(mut out, e.invite_uri)?
+        push_u32_be(mut out, e.member_hint)
+        push_u64_be(mut out, e.updated_at_ns)
+    }
+    out.into_vec()
+}
+
+/// Signs an opt-in `.i2p` public room directory feed with the publisher's Ed25519 key.
+pub fn sign_directory_feed(
+    publisher_sign_key: bloodchat.crypto.SecretKey,
+    feed_host: str,
+    seq: u64,
+    published_at_ns: u64,
+    move entries: Vec<DirectoryEntry>,
+) -> SignedDirectoryFeed needs { bloodchat.crypto.Crypto } fails { DirectoryError } {
+    let publisher_pub = bloodchat.crypto.Crypto.sign_public(publisher_sign_key)
+    let body = feed_signing_body(publisher_pub, feed_host, seq, published_at_ns, entries)?
+    let signature = bloodchat.crypto.Crypto.sign(publisher_sign_key, body)
+    SignedDirectoryFeed {
+        publisher_pub,
+        feed_host: feed_host.clone(),
+        seq,
+        published_at_ns,
+        entries,
+        signature,
+    }
+}
+
+/// Verifies `.i2p` host, entry validity, and Ed25519 signature of a `SignedDirectoryFeed`.
+pub fn verify_directory_feed(feed: SignedDirectoryFeed) needs { bloodchat.crypto.Crypto } fails { DirectoryError } {
+    let body = feed_signing_body(
+        feed.publisher_pub,
+        feed.feed_host,
+        feed.seq,
+        feed.published_at_ns,
+        feed.entries,
+    )?
+    if !bloodchat.crypto.Crypto.verify(feed.publisher_pub, body, feed.signature) {
+        fail .InvalidSignature
+    }
+}
+
+/// Encodes a `SignedDirectoryFeed` into its canonical wire format.
+pub fn encode_directory_feed(feed: SignedDirectoryFeed) -> Vec<u8> fails { DirectoryError } {
+    let body = feed_signing_body(
+        feed.publisher_pub,
+        feed.feed_host,
+        feed.seq,
+        feed.published_at_ns,
+        feed.entries,
+    )?
+    let out = std.bytes.Bytes.new()
+    out.push_str("BCDF")
+    out.push_byte(1u8)
+    // body begins with 27-byte domain separator; strip it for wire encoding
+    out.push_bytes(body[27..body.len()])
+    out.push_bytes(feed.signature)
+    out.into_vec()
+}
+
+/// Decodes a `SignedDirectoryFeed` from wire bytes (allocation-bounded, safe for fuzzing).
+pub fn decode_directory_feed(raw: [u8]) -> SignedDirectoryFeed fails { DirectoryError } {
+    if raw.len < 5 + 32 + 2 + 8 + 8 + 2 + 64 { fail .InvalidFormat }
+    if raw[0] != 'B' || raw[1] != 'C' || raw[2] != 'D' || raw[3] != 'F' || raw[4] != 1u8 {
+        fail .InvalidFormat
+    }
+    let publisher_pub = [0u8; 32]
+    for i in 0..32 { publisher_pub[i] = raw[5 + i] }
+    let (feed_host, pos) = read_str_u16(raw, 37)?
+    if !is_valid_i2p_host(feed_host) { fail .InvalidHost }
+    let seq = read_u64_be(raw, pos)?
+    pos += 8
+    let published_at_ns = read_u64_be(raw, pos)?
+    pos += 8
+    let count = read_u16_be(raw, pos)?.to_u64()
+    pos += 2
+    if count > MAX_ENTRIES { fail .TooLarge }
+    let entries: Vec<DirectoryEntry> = []
+    for _ in 0..count {
+        let (room_id, p1) = read_str_u16(raw, pos)?
+        let (name, p2) = read_str_u16(raw, p1)?
+        let (description, p3) = read_str_u16(raw, p2)?
+        let (topic, p4) = read_str_u16(raw, p3)?
+        let (peer_str, p5) = read_str_u16(raw, p4)?
+        let (invite_uri, p6) = read_str_u16(raw, p5)?
+        let member_hint = read_u32_be(raw, p6)?
+        let updated_at_ns = read_u64_be(raw, p6 + 4)?
+        pos = p6 + 12
+        let peer = bloodchat.core.PeerAddr.parse(peer_str) catch {
+            bloodchat.core.InvalidPeer {} => fail .InvalidEntry
+        }
+        let entry = DirectoryEntry {
+            room_id,
+            name,
+            description,
+            topic,
+            peer,
+            invite_uri,
+            member_hint,
+            updated_at_ns,
+        }
+        validate_entry(entry)?
+        entries.push(move entry)
+    }
+    if pos + 64 != raw.len { fail .InvalidFormat }
+    let signature = [0u8; 64]
+    for i in 0..64 { signature[i] = raw[pos + i] }
+
+    SignedDirectoryFeed {
+        publisher_pub,
+        feed_host,
+        seq,
+        published_at_ns,
+        entries,
+        signature,
+    }
+}
+
+/// Directory extension (`bc/directory/1`).
+@derive(Copy)
+pub struct DirectoryExtension {
+    pub accepted_feeds: u64,
+    pub last_tick_ns: u64,
+}
+
+pub fn DirectoryExtension.new() -> DirectoryExtension {
+    DirectoryExtension { accepted_feeds: 0, last_tick_ns: 0 }
+}
+
+impl bloodchat.core.Extension for DirectoryExtension {
+    fn protocol_id(_ext: Self) -> str { PROTOCOL_ID }
+    fn on_peer_connected(mut _ext: Self, _peer: bloodchat.core.NodeId) {}
+    fn on_stream_open(mut _ext: Self, _peer: bloodchat.core.NodeId, _stream_id: bloodchat.core.StreamId) {}
+    fn on_stream_data(mut ext: Self, _peer: bloodchat.core.NodeId, _stream_id: bloodchat.core.StreamId, _data: [u8]) {
+        ext.accepted_feeds += 1
+    }
+    fn on_datagram(mut _ext: Self, _peer: bloodchat.core.NodeId, _data: [u8]) {}
+    fn on_tick(mut ext: Self, now_ns: u64) { ext.last_tick_ns = now_ns }
+}

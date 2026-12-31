@@ -1,0 +1,386 @@
+namespace bloodchat.ext_dm;
+
+pub const PROTOCOL_ID: str = "bc/dm/1";
+pub const DM_ENVELOPE_VERSION: u8 = 1;
+pub const MAX_DM_PAYLOAD_LEN: u64 = 65536;
+pub const MAX_INBOX_FRAMES: u64 = 1024;
+pub const REPLAY_WINDOW_SIZE: u64 = 64;
+
+@derive(Copy, std.Eq)
+pub enum DmError {
+    InvalidEnvelope,
+    TooLarge,
+    CryptoFailed,
+    HandshakeFailed,
+    AuthFailed,
+    WrongRecipient,
+    WrongSender,
+    ReplayDetected,
+    TransportFailed,
+}
+
+pub struct DmEnvelope {
+    pub version: u8,
+    pub sender: bloodchat.core.NodeId,
+    pub recipient: bloodchat.core.NodeId,
+    pub seq: u64,
+    pub nonce: [u8; 12],
+    pub ciphertext: Vec<u8>,
+}
+
+pub struct DmMessage {
+    pub sender: bloodchat.core.NodeId,
+    pub seq: u64,
+    pub body: Vec<u8>,
+}
+
+/// Linear 1:1 Post-Quantum DM session holding separate directional `tx`/`rx` AEAD keys
+/// derived from a Hybrid `PQNoise_XX` (`X25519 + ML-KEM-768`) handshake.
+/// Must be explicitly wiped via `DmSession.wipe(move s)`.
+pub linear struct DmSession {
+    pub local_node: bloodchat.core.NodeId,
+    pub peer_node: bloodchat.core.NodeId,
+    pub peer_addr: bloodchat.core.PeerAddr,
+    pub handshake_hash: [u8; 32],
+    priv keys: bloodchat.core.SessionKeys,
+    pub next_tx_seq: u64,
+    pub highest_rx_seq: u64,
+    pub rx_window: u64,
+    pub has_rx: bool,
+}
+
+/// Constructs a bidirectional `DmSession` from completed Hybrid `PQNoise_XX` `SessionKeys`.
+pub fn DmSession.from_session_keys(
+    local_node: bloodchat.core.NodeId,
+    peer_node: bloodchat.core.NodeId,
+    move peer_addr: bloodchat.core.PeerAddr,
+    move keys: bloodchat.core.SessionKeys,
+) -> DmSession {
+    let handshake_hash = keys.handshake_hash
+    DmSession {
+        local_node,
+        peer_node,
+        peer_addr,
+        handshake_hash,
+        keys,
+        next_tx_seq: 1,
+        highest_rx_seq: 0,
+        rx_window: 0,
+        has_rx: false,
+    }
+}
+
+/// Completes the initiator side of a 3-flight Hybrid `PQNoise_XX` (`X25519 + ML-KEM-768`)
+/// handshake using `local_id` and expected `peer_pub`, returning the finish flight and live `DmSession`.
+pub linear struct InitiatorFinish {
+    pub finish_flight: Vec<u8>,
+    pub session: DmSession,
+}
+
+pub fn dm_handshake_start() -> bloodchat.core.Initiator needs { bloodchat.crypto.Crypto } fails { DmError } {
+    bloodchat.core.Initiator.start() catch { _ => fail .HandshakeFailed }
+}
+
+pub fn dm_handshake_respond(
+    hello: [u8],
+    local_id: bloodchat.ext_identity.IdentityRecord,
+) -> bloodchat.core.Responder needs { bloodchat.crypto.Crypto } fails { DmError } {
+    let local_peer = local_id.public.to_peer_identity() catch { _ => fail .HandshakeFailed }
+    let dh = local_id.x25519_key() catch { _ => fail .CryptoFailed }
+    defer bloodchat.crypto.SecretKey.wipe(move dh)
+    let sign = local_id.ed25519_key() catch { _ => fail .CryptoFailed }
+    defer bloodchat.crypto.SecretKey.wipe(move sign)
+    bloodchat.core.Responder.respond(hello, local_peer, dh, sign) catch { _ => fail .HandshakeFailed }
+}
+
+pub fn dm_handshake_complete(
+    move pending: bloodchat.core.Initiator,
+    reply: [u8],
+    local_id: bloodchat.ext_identity.IdentityRecord,
+    expected_peer: bloodchat.ext_identity.PublicIdentity,
+) -> InitiatorFinish needs { bloodchat.crypto.Crypto } fails { DmError } {
+    let expected = expected_peer.to_peer_identity() catch {
+        _ => {
+            bloodchat.core.Initiator.cancel(move pending)
+            fail .HandshakeFailed
+        }
+    }
+    let local_peer = local_id.public.to_peer_identity() catch {
+        _ => {
+            bloodchat.core.Initiator.cancel(move pending)
+            fail .HandshakeFailed
+        }
+    }
+    let dh = local_id.x25519_key() catch {
+        _ => {
+            bloodchat.core.Initiator.cancel(move pending)
+            fail .CryptoFailed
+        }
+    }
+    defer bloodchat.crypto.SecretKey.wipe(move dh)
+    let sign = local_id.ed25519_key() catch {
+        _ => {
+            bloodchat.core.Initiator.cancel(move pending)
+            fail .CryptoFailed
+        }
+    }
+    defer bloodchat.crypto.SecretKey.wipe(move sign)
+
+    let completion = bloodchat.core.Initiator.complete(move pending, reply, expected, local_peer, dh, sign) catch {
+        _ => fail .HandshakeFailed
+    }
+    let finish_flight = completion.finish.clone()
+    let keys = bloodchat.core.Completion.take_keys(move completion)
+    let .Some(addr_ref) = expected_peer.relay_addr else {
+        bloodchat.core.SessionKeys.wipe(move keys)
+        fail .HandshakeFailed
+    }
+    let peer_addr = bloodchat.core.PeerAddr.parse(addr_ref.as_str()) catch {
+        bloodchat.core.InvalidPeer {} => {
+            bloodchat.core.SessionKeys.wipe(move keys)
+            fail .HandshakeFailed
+        }
+    }
+    let session = DmSession.from_session_keys(local_id.public.node_id, expected_peer.node_id, move peer_addr, move keys)
+    InitiatorFinish { finish_flight, session }
+}
+
+pub fn dm_handshake_accept(
+    move pending: bloodchat.core.Responder,
+    finish: [u8],
+    local_id: bloodchat.ext_identity.IdentityRecord,
+    expected_peer: bloodchat.ext_identity.PublicIdentity,
+) -> DmSession needs { bloodchat.crypto.Crypto } fails { DmError } {
+    let expected = expected_peer.to_peer_identity() catch {
+        _ => {
+            bloodchat.core.Responder.cancel(move pending)
+            fail .HandshakeFailed
+        }
+    }
+    let keys = bloodchat.core.Responder.accept(move pending, finish, expected) catch {
+        _ => fail .HandshakeFailed
+    }
+    let .Some(addr_ref) = expected_peer.relay_addr else {
+        bloodchat.core.SessionKeys.wipe(move keys)
+        fail .HandshakeFailed
+    }
+    let peer_addr = bloodchat.core.PeerAddr.parse(addr_ref.as_str()) catch {
+        bloodchat.core.InvalidPeer {} => {
+            bloodchat.core.SessionKeys.wipe(move keys)
+            fail .HandshakeFailed
+        }
+    }
+    DmSession.from_session_keys(local_id.public.node_id, expected_peer.node_id, move peer_addr, move keys)
+}
+
+pub fn DmSession.wipe(move sess: DmSession) {
+    let DmSession {
+        local_node: _,
+        peer_node: _,
+        peer_addr: _,
+        handshake_hash: _,
+        keys,
+        next_tx_seq: _,
+        highest_rx_seq: _,
+        rx_window: _,
+        has_rx: _,
+    } = sess
+    bloodchat.core.SessionKeys.wipe(move keys)
+}
+
+priv fn make_nonce(seq: u64) -> [u8; 12] {
+    let n = [0u8; 12]
+    std.bytes.store_u64_le_slice(mut n, 4, seq)
+    n
+}
+
+priv fn build_aad(
+    handshake_hash: [u8; 32],
+    sender: bloodchat.core.NodeId,
+    recipient: bloodchat.core.NodeId,
+    seq: u64,
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str(PROTOCOL_ID)
+    out.push_byte(DM_ENVELOPE_VERSION)
+    out.push_bytes(handshake_hash)
+    out.push_bytes(sender.bytes)
+    out.push_bytes(recipient.bytes)
+    out.push_u64_be(seq)
+    out.into_vec()
+}
+
+pub fn encode_envelope(env: DmEnvelope) -> Vec<u8> fails { DmError } {
+    if env.ciphertext.len() > MAX_DM_PAYLOAD_LEN + 16 { fail .TooLarge }
+    let out = std.bytes.Bytes.new()
+    out.push_str("BCDM")
+    out.push_byte(env.version)
+    out.push_bytes(env.sender.bytes)
+    out.push_bytes(env.recipient.bytes)
+    out.push_u64_be(env.seq)
+    out.push_bytes(env.nonce)
+    out.push_u32_be(env.ciphertext.len().to_u32())
+    out.push_bytes(env.ciphertext)
+    out.into_vec()
+}
+
+priv fn read_u32_be(raw: [u8], pos: u64) -> u32 fails { DmError } {
+    if pos + 4 > raw.len { fail .InvalidEnvelope }
+    let b0 = raw[pos].to_u32()
+    let b1 = raw[pos + 1].to_u32()
+    let b2 = raw[pos + 2].to_u32()
+    let b3 = raw[pos + 3].to_u32()
+    (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+}
+
+priv fn read_u64_be(raw: [u8], pos: u64) -> u64 fails { DmError } {
+    if pos + 8 > raw.len { fail .InvalidEnvelope }
+    let hi = read_u32_be(raw, pos)?.to_u64()
+    let lo = read_u32_be(raw, pos + 4)?.to_u64()
+    (hi << 32) | lo
+}
+
+/// Decodes a wire `DmEnvelope` with strict length bounds.
+pub fn decode_envelope(raw: [u8]) -> DmEnvelope fails { DmError } {
+    if raw.len < 93 { fail .InvalidEnvelope }
+    if raw[0] != 'B' || raw[1] != 'C' || raw[2] != 'D' || raw[3] != 'M' { fail .InvalidEnvelope }
+    let version = raw[4]
+    if version != DM_ENVELOPE_VERSION { fail .InvalidEnvelope }
+
+    let sender_bytes = [0u8; 32]
+    for i in 0..32 { sender_bytes[i] = raw[5 + i] }
+    let recip_bytes = [0u8; 32]
+    for i in 0..32 { recip_bytes[i] = raw[37 + i] }
+    let seq = read_u64_be(raw, 69)?
+    let nonce = [0u8; 12]
+    for i in 0..12 { nonce[i] = raw[77 + i] }
+    let ct_len = read_u32_be(raw, 89)?.to_u64()
+    if ct_len < 16 || ct_len > MAX_DM_PAYLOAD_LEN + 16 { fail .InvalidEnvelope }
+    if 93 + ct_len != raw.len { fail .InvalidEnvelope }
+
+    let ciphertext: Vec<u8> = []
+    for i in 0..ct_len { ciphertext.push(raw[93 + i]) }
+    DmEnvelope {
+        version,
+        sender: bloodchat.core.NodeId { bytes: sender_bytes },
+        recipient: bloodchat.core.NodeId { bytes: recip_bytes },
+        seq,
+        nonce,
+        ciphertext,
+    }
+}
+
+/// Encrypts `plaintext` with `sess.tx_key` into a wire `DmEnvelope` bound to the handshake hash.
+pub fn DmSession.seal_message(
+    mut sess: DmSession,
+    plaintext: [u8],
+) -> Vec<u8> needs { bloodchat.crypto.Crypto } fails { DmError } {
+    if plaintext.len > MAX_DM_PAYLOAD_LEN { fail .TooLarge }
+    let seq = sess.next_tx_seq
+    let nonce = make_nonce(seq)
+    let aad = build_aad(sess.handshake_hash, sess.local_node, sess.peer_node, seq)
+    let ct = bloodchat.crypto.Crypto.aead_seal(sess.keys.tx, nonce, aad, plaintext) catch {
+        _ => fail .CryptoFailed
+    }
+    sess.next_tx_seq += 1
+    encode_envelope(DmEnvelope {
+        version: DM_ENVELOPE_VERSION,
+        sender: sess.local_node,
+        recipient: sess.peer_node,
+        seq,
+        nonce,
+        ciphertext: ct,
+    })?
+}
+
+/// Authenticates, sliding-window replay-checks, and decrypts an inbound wire `DmEnvelope`
+/// with `sess.keys.rx`. Replay state is updated ONLY after AEAD authentication succeeds.
+pub fn DmSession.open_message(
+    mut sess: DmSession,
+    wire: [u8],
+) -> DmMessage needs { bloodchat.crypto.Crypto } fails { DmError } {
+    let env = decode_envelope(wire)?
+    if !std.bytes.eq(env.sender.bytes, sess.peer_node.bytes) { fail .WrongSender }
+    if !std.bytes.eq(env.recipient.bytes, sess.local_node.bytes) { fail .WrongRecipient }
+    if env.seq == 0 { fail .ReplayDetected }
+    if sess.has_rx && env.seq <= sess.highest_rx_seq {
+        let diff = sess.highest_rx_seq - env.seq
+        if diff >= REPLAY_WINDOW_SIZE { fail .ReplayDetected }
+        if ((sess.rx_window >> diff) & 1u64) != 0u64 { fail .ReplayDetected }
+    }
+    let aad = build_aad(sess.handshake_hash, env.sender, env.recipient, env.seq)
+    let body = bloodchat.crypto.Crypto.aead_open(sess.keys.rx, env.nonce, aad, env.ciphertext) catch {
+        _ => fail .AuthFailed
+    }
+    // Update sliding replay window ONLY after AEAD authentication succeeds.
+    if !sess.has_rx {
+        sess.highest_rx_seq = env.seq
+        sess.rx_window = 1u64
+        sess.has_rx = true
+    } else if env.seq > sess.highest_rx_seq {
+        let shift = env.seq - sess.highest_rx_seq
+        if shift >= REPLAY_WINDOW_SIZE {
+            sess.rx_window = 1u64
+        } else {
+            sess.rx_window = (sess.rx_window << shift) | 1u64
+        }
+        sess.highest_rx_seq = env.seq
+    } else {
+        let diff = sess.highest_rx_seq - env.seq
+        sess.rx_window = sess.rx_window | (1u64 << diff)
+    }
+    DmMessage { sender: env.sender, seq: env.seq, body }
+}
+
+/// Encrypts `plaintext` and transmits it over the active `bloodchat.core.Transport`
+/// (direct `pkg/p2p` or transparent fallback through `pkg/i2p_relay`).
+/// Always closes the opened stream even when `send_stream` fails.
+pub fn DmSession.send_message(
+    mut sess: DmSession,
+    plaintext: [u8],
+) -> bloodchat.core.StreamId needs { bloodchat.crypto.Crypto, bloodchat.core.Transport } fails { DmError } {
+    let wire = sess.seal_message(plaintext)?
+    let stream_id = bloodchat.core.Transport.open_stream(sess.peer_addr) catch {
+        _ => fail .TransportFailed
+    }
+    let send_res = try bloodchat.core.Transport.send_stream(sess.peer_addr, stream_id, wire)
+    let close_res = try bloodchat.core.Transport.close_stream(sess.peer_addr, stream_id)
+    if send_res is .Err(_) || close_res is .Err(_) {
+        fail .TransportFailed
+    }
+    stream_id
+}
+
+/// `ext-dm` (`bc/dm/1`) extension collecting inbound wire frames from the multiplexer.
+pub struct DmExtension {
+    pub inbox_frames: Vec<Vec<u8>>,
+    pub connected_peers: Vec<bloodchat.core.NodeId>,
+}
+
+pub fn DmExtension.new() -> DmExtension {
+    DmExtension {
+        inbox_frames: [],
+        connected_peers: [],
+    }
+}
+
+impl bloodchat.core.Extension for DmExtension {
+    fn protocol_id(_ext: DmExtension) -> str { PROTOCOL_ID }
+
+    fn on_peer_connected(mut ext: DmExtension, peer: bloodchat.core.NodeId) {
+        ext.connected_peers.push(peer)
+    }
+
+    fn on_stream_open(mut _ext: DmExtension, _peer: bloodchat.core.NodeId, _stream_id: bloodchat.core.StreamId) {}
+
+    fn on_stream_data(mut ext: DmExtension, _peer: bloodchat.core.NodeId, _stream_id: bloodchat.core.StreamId, data: [u8]) {
+        if ext.inbox_frames.len() >= MAX_INBOX_FRAMES { return }
+        let frame: Vec<u8> = []
+        for i in 0..data.len { frame.push(data[i]) }
+        ext.inbox_frames.push(frame)
+    }
+
+    fn on_datagram(mut _ext: DmExtension, _peer: bloodchat.core.NodeId, _data: [u8]) {}
+
+    fn on_tick(mut _ext: DmExtension, _now_ns: u64) {}
+}

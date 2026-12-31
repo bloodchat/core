@@ -1,0 +1,42 @@
+namespace bloodchat.core;
+
+test "I2P SimNet produces deterministic latency, tunnel-rebuild drops, and delivery order from fixed seeds" {
+    let net1 = SimNet.new(5, SimConfig.i2p_default(42))
+    let net2 = SimNet.new(5, SimConfig.i2p_default(42))
+
+    let i: u32 = 0
+    while i < 5 {
+        let _ = net1.send(i, (i + 1) % 5, "msg-${i}")
+        let _ = net2.send(i, (i + 1) % 5, "msg-${i}")
+        i += 1
+    }
+
+    let d1 = net1.trigger_tunnel_rebuild(2)
+    let d2 = net2.trigger_tunnel_rebuild(2)
+    assert d1 == d2
+
+    let order1: Vec<u64> = []
+    let times1: Vec<u64> = []
+    loop {
+        let .Some(pkt) = net1.deliver_next() else { break }
+        assert pkt.deliver_at_ns >= I2P_MIN_LATENCY_NS && pkt.deliver_at_ns <= I2P_MAX_LATENCY_NS
+        order1.push(pkt.seq)
+        times1.push(pkt.deliver_at_ns)
+    }
+
+    let order2: Vec<u64> = []
+    let times2: Vec<u64> = []
+    loop {
+        let .Some(pkt) = net2.deliver_next() else { break }
+        order2.push(pkt.seq)
+        times2.push(pkt.deliver_at_ns)
+    }
+
+    assert order1.len() == order2.len()
+    for j in 0..order1.len() {
+        assert order1[j] == order2[j]
+        assert times1[j] == times2[j]
+    }
+    assert net1.delivered_count == net2.delivered_count
+    assert net1.dropped_count == net2.dropped_count
+}

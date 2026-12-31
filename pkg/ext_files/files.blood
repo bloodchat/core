@@ -1,0 +1,417 @@
+namespace bloodchat.ext_files;
+
+pub const PROTOCOL_ID: str = "bc/files/1";
+pub const DEFAULT_I2P_CHUNK_SIZE: u32 = 16384;
+pub const MAX_CHUNK_SIZE: u32 = 65536;
+pub const MAX_CHUNKS: u32 = 65536;
+pub const MAX_FILE_NAME_LEN: u64 = 256;
+
+@derive(Copy, std.Eq)
+pub enum FileError {
+    InvalidManifest,
+    InvalidChunk,
+    AuthFailed,
+    HashMismatch,
+    IncompleteTransfer,
+    OutOfRange,
+    TooLarge,
+    CryptoFailed,
+}
+
+priv fn push_u16_be(mut out: std.bytes.Bytes, v: u16) {
+    out.push_byte(((v >> 8) & 0xFFu16).to_u8())
+    out.push_byte((v & 0xFFu16).to_u8())
+}
+
+priv fn push_u32_be(mut out: std.bytes.Bytes, v: u32) {
+    out.push_byte(((v >> 24) & 0xFFu32).to_u8())
+    out.push_byte(((v >> 16) & 0xFFu32).to_u8())
+    out.push_byte(((v >> 8) & 0xFFu32).to_u8())
+    out.push_byte((v & 0xFFu32).to_u8())
+}
+
+priv fn push_u64_be(mut out: std.bytes.Bytes, v: u64) {
+    out.push_byte(((v >> 56) & 0xFFu64).to_u8())
+    out.push_byte(((v >> 48) & 0xFFu64).to_u8())
+    out.push_byte(((v >> 40) & 0xFFu64).to_u8())
+    out.push_byte(((v >> 32) & 0xFFu64).to_u8())
+    out.push_byte(((v >> 24) & 0xFFu64).to_u8())
+    out.push_byte(((v >> 16) & 0xFFu64).to_u8())
+    out.push_byte(((v >> 8) & 0xFFu64).to_u8())
+    out.push_byte((v & 0xFFu64).to_u8())
+}
+
+priv fn read_u16_be(raw: [u8], pos: u64) -> u16 fails { FileError } {
+    if pos + 2 > raw.len { fail .InvalidManifest }
+    (raw[pos].to_u16() << 8) | raw[pos + 1].to_u16()
+}
+
+priv fn read_u32_be(raw: [u8], pos: u64) -> u32 fails { FileError } {
+    if pos + 4 > raw.len { fail .InvalidManifest }
+    (raw[pos].to_u32() << 24)
+        | (raw[pos + 1].to_u32() << 16)
+        | (raw[pos + 2].to_u32() << 8)
+        | raw[pos + 3].to_u32()
+}
+
+priv fn read_u64_be(raw: [u8], pos: u64) -> u64 fails { FileError } {
+    if pos + 8 > raw.len { fail .InvalidManifest }
+    (raw[pos].to_u64() << 56)
+        | (raw[pos + 1].to_u64() << 48)
+        | (raw[pos + 2].to_u64() << 40)
+        | (raw[pos + 3].to_u64() << 32)
+        | (raw[pos + 4].to_u64() << 24)
+        | (raw[pos + 5].to_u64() << 16)
+        | (raw[pos + 6].to_u64() << 8)
+        | raw[pos + 7].to_u64()
+}
+
+/// Computes a 32-byte `BLAKE2b-256` digest via `service Crypto`.
+pub fn blake2b_256(data: [u8]) -> [u8; 32] needs { bloodchat.crypto.Crypto } fails { FileError } {
+    let vec = bloodchat.crypto.Crypto.blake2b(data) catch { _ => fail .CryptoFailed }
+    if vec.len() != 32 { fail .CryptoFailed }
+    let out = [0u8; 32]
+    for i in 0..32 { out[i] = vec[i] }
+    out
+}
+
+/// Content-addressed manifest describing a chunked E2EE file transfer.
+pub struct FileManifest {
+    pub transfer_id: [u8; 16],
+    pub file_name: str,
+    pub total_size: u64,
+    pub chunk_size: u32,
+    pub chunk_hashes: Vec<[u8; 32]>,
+    pub root_hash: [u8; 32],
+}
+
+/// Computes the `BLAKE2b-256` root hash over all chunk digests and metadata.
+pub fn compute_root_hash(chunk_hashes: Vec<[u8; 32]>, total_size: u64) -> [u8; 32] needs { bloodchat.crypto.Crypto } fails { FileError } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("bloodchat-file-root-v1")
+    push_u64_be(mut out, total_size)
+    push_u32_be(mut out, chunk_hashes.len().to_u32())
+    for i in 0..chunk_hashes.len() {
+        out.push_bytes(chunk_hashes[i])
+    }
+    blake2b_256(out.view_of())?
+}
+
+priv fn is_safe_file_name(name: str) -> bool {
+    if name.is_empty() || name.len() > MAX_FILE_NAME_LEN { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c == '/' || c == '\\' || c == 0u8 { return false }
+        if c == '.' && i + 1 < name.len() && name.byte(i + 1) == '.' { return false }
+    }
+    true
+}
+
+/// Builds a `FileManifest` for `data` using `chunk_size` (defaults to `DEFAULT_I2P_CHUNK_SIZE` when 0).
+pub fn build_manifest(
+    file_name: str,
+    data: [u8],
+    chunk_size: u32,
+) -> FileManifest needs { bloodchat.crypto.Crypto } fails { FileError } {
+    if !is_safe_file_name(file_name) { fail .InvalidManifest }
+    let cs = if chunk_size == 0 { DEFAULT_I2P_CHUNK_SIZE } else { chunk_size }
+    if cs > MAX_CHUNK_SIZE { fail .TooLarge }
+
+    let rnd = bloodchat.crypto.Crypto.random_bytes(16) catch { _ => fail .CryptoFailed }
+    if rnd.len() != 16 { fail .CryptoFailed }
+    let transfer_id = [0u8; 16]
+    for i in 0..16 { transfer_id[i] = rnd[i] }
+
+    let chunk_hashes: Vec<[u8; 32]> = []
+    let cs64 = cs.to_u64()
+    if data.len == 0 {
+        chunk_hashes.push(blake2b_256("")?)
+    } else {
+        let offset: u64 = 0
+        while offset < data.len {
+            if chunk_hashes.len() >= MAX_CHUNKS.to_u64() { fail .TooLarge }
+            let end = if offset + cs64 < data.len { offset + cs64 } else { data.len }
+            let h = blake2b_256(data[offset..end])?
+            chunk_hashes.push(h)
+            offset = end
+        }
+    }
+    let root_hash = compute_root_hash(chunk_hashes, data.len)?
+    FileManifest {
+        transfer_id,
+        file_name: file_name.clone(),
+        total_size: data.len,
+        chunk_size: cs,
+        chunk_hashes,
+        root_hash,
+    }
+}
+
+pub fn verify_manifest(manifest: FileManifest) needs { bloodchat.crypto.Crypto } fails { FileError } {
+    if !is_safe_file_name(manifest.file_name) { fail .InvalidManifest }
+    if manifest.chunk_size == 0 || manifest.chunk_size > MAX_CHUNK_SIZE { fail .InvalidManifest }
+    if manifest.chunk_hashes.is_empty() || manifest.chunk_hashes.len() > MAX_CHUNKS.to_u64() { fail .InvalidManifest }
+    let expected = compute_root_hash(manifest.chunk_hashes, manifest.total_size)?
+    if !std.bytes.eq(expected, manifest.root_hash) { fail .HashMismatch }
+}
+
+pub fn encode_manifest(m: FileManifest) -> Vec<u8> fails { FileError } {
+    if m.file_name.is_empty() || m.file_name.len() > MAX_FILE_NAME_LEN || m.chunk_hashes.len() > MAX_CHUNKS.to_u64() {
+        fail .InvalidManifest
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("BCFM")
+    out.push_byte(1u8)
+    out.push_bytes(m.transfer_id)
+    push_u16_be(mut out, m.file_name.len().to_u16())
+    out.push_str(m.file_name)
+    push_u64_be(mut out, m.total_size)
+    push_u32_be(mut out, m.chunk_size)
+    push_u32_be(mut out, m.chunk_hashes.len().to_u32())
+    for i in 0..m.chunk_hashes.len() {
+        out.push_bytes(m.chunk_hashes[i])
+    }
+    out.push_bytes(m.root_hash)
+    out.into_vec()
+}
+
+pub fn decode_manifest(raw: [u8]) -> FileManifest fails { FileError } {
+    if raw.len < 5 + 16 + 2 + 8 + 4 + 4 + 32 { fail .InvalidManifest }
+    if raw[0] != 'B' || raw[1] != 'C' || raw[2] != 'F' || raw[3] != 'M' || raw[4] != 1u8 {
+        fail .InvalidManifest
+    }
+    let transfer_id = [0u8; 16]
+    for i in 0..16 { transfer_id[i] = raw[5 + i] }
+    let nlen = read_u16_be(raw, 21)?.to_u64()
+    if nlen == 0 || nlen > MAX_FILE_NAME_LEN || 23 + nlen + 16 > raw.len { fail .InvalidManifest }
+    let file_name = std.text.from_utf8_slice(raw[23..(23 + nlen)]) catch {
+        std.Malformed { .. } => fail .InvalidManifest
+    }
+    if !is_safe_file_name(file_name) { fail .InvalidManifest }
+    let pos = 23 + nlen
+    let total_size = read_u64_be(raw, pos)?
+    pos += 8
+    let chunk_size = read_u32_be(raw, pos)?
+    pos += 4
+    if chunk_size == 0 || chunk_size > MAX_CHUNK_SIZE { fail .InvalidManifest }
+    let count = read_u32_be(raw, pos)?.to_u64()
+    pos += 4
+    if count == 0 || count > MAX_CHUNKS.to_u64() { fail .InvalidManifest }
+    if pos + count * 32 + 32 != raw.len { fail .InvalidManifest }
+    let chunk_hashes: Vec<[u8; 32]> = []
+    for _ in 0..count {
+        let h = [0u8; 32]
+        for j in 0..32 { h[j] = raw[pos + j] }
+        chunk_hashes.push(h)
+        pos += 32
+    }
+    let root_hash = [0u8; 32]
+    for j in 0..32 { root_hash[j] = raw[pos + j] }
+    FileManifest {
+        transfer_id,
+        file_name,
+        total_size,
+        chunk_size,
+        chunk_hashes,
+        root_hash,
+    }
+}
+
+/// One AEAD-encrypted file chunk.
+pub struct EncryptedChunk {
+    pub transfer_id: [u8; 16],
+    pub index: u32,
+    pub ciphertext: Vec<u8>,
+}
+
+priv fn chunk_nonce(transfer_id: [u8; 16], index: u32) -> [u8; 12] {
+    let n = [0u8; 12]
+    for i in 0..8 { n[i] = transfer_id[i] }
+    n[8] = ((index >> 24) & 0xFFu32).to_u8()
+    n[9] = ((index >> 16) & 0xFFu32).to_u8()
+    n[10] = ((index >> 8) & 0xFFu32).to_u8()
+    n[11] = (index & 0xFFu32).to_u8()
+    n
+}
+
+priv fn chunk_aad(root_hash: [u8; 32], index: u32) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("bloodchat-file-chunk-v1:")
+    out.push_bytes(root_hash)
+    push_u32_be(mut out, index)
+    out.into_vec()
+}
+
+/// Encrypts chunk `index` of `data` under `file_key` for the given `manifest`.
+pub fn encrypt_chunk(
+    manifest: FileManifest,
+    file_key: bloodchat.crypto.SecretKey,
+    data: [u8],
+    index: u32,
+) -> EncryptedChunk needs { bloodchat.crypto.Crypto } fails { FileError } {
+    let idx = index.to_u64()
+    if idx >= manifest.chunk_hashes.len() { fail .OutOfRange }
+    let cs = manifest.chunk_size.to_u64()
+    let start = idx * cs
+    let end = if data.len == 0 {
+        0u64
+    } else if start + cs < data.len {
+        start + cs
+    } else {
+        data.len
+    }
+    if start > data.len { fail .OutOfRange }
+
+    // Verify chunk content matches the manifest's BLAKE2b-256 hash BEFORE encrypting so a
+    // modified file on disk can never reuse the same (key, nonce) on different plaintext!
+    let actual_hash = blake2b_256(data[start..end])?
+    if !std.bytes.eq(actual_hash, manifest.chunk_hashes[idx]) { fail .HashMismatch }
+
+    let nonce = chunk_nonce(manifest.transfer_id, index)
+    let aad = chunk_aad(manifest.root_hash, index)
+    let ciphertext = bloodchat.crypto.Crypto.aead_seal(file_key, nonce, aad, data[start..end]) catch {
+        _ => fail .CryptoFailed
+    }
+    EncryptedChunk {
+        transfer_id: manifest.transfer_id,
+        index,
+        ciphertext,
+    }
+}
+
+/// Resumable E2EE file transfer receiver verifying per-chunk AEAD + `BLAKE2b-256` and final root hash.
+pub linear struct FileReceiver {
+    pub manifest: FileManifest,
+    priv file_key: bloodchat.crypto.SecretKey,
+    priv received_mask: Vec<bool>,
+    priv chunks: Vec<Vec<u8>>,
+    pub received_count: u32,
+}
+
+pub fn FileReceiver.new(
+    manifest: FileManifest,
+    move file_key: bloodchat.crypto.SecretKey,
+) -> FileReceiver needs { bloodchat.crypto.Crypto } fails { FileError } {
+    verify_manifest(manifest) catch {
+        e => {
+            bloodchat.crypto.SecretKey.wipe(move file_key)
+            fail e
+        }
+    }
+    let count = manifest.chunk_hashes.len()
+    let received_mask: Vec<bool> = []
+    let chunks: Vec<Vec<u8>> = []
+    for _ in 0..count {
+        received_mask.push(false)
+        chunks.push([])
+    }
+    FileReceiver {
+        manifest: FileManifest {
+            transfer_id: manifest.transfer_id,
+            file_name: manifest.file_name.clone(),
+            total_size: manifest.total_size,
+            chunk_size: manifest.chunk_size,
+            chunk_hashes: manifest.chunk_hashes.clone(),
+            root_hash: manifest.root_hash,
+        },
+        file_key,
+        received_mask,
+        chunks,
+        received_count: 0,
+    }
+}
+
+/// Returns the list of chunk indices still missing (used to resume after I2P tunnel drops).
+pub fn FileReceiver.missing_chunks(rx: FileReceiver) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0..rx.received_mask.len() {
+        if !rx.received_mask[i] {
+            out.push(i.to_u32())
+        }
+    }
+    out
+}
+
+/// Decrypts, authenticates, and hash-verifies one incoming chunk (idempotent on duplicates).
+pub fn FileReceiver.accept_chunk(
+    mut rx: FileReceiver,
+    chunk: EncryptedChunk,
+) -> bool needs { bloodchat.crypto.Crypto } fails { FileError } {
+    if !std.bytes.eq(chunk.transfer_id, rx.manifest.transfer_id) { fail .InvalidChunk }
+    let idx = chunk.index.to_u64()
+    if idx >= rx.manifest.chunk_hashes.len() { fail .OutOfRange }
+    if rx.received_mask[idx] { return false }
+
+    let nonce = chunk_nonce(rx.manifest.transfer_id, chunk.index)
+    let aad = chunk_aad(rx.manifest.root_hash, chunk.index)
+    let plain = bloodchat.crypto.Crypto.aead_open(rx.file_key, nonce, aad, chunk.ciphertext) catch {
+        _ => fail .AuthFailed
+    }
+    let digest = blake2b_256(plain)?
+    if !std.bytes.eq(digest, rx.manifest.chunk_hashes[idx]) { fail .HashMismatch }
+
+    rx.chunks[idx] = plain
+    rx.received_mask[idx] = true
+    rx.received_count += 1
+    true
+}
+
+/// Reassembles the complete file, verifies total size and full `BLAKE2b-256` root hash,
+/// and wipes the transfer key.
+pub fn FileReceiver.finalize(move rx: FileReceiver) -> Vec<u8> needs { bloodchat.crypto.Crypto } fails { FileError } {
+    let FileReceiver {
+        manifest,
+        file_key,
+        received_mask,
+        chunks,
+        received_count,
+    } = rx
+    bloodchat.crypto.SecretKey.wipe(move file_key)
+
+    if received_count.to_u64() != received_mask.len() {
+        fail .IncompleteTransfer
+    }
+    let out = std.bytes.Bytes.new()
+    let recomputed_hashes: Vec<[u8; 32]> = []
+    for i in 0..chunks.len() {
+        recomputed_hashes.push(blake2b_256(chunks[i])?)
+        out.push_bytes(chunks[i])
+    }
+    if out.len() != manifest.total_size { fail .HashMismatch }
+    let root = compute_root_hash(recomputed_hashes, out.len())?
+    if !std.bytes.eq(root, manifest.root_hash) { fail .HashMismatch }
+    out.into_vec()
+}
+
+pub fn FileReceiver.cancel(move rx: FileReceiver) {
+    let FileReceiver {
+        manifest: _,
+        file_key,
+        received_mask: _,
+        chunks: _,
+        received_count: _,
+    } = rx
+    bloodchat.crypto.SecretKey.wipe(move file_key)
+}
+
+/// Files extension (`bc/files/1`).
+@derive(Copy)
+pub struct FilesExtension {
+    pub chunks_seen: u64,
+    pub last_tick_ns: u64,
+}
+
+pub fn FilesExtension.new() -> FilesExtension {
+    FilesExtension { chunks_seen: 0, last_tick_ns: 0 }
+}
+
+impl bloodchat.core.Extension for FilesExtension {
+    fn protocol_id(_ext: Self) -> str { PROTOCOL_ID }
+    fn on_peer_connected(mut _ext: Self, _peer: bloodchat.core.NodeId) {}
+    fn on_stream_open(mut _ext: Self, _peer: bloodchat.core.NodeId, _stream_id: bloodchat.core.StreamId) {}
+    fn on_stream_data(mut ext: Self, _peer: bloodchat.core.NodeId, _stream_id: bloodchat.core.StreamId, _data: [u8]) {
+        ext.chunks_seen += 1
+    }
+    fn on_datagram(mut _ext: Self, _peer: bloodchat.core.NodeId, _data: [u8]) {}
+    fn on_tick(mut ext: Self, now_ns: u64) { ext.last_tick_ns = now_ns }
+}

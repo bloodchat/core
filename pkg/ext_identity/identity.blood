@@ -1,0 +1,580 @@
+namespace bloodchat.ext_identity;
+
+pub const PROTOCOL_ID: str = "bc/identity/1";
+pub const KEYSTORE_KEY: str = "identity/keystore/v1";
+pub const KEYSTORE_AAD: str = "bloodchat-keystore-v1";
+pub const KEYSTORE_VERSION: u8 = 3;
+pub const MAX_KDF_MEM_KIB: u32 = 262144;
+pub const MAX_KDF_ITERATIONS: u32 = 16;
+pub const MAX_KDF_LANES: u32 = 8;
+
+@derive(std.Eq, Copy)
+pub enum IdentityError {
+    KeygenFailed,
+    CryptoFailed,
+    InvalidPassphraseOrCorrupt,
+    InvalidFormat,
+    NotFound,
+    InvalidRelayAddr,
+    InvalidNodeId,
+}
+
+/// Argon2id parameters for encrypting the local identity keystore.
+@derive(Copy, std.Eq)
+pub struct KdfParams {
+    pub mem_kib: u32,
+    pub iterations: u32,
+    pub lanes: u32,
+}
+
+/// Production-oriented Argon2id defaults (64 MiB, 3 iterations, 1 lane).
+pub fn KdfParams.standard() -> KdfParams {
+    KdfParams { mem_kib: 65536, iterations: 3, lanes: 1 }
+}
+
+/// Fast parameters strictly for deterministic unit tests.
+pub fn KdfParams.fast_test() -> KdfParams {
+    KdfParams { mem_kib: 32, iterations: 2, lanes: 1 }
+}
+
+/// Public identity bundle shared with peers, including a usable FIPS 203 ML-KEM-768 public key.
+pub struct PublicIdentity {
+    pub node_id: bloodchat.core.NodeId,
+    pub ed25519_pub: [u8; 32],
+    pub x25519_pub: [u8; 32],
+    pub has_mlkem768: bool,
+    pub mlkem768_pub: [u8; 1184],
+    pub relay_dest_pub: str,
+    pub relay_addr: Option<bloodchat.core.PeerAddr>,
+}
+
+/// Recomputes `NodeId` from the public keys and verifies it matches `pub_id.node_id`.
+pub fn PublicIdentity.verify_node_id(pub_id: PublicIdentity) -> bool needs { bloodchat.crypto.Crypto } {
+    let expected = compute_node_id(
+        pub_id.ed25519_pub,
+        pub_id.x25519_pub,
+        pub_id.has_mlkem768,
+        pub_id.mlkem768_pub,
+    )
+    std.bytes.eq(expected.bytes, pub_id.node_id.bytes)
+}
+
+/// Converts a `PublicIdentity` with a `.b32.i2p` relay address into a `bloodchat.core.PeerIdentity`
+/// suitable for Hybrid `PQNoise_XX` handshakes, after verifying `node_id` matches the keys.
+pub fn PublicIdentity.to_peer_identity(pub_id: PublicIdentity) -> bloodchat.core.PeerIdentity needs { bloodchat.crypto.Crypto } fails { IdentityError } {
+    if !pub_id.verify_node_id() { fail .InvalidNodeId }
+    let .Some(addr) = pub_id.relay_addr else { fail .InvalidRelayAddr }
+    let owned_addr = bloodchat.core.PeerAddr.parse(addr.as_str()) catch {
+        bloodchat.core.InvalidPeer {} => fail .InvalidRelayAddr
+    }
+    bloodchat.core.PeerIdentity {
+        node: pub_id.node_id,
+        address: owned_addr,
+        signing_key: pub_id.ed25519_pub,
+    }
+}
+
+/// Linear secret material for a local BloodChat identity.
+/// Enforces explicit wiping via `IdentityRecord.wipe(move rec)`.
+pub linear struct IdentityRecord {
+    pub public: PublicIdentity,
+    priv ed25519_seed: Vec<u8>,
+    priv x25519_secret: Vec<u8>,
+    priv mlkem768_secret: Vec<u8>,
+    priv relay_dest_priv: Vec<u8>,
+}
+
+pub fn IdentityRecord.wipe(move rec: IdentityRecord) {
+    let IdentityRecord {
+        public: _,
+        ed25519_seed,
+        x25519_secret,
+        mlkem768_secret,
+        relay_dest_priv,
+    } = rec
+    ed25519_seed.zeroize()
+    x25519_secret.zeroize()
+    mlkem768_secret.zeroize()
+    relay_dest_priv.zeroize()
+}
+
+/// Decapsulates an ML-KEM-768 ciphertext sent to `rec.public.mlkem768_pub` using the
+/// restored 2400-byte ML-KEM-768 private key, returning the 32-byte shared `SecretKey`.
+pub fn IdentityRecord.mlkem768_decap(
+    rec: IdentityRecord,
+    ciphertext: [u8; 1088],
+) -> bloodchat.crypto.SecretKey needs { bloodchat.crypto.KemBackend } fails { IdentityError } {
+    if !rec.public.has_mlkem768 || rec.mlkem768_secret.len() != 2400 {
+        fail .KeygenFailed
+    }
+    let ss = [0u8; 32]
+    let rc = bloodchat.crypto.KemBackend.decap(mut ss, ciphertext, rec.mlkem768_secret)
+    if rc != 0 {
+        std.crypto.Wipe.wipe_in_place(mut ss)
+        fail .CryptoFailed
+    }
+    bloodchat.crypto.SecretKey.take(mut ss)
+}
+
+pub fn IdentityRecord.ed25519_key(rec: IdentityRecord) -> bloodchat.crypto.SecretKey fails { IdentityError } {
+    if rec.ed25519_seed.len() != 32 { fail .InvalidFormat }
+    let raw = [0u8; 32]
+    for i in 0..32 { raw[i] = rec.ed25519_seed[i] }
+    bloodchat.crypto.SecretKey.take(mut raw)
+}
+
+pub fn IdentityRecord.x25519_key(rec: IdentityRecord) -> bloodchat.crypto.SecretKey fails { IdentityError } {
+    if rec.x25519_secret.len() != 32 { fail .InvalidFormat }
+    let raw = [0u8; 32]
+    for i in 0..32 { raw[i] = rec.x25519_secret[i] }
+    bloodchat.crypto.SecretKey.take(mut raw)
+}
+
+/// Returns the saved SAMv3.3 Base64 private destination key so a restored identity can open
+/// its own persistent I2P session (`SamSession.connect(..., rec.relay_destination_private()?)`).
+pub fn IdentityRecord.relay_destination_private(rec: IdentityRecord) -> str fails { IdentityError } {
+    if rec.relay_dest_priv.is_empty() { fail .InvalidRelayAddr }
+    std.text.from_utf8_slice(rec.relay_dest_priv) catch {
+        std.Malformed { .. } => fail .InvalidFormat
+    }
+}
+
+priv fn compute_node_id(
+    ed25519_pub: [u8; 32],
+    x25519_pub: [u8; 32],
+    has_mlkem768: bool,
+    mlkem_pub: [u8; 1184],
+) -> bloodchat.core.NodeId needs { bloodchat.crypto.Crypto } {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("bloodchat-node-id-v1")
+    buf.push_bytes(ed25519_pub)
+    buf.push_bytes(x25519_pub)
+    buf.push_byte(if has_mlkem768 { 1u8 } else { 0u8 })
+    if has_mlkem768 {
+        buf.push_bytes(bloodchat.crypto.Crypto.blake2s(mlkem_pub))
+    }
+    bloodchat.core.NodeId { bytes: bloodchat.crypto.Crypto.blake2s(buf.view_of()) }
+}
+
+priv fn copy_32(src: [u8]) -> [u8; 32] fails { IdentityError } {
+    if src.len != 32 { fail .InvalidFormat }
+    let out = [0u8; 32]
+    for i in 0..32 { out[i] = src[i] }
+    out
+}
+
+priv fn copy_1184(src: [u8]) -> [u8; 1184] fails { IdentityError } {
+    if src.len != 1184 { fail .InvalidFormat }
+    let out = [0u8; 1184]
+    for i in 0..1184 { out[i] = src[i] }
+    out
+}
+
+/// Generates a new identity with working Ed25519, X25519, and a persistent FIPS 203 ML-KEM-768
+/// key pair (1184-byte public key + 2400-byte private key) via `service Crypto` + `KemBackend`,
+/// plus a canonical `.b32.i2p` blind-relay address derived from `relay_dest_pub`.
+pub fn IdentityRecord.generate(
+    require_mlkem: bool,
+    relay_dest_pub: str,
+    relay_dest_priv: Vec<u8>,
+) -> IdentityRecord needs { bloodchat.crypto.Crypto, bloodchat.crypto.KemBackend } fails { IdentityError } {
+    let ed_seed = bloodchat.crypto.Crypto.random_bytes(32) catch { std.os.Errno { .. } => fail .KeygenFailed }
+    let x_sec = bloodchat.crypto.Crypto.random_bytes(32) catch {
+        std.os.Errno { .. } => {
+            ed_seed.zeroize()
+            fail .KeygenFailed
+        }
+    }
+
+    let ed_arr = copy_32(ed_seed)?
+    let x_arr = copy_32(x_sec)?
+    let ed_sk = bloodchat.crypto.SecretKey.take(mut ed_arr)
+    defer bloodchat.crypto.SecretKey.wipe(move ed_sk)
+    let x_sk = bloodchat.crypto.SecretKey.take(mut x_arr)
+    defer bloodchat.crypto.SecretKey.wipe(move x_sk)
+
+    let ed_pub = bloodchat.crypto.Crypto.sign_public(ed_sk)
+    let x_pub = bloodchat.crypto.Crypto.x_public(x_sk)
+
+    let has_mlkem = false
+    let mlkem_pub = [0u8; 1184]
+    let mlkem_sec: Vec<u8> = []
+
+    if require_mlkem {
+        let coins = bloodchat.crypto.Crypto.random_bytes(64) catch {
+            std.os.Errno { .. } => {
+                ed_seed.zeroize()
+                x_sec.zeroize()
+                fail .KeygenFailed
+            }
+        }
+        let sk_buf = std.bytes.Bytes.zeroed(2400)
+        let rc = bloodchat.crypto.KemBackend.generate(mut mlkem_pub, mut sk_buf.slice_mut(0, 2400), coins)
+        coins.zeroize()
+        if rc != 0 {
+            sk_buf.zeroize()
+            ed_seed.zeroize()
+            x_sec.zeroize()
+            fail .KeygenFailed
+        }
+        has_mlkem = true
+        mlkem_sec = sk_buf.into_vec()
+    }
+
+    let relay_addr: Option<bloodchat.core.PeerAddr> = if !relay_dest_pub.is_empty() {
+        let parsed = bloodchat.i2p_relay.peer_addr_from_i2p_destination(relay_dest_pub) catch {
+            _ => {
+                ed_seed.zeroize()
+                x_sec.zeroize()
+                mlkem_sec.zeroize()
+                fail .InvalidRelayAddr
+            }
+        }
+        .Some(parsed)
+    } else {
+        .None
+    }
+
+    let node_id = compute_node_id(ed_pub, x_pub, has_mlkem, mlkem_pub)
+    let public = PublicIdentity {
+        node_id,
+        ed25519_pub: ed_pub,
+        x25519_pub: x_pub,
+        has_mlkem768: has_mlkem,
+        mlkem768_pub: mlkem_pub,
+        relay_dest_pub: relay_dest_pub.clone(),
+        relay_addr,
+    }
+    IdentityRecord {
+        public,
+        ed25519_seed: ed_seed,
+        x25519_secret: x_sec,
+        mlkem768_secret: mlkem_sec,
+        relay_dest_priv: relay_dest_priv.clone(),
+    }
+}
+
+/// Generates a new identity and obtains a live Ed25519 (`SIGNATURE_TYPE=7`) I2P destination
+/// from the local loopback SAMv3.3 router.
+pub fn IdentityRecord.generate_with_sam(
+    require_mlkem: bool,
+    endpoint: bloodchat.i2p_relay.SamEndpoint,
+) -> IdentityRecord needs { bloodchat.crypto.Crypto, bloodchat.crypto.KemBackend, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { IdentityError } {
+    let dest = bloodchat.i2p_relay.generate_destination(endpoint) catch {
+        _ => fail .InvalidRelayAddr
+    }
+    defer bloodchat.i2p_relay.GeneratedDestination.wipe(move dest)
+    IdentityRecord.generate(
+        require_mlkem,
+        dest.public_dest,
+        dest.private_key_bytes(),
+    )?
+}
+
+priv fn push_len_prefixed(mut out: std.bytes.Bytes, data: [u8]) {
+    out.push_u32_be(data.len.to_u32())
+    out.push_bytes(data)
+}
+
+priv fn read_u32_be(data: [u8], pos: u64) -> u32 fails { IdentityError } {
+    if pos + 4 > data.len { fail .InvalidFormat }
+    let b0 = data[pos].to_u32()
+    let b1 = data[pos + 1].to_u32()
+    let b2 = data[pos + 2].to_u32()
+    let b3 = data[pos + 3].to_u32()
+    (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+}
+
+priv fn read_len_prefixed(data: [u8], mut pos: u64) -> Vec<u8> fails { IdentityError } {
+    let n = read_u32_be(data, pos)?.to_u64()
+    pos += 4
+    if pos + n > data.len { fail .InvalidFormat }
+    let out: Vec<u8> = []
+    for i in 0..n { out.push(data[pos + i]) }
+    pos += n
+    out
+}
+
+priv fn encode_plaintext(rec: IdentityRecord) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(rec.public.ed25519_pub)
+    out.push_bytes(rec.public.x25519_pub)
+    out.push_byte(if rec.public.has_mlkem768 { 1u8 } else { 0u8 })
+    out.push_bytes(rec.public.mlkem768_pub)
+    push_len_prefixed(mut out, rec.ed25519_seed)
+    push_len_prefixed(mut out, rec.x25519_secret)
+    push_len_prefixed(mut out, rec.mlkem768_secret)
+    push_len_prefixed(mut out, std.bytes.of_str(rec.public.relay_dest_pub))
+    push_len_prefixed(mut out, rec.relay_dest_priv)
+    let addr_str = if rec.public.relay_addr is .Some(a) { a.as_str() } else { "" }
+    push_len_prefixed(mut out, std.bytes.of_str(addr_str))
+    out.into_vec()
+}
+
+priv fn decode_plaintext(plain: [u8]) -> IdentityRecord needs { bloodchat.crypto.Crypto } fails { IdentityError } {
+    // 32 ed + 32 x + 1 flag + 1184 mlkem_pub = 1249 bytes
+    if plain.len < 1249 { fail .InvalidFormat }
+    let ed_pub = copy_32(plain[0..32])?
+    let x_pub = copy_32(plain[32..64])?
+    let has_mlkem = plain[64] != 0u8
+    let mlkem_pub = copy_1184(plain[65..1249])?
+    let pos: u64 = 1249
+    let ed_seed = read_len_prefixed(plain, mut pos)?
+    let x_sec = read_len_prefixed(plain, mut pos)?
+    let mlkem_sec = read_len_prefixed(plain, mut pos)?
+    let relay_pub_bytes = read_len_prefixed(plain, mut pos)?
+    let relay_priv = read_len_prefixed(plain, mut pos)?
+    let addr_bytes = read_len_prefixed(plain, mut pos)?
+    if pos != plain.len {
+        ed_seed.zeroize()
+        x_sec.zeroize()
+        mlkem_sec.zeroize()
+        relay_priv.zeroize()
+        fail .InvalidFormat
+    }
+    let relay_dest_pub = std.text.from_utf8_slice(relay_pub_bytes) catch {
+        std.Malformed { .. } => {
+            ed_seed.zeroize()
+            x_sec.zeroize()
+            mlkem_sec.zeroize()
+            relay_priv.zeroize()
+            fail .InvalidFormat
+        }
+    }
+    let relay_addr: Option<bloodchat.core.PeerAddr> = if addr_bytes.is_empty() {
+        .None
+    } else {
+        let addr_str = std.text.from_utf8_slice(addr_bytes) catch {
+            std.Malformed { .. } => {
+                ed_seed.zeroize()
+                x_sec.zeroize()
+                mlkem_sec.zeroize()
+                relay_priv.zeroize()
+                fail .InvalidFormat
+            }
+        }
+        let parsed = bloodchat.core.PeerAddr.parse(addr_str) catch {
+            bloodchat.core.InvalidPeer {} => {
+                ed_seed.zeroize()
+                x_sec.zeroize()
+                mlkem_sec.zeroize()
+                relay_priv.zeroize()
+                fail .InvalidRelayAddr
+            }
+        }
+        .Some(parsed)
+    }
+    let node_id = compute_node_id(ed_pub, x_pub, has_mlkem, mlkem_pub)
+    IdentityRecord {
+        public: PublicIdentity {
+            node_id,
+            ed25519_pub: ed_pub,
+            x25519_pub: x_pub,
+            has_mlkem768: has_mlkem,
+            mlkem768_pub: mlkem_pub,
+            relay_dest_pub,
+            relay_addr,
+        },
+        ed25519_seed: ed_seed,
+        x25519_secret: x_sec,
+        mlkem768_secret: mlkem_sec,
+        relay_dest_priv: relay_priv,
+    }
+}
+
+/// Encrypts and persists `rec` to `service Store` under `key` using Argon2id + ChaCha20-Poly1305.
+pub fn save_encrypted_at(
+    store_key: str,
+    rec: IdentityRecord,
+    passphrase: [u8],
+    params: KdfParams,
+) needs { bloodchat.crypto.Crypto, bloodchat.core.Store } fails { IdentityError } {
+    let salt = bloodchat.crypto.Crypto.random_bytes(16) catch { std.os.Errno { .. } => fail .CryptoFailed }
+    let nonce_vec = bloodchat.crypto.Crypto.random_bytes(12) catch { std.os.Errno { .. } => fail .CryptoFailed }
+    let nonce = [0u8; 12]
+    for i in 0..12 { nonce[i] = nonce_vec[i] }
+
+    let key = bloodchat.crypto.Crypto.argon2id(
+        passphrase,
+        salt,
+        params.mem_kib,
+        params.iterations,
+        params.lanes,
+    ) catch { _ => fail .CryptoFailed }
+    defer bloodchat.crypto.SecretKey.wipe(move key)
+
+    let plain = encode_plaintext(rec)
+    let sealed = bloodchat.crypto.Crypto.aead_seal(key, nonce, KEYSTORE_AAD, plain) catch {
+        _ => {
+            plain.zeroize()
+            fail .CryptoFailed
+        }
+    }
+    plain.zeroize()
+
+    let blob = std.bytes.Bytes.new()
+    blob.push_str("BCID")
+    blob.push_byte(KEYSTORE_VERSION)
+    blob.push_u32_be(params.mem_kib)
+    blob.push_u32_be(params.iterations)
+    blob.push_u32_be(params.lanes)
+    blob.push_bytes(salt)
+    blob.push_bytes(nonce)
+    blob.push_bytes(sealed)
+    bloodchat.core.Store.put(store_key, blob.into_vec())
+}
+
+/// Encrypts and persists `rec` to `service Store` under the default `KEYSTORE_KEY`.
+pub fn save_encrypted(
+    rec: IdentityRecord,
+    passphrase: [u8],
+    params: KdfParams,
+) needs { bloodchat.crypto.Crypto, bloodchat.core.Store } fails { IdentityError } {
+    save_encrypted_at(KEYSTORE_KEY, rec, passphrase, params)?
+}
+
+/// Loads and decrypts an identity keystore from `service Store` at `store_key`.
+pub fn load_encrypted_at(
+    store_key: str,
+    passphrase: [u8],
+) -> IdentityRecord needs { bloodchat.crypto.Crypto, bloodchat.core.Store } fails { IdentityError } {
+    let blob = bloodchat.core.Store.get(store_key) catch { std.NotFound {} => fail .NotFound }
+    if blob.len() < 61 { fail .InvalidFormat }
+    if blob[0] != 'B' || blob[1] != 'C' || blob[2] != 'I' || blob[3] != 'D' || blob[4] != KEYSTORE_VERSION {
+        fail .InvalidFormat
+    }
+    let mem_kib = read_u32_be(blob, 5)?
+    let iterations = read_u32_be(blob, 9)?
+    let lanes = read_u32_be(blob, 13)?
+    if mem_kib < 32 || mem_kib > MAX_KDF_MEM_KIB || iterations < 1 || iterations > MAX_KDF_ITERATIONS || lanes < 1 || lanes > MAX_KDF_LANES {
+        fail .InvalidFormat
+    }
+    let salt = blob[17..33]
+    let nonce = [0u8; 12]
+    for i in 0..12 { nonce[i] = blob[33 + i] }
+    let ciphertext = blob[45..blob.len()]
+
+    let key = bloodchat.crypto.Crypto.argon2id(passphrase, salt, mem_kib, iterations, lanes) catch {
+        _ => fail .CryptoFailed
+    }
+    defer bloodchat.crypto.SecretKey.wipe(move key)
+
+    let plain = bloodchat.crypto.Crypto.aead_open(key, nonce, KEYSTORE_AAD, ciphertext) catch {
+        _ => fail .InvalidPassphraseOrCorrupt
+    }
+    let res = try decode_plaintext(plain)
+    plain.zeroize()
+    match res {
+        .Ok(rec) => rec
+        .Err(e) => fail e
+    }
+}
+
+/// Loads and decrypts the persisted identity keystore from `service Store`.
+pub fn load_encrypted(
+    passphrase: [u8],
+) -> IdentityRecord needs { bloodchat.crypto.Crypto, bloodchat.core.Store } fails { IdentityError } {
+    load_encrypted_at(KEYSTORE_KEY, passphrase)?
+}
+
+/// Computes a canonical 64-hex-char fingerprint for a `PublicIdentity`, binding keys AND relay address.
+pub fn fingerprint(pub_id: PublicIdentity) -> str needs { bloodchat.crypto.Crypto } {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("bloodchat-tofu-v2")
+    buf.push_bytes(pub_id.node_id.bytes)
+    buf.push_bytes(pub_id.ed25519_pub)
+    buf.push_bytes(pub_id.x25519_pub)
+    buf.push_byte(if pub_id.has_mlkem768 { 1u8 } else { 0u8 })
+    buf.push_bytes(bloodchat.crypto.Crypto.blake2s(pub_id.mlkem768_pub))
+    buf.push_str(pub_id.relay_dest_pub)
+    let addr_str = if pub_id.relay_addr is .Some(a) { a.as_str() } else { "" }
+    buf.push_str(addr_str)
+    std.enc.hex_32(bloodchat.crypto.Crypto.blake2s(buf.view_of()))
+}
+
+@derive(std.Eq)
+pub enum TofuDecision {
+    FirstUseTrusted { fingerprint: str },
+    VerifiedMatch { fingerprint: str },
+    Mismatch { expected: str, actual: str },
+    InvalidIdentity,
+}
+
+/// Verifies a peer's public identity under Trust-On-First-Use (TOFU) backed by `service Store`.
+/// Recomputes and verifies `peer.node_id` first so an attacker cannot claim another peer's NodeId.
+pub fn verify_tofu(
+    peer: PublicIdentity,
+) -> TofuDecision needs { bloodchat.crypto.Crypto, bloodchat.core.Store } {
+    if !peer.verify_node_id() {
+        return .InvalidIdentity
+    }
+    let fp = fingerprint(peer)
+    let key = "identity/tofu/${std.enc.hex_32(peer.node_id.bytes)}"
+    match try bloodchat.core.Store.get(key) {
+        .Err(_) => {
+            bloodchat.core.Store.put(key, std.bytes.of_str(fp))
+            .FirstUseTrusted { fingerprint: fp }
+        }
+        .Ok(existing_bytes) => {
+            let existing = match try std.text.from_utf8_slice(existing_bytes) {
+                .Ok(s) => s
+                .Err(_) => "<corrupt>"
+            }
+            if existing == fp {
+                .VerifiedMatch { fingerprint: fp }
+            } else {
+                .Mismatch { expected: existing, actual: fp }
+            }
+        }
+    }
+}
+
+/// I2P blind-relay router warmup state surfaced by `ext-identity`.
+pub enum RelayWarmupState {
+    Offline,
+    Starting,
+    BuildingTunnels { progress_pct: u8 },
+    Ready { addr: bloodchat.core.PeerAddr },
+    Degraded { reason: str },
+}
+
+pub fn RelayWarmupState.is_ready(state: RelayWarmupState) -> bool {
+    state is .Ready { .. }
+}
+
+/// `ext-identity` (`bc/identity/1`) extension state tracking relay warmup and connected peers.
+pub struct IdentityExtension {
+    pub warmup: RelayWarmupState,
+    pub connected_peers: Vec<bloodchat.core.NodeId>,
+    pub last_tick_ns: u64,
+}
+
+pub fn IdentityExtension.new() -> IdentityExtension {
+    IdentityExtension {
+        warmup: .Offline,
+        connected_peers: [],
+        last_tick_ns: 0,
+    }
+}
+
+pub fn IdentityExtension.set_warmup(mut ext: IdentityExtension, move state: RelayWarmupState) {
+    ext.warmup = state
+}
+
+impl bloodchat.core.Extension for IdentityExtension {
+    fn protocol_id(_ext: IdentityExtension) -> str { PROTOCOL_ID }
+
+    fn on_peer_connected(mut ext: IdentityExtension, peer: bloodchat.core.NodeId) {
+        ext.connected_peers.push(peer)
+    }
+
+    fn on_stream_open(mut _ext: IdentityExtension, _peer: bloodchat.core.NodeId, _stream_id: bloodchat.core.StreamId) {}
+
+    fn on_stream_data(mut _ext: IdentityExtension, _peer: bloodchat.core.NodeId, _stream_id: bloodchat.core.StreamId, _data: [u8]) {}
+
+    fn on_datagram(mut _ext: IdentityExtension, _peer: bloodchat.core.NodeId, _data: [u8]) {}
+
+    fn on_tick(mut ext: IdentityExtension, now_ns: u64) {
+        ext.last_tick_ns = now_ns
+    }
+}

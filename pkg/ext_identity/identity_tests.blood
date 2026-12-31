@@ -1,0 +1,220 @@
+namespace bloodchat.ext_identity;
+
+/// Valid I2P Base64 destination fixture (391-byte Ed25519 / SIGNATURE_TYPE=7 destination).
+priv fn sample_i2p_dest_b64() -> str fails { std.Malformed } {
+    let raw = Vec.filled(391, 0x5au8)
+    raw[0] = 0x05u8
+    raw[390] = 0x07u8
+    let b64 = std.enc.base64_str(raw, .Standard)
+    let out = std.bytes.Bytes.new()
+    for i in 0..b64.len() {
+        let b = b64.byte(i)
+        if b == '+' { out.push_byte('-') }
+        else if b == '/' { out.push_byte('~') }
+        else { out.push_byte(b) }
+    }
+    out.to_str()?
+}
+
+test "generate, encrypt, persist, reload, and verify Ed25519, X25519, usable ML-KEM-768, and I2P destination" {
+    provide {
+        std.sys.Random.Live,
+        bloodchat.crypto.NativeKem,
+        bloodchat.crypto.Crypto.PureBlood,
+        bloodchat.crypto.Crypto.Hybrid,
+        bloodchat.core.MemStore,
+    } {
+        let dest_pub = sample_i2p_dest_b64()?
+        let expected_b32 = bloodchat.i2p_relay.peer_addr_from_i2p_destination(dest_pub)?
+
+        let alice = IdentityRecord.generate(true, dest_pub, std.bytes.of_str("alice-i2p-priv"))?
+        defer IdentityRecord.wipe(move alice)
+        let expected_node = alice.public.node_id
+        assert alice.public.has_mlkem768
+
+        save_encrypted(alice, "correct-horse-battery-staple", KdfParams.fast_test())?
+
+        // Wrong passphrase must fail closed.
+        if (try load_encrypted("wrong-passphrase")) is .Ok(unexpected) {
+            IdentityRecord.wipe(move unexpected)
+            assert false
+        }
+
+        // Reopen keystore and verify Ed25519, X25519, usable ML-KEM-768 public key, and I2P destination.
+        let loaded = load_encrypted("correct-horse-battery-staple")?
+        defer IdentityRecord.wipe(move loaded)
+        assert std.bytes.eq(loaded.public.node_id.bytes, expected_node.bytes)
+        assert loaded.public.has_mlkem768
+        assert loaded.public.relay_dest_pub == dest_pub
+        let loaded_addr = if loaded.public.relay_addr is .Some(a) { a.as_str() } else { "" }
+        assert loaded_addr == expected_b32.as_str()
+
+        // Verify restored ML-KEM-768 private key decapsulates a ciphertext sent to the saved public key
+        // and recovers the exact same 32-byte shared secret.
+        let enc = bloodchat.crypto.Crypto.mlkem768_encap(loaded.public.mlkem768_pub)?
+        let kem_ct = enc.ciphertext
+        let sender_ss = bloodchat.crypto.Encapsulation.take_shared(move enc)
+        defer bloodchat.crypto.SecretKey.wipe(move sender_ss)
+
+        let receiver_ss = loaded.mlkem768_decap(kem_ct)?
+        defer bloodchat.crypto.SecretKey.wipe(move receiver_ss)
+
+        let kem_nonce = [9u8; 12]
+        let kem_sealed = bloodchat.crypto.Crypto.aead_seal(sender_ss, kem_nonce, "mlkem-roundtrip", "pq-secret-msg")?
+        let kem_opened = bloodchat.crypto.Crypto.aead_open(receiver_ss, kem_nonce, "mlkem-roundtrip", kem_sealed)?
+        assert std.bytes.eq(kem_opened, "pq-secret-msg")
+
+        // Flipping a bit in the ML-KEM ciphertext must yield a different shared secret (implicit rejection).
+        let bad_ct = kem_ct
+        bad_ct[0] = bad_ct[0] ^ 1u8
+        let wrong_ss = loaded.mlkem768_decap(bad_ct)?
+        defer bloodchat.crypto.SecretKey.wipe(move wrong_ss)
+        assert (try bloodchat.crypto.Crypto.aead_open(wrong_ss, kem_nonce, "mlkem-roundtrip", kem_sealed)) is .Err(_)
+
+        // Verify real Ed25519 public key against a signature produced by the reopened secret key.
+        let ed_sk = loaded.ed25519_key()?
+        defer bloodchat.crypto.SecretKey.wipe(move ed_sk)
+        let sig = bloodchat.crypto.Crypto.sign(ed_sk, "bloodchat-identity-check")
+        assert bloodchat.crypto.Crypto.verify(loaded.public.ed25519_pub, "bloodchat-identity-check", sig)
+        assert !bloodchat.crypto.Crypto.verify(loaded.public.ed25519_pub, "tampered", sig)
+
+        // Verify real X25519 key agreement between the reopened Alice identity and a fresh Bob identity.
+        let bob = IdentityRecord.generate(true, "", [])?
+        defer IdentityRecord.wipe(move bob)
+        let alice_x = loaded.x25519_key()?
+        defer bloodchat.crypto.SecretKey.wipe(move alice_x)
+        let bob_x = bob.x25519_key()?
+        defer bloodchat.crypto.SecretKey.wipe(move bob_x)
+
+        let shared_a = bloodchat.crypto.Crypto.x25519(alice_x, bob.public.x25519_pub)?
+        defer bloodchat.crypto.SecretKey.wipe(move shared_a)
+        let shared_b = bloodchat.crypto.Crypto.x25519(bob_x, loaded.public.x25519_pub)?
+        defer bloodchat.crypto.SecretKey.wipe(move shared_b)
+
+        let nonce = [7u8; 12]
+        let ct = bloodchat.crypto.Crypto.aead_seal(shared_a, nonce, "x25519-check", "hello-bob")?
+        let pt = bloodchat.crypto.Crypto.aead_open(shared_b, nonce, "x25519-check", ct)?
+        assert std.bytes.eq(pt, "hello-bob")
+
+        // Verify saved private destination key accessor works after reload.
+        assert loaded.relay_destination_private()? == "alice-i2p-priv"
+
+        // Verify two saves produce distinct random nonces (nonce uniqueness).
+        let blob1 = bloodchat.core.Store.get(KEYSTORE_KEY)?
+        save_encrypted(loaded, "correct-horse-battery-staple", KdfParams.fast_test())?
+        let blob2 = bloodchat.core.Store.get(KEYSTORE_KEY)?
+        assert !std.bytes.eq(blob1[33..45], blob2[33..45])
+
+        // Verify absurd Argon2id memory parameter (4 TiB) is rejected before KDF execution.
+        let dos_blob = blob2.clone()
+        dos_blob[5] = 0xffu8
+        dos_blob[6] = 0xffu8
+        dos_blob[7] = 0xffu8
+        dos_blob[8] = 0xffu8
+        bloodchat.core.Store.put(KEYSTORE_KEY, dos_blob)
+        match try load_encrypted("correct-horse-battery-staple") {
+            .Err(e) => { assert e == .InvalidFormat }
+            .Ok(unexpected) => { IdentityRecord.wipe(move unexpected); assert false }
+        }
+        bloodchat.core.Store.put(KEYSTORE_KEY, blob2)
+
+        // Tampering with stored ciphertext must fail AEAD authentication.
+        let raw = bloodchat.core.Store.get(KEYSTORE_KEY)?
+        let last = raw.len() - 1
+        raw[last] = raw[last] ^ 1u8
+        bloodchat.core.Store.put(KEYSTORE_KEY, raw)
+        if (try load_encrypted("correct-horse-battery-staple")) is .Ok(tampered) {
+            IdentityRecord.wipe(move tampered)
+            assert false
+        }
+    }
+}
+
+priv layer FailingKemBackend(): bloodchat.crypto.KemBackend {
+    fn generate(mut _pk: [u8], mut _sk: [u8], _coins: [u8]) -> i32 { -1 }
+    fn encap(mut _ct: [u8], mut _ss: [u8], _pk: [u8], _coins: [u8]) -> i32 { -1 }
+    fn decap(mut _ss: [u8], _ct: [u8], _sk: [u8]) -> i32 { -1 }
+}
+
+test "generate fails closed when ML-KEM-768 is required but unavailable" {
+    provide { std.sys.Random.Fixed, FailingKemBackend, bloodchat.crypto.Crypto.PureBlood } {
+        if (try IdentityRecord.generate(true, "", [])) is .Ok(unexpected) {
+            IdentityRecord.wipe(move unexpected)
+            assert false
+        }
+        assert true
+    }
+}
+
+test "generate rejects invalid I2P destination base64" {
+    provide { std.sys.Random.Fixed, FailingKemBackend, bloodchat.crypto.Crypto.PureBlood } {
+        if (try IdentityRecord.generate(false, "not valid base64!!!", [])) is .Ok(unexpected) {
+            IdentityRecord.wipe(move unexpected)
+            assert false
+        }
+        assert true
+    }
+}
+
+test "TOFU rejects spoofed NodeId at first contact and detects swapped relay addresses" {
+    provide { std.sys.Random.Live, FailingKemBackend, bloodchat.crypto.Crypto.PureBlood, bloodchat.core.MemStore } {
+        let dest_pub = sample_i2p_dest_b64()?
+        let victim = IdentityRecord.generate(false, dest_pub, std.bytes.of_str("victim-priv"))?
+        defer IdentityRecord.wipe(move victim)
+        let attacker = IdentityRecord.generate(false, dest_pub, std.bytes.of_str("attacker-priv"))?
+        defer IdentityRecord.wipe(move attacker)
+
+        // Attacker tries to claim victim's NodeId with attacker's keys at first contact.
+        let spoofed = PublicIdentity {
+            node_id: victim.public.node_id,
+            ed25519_pub: attacker.public.ed25519_pub,
+            x25519_pub: attacker.public.x25519_pub,
+            has_mlkem768: false,
+            mlkem768_pub: [0u8; 1184],
+            relay_dest_pub: dest_pub.clone(),
+            relay_addr: .Some(bloodchat.i2p_relay.peer_addr_from_i2p_destination(dest_pub)?),
+        }
+        assert verify_tofu(spoofed) == .InvalidIdentity
+        assert (try spoofed.to_peer_identity()) is .Err(.InvalidNodeId)
+
+        // Genuine victim is trusted on first use and matches on repeat.
+        let first = verify_tofu(victim.public)
+        assert first is .FirstUseTrusted { .. }
+        let second = verify_tofu(victim.public)
+        assert second is .VerifiedMatch { .. }
+
+        // Swapping the relay address for the same keys must trigger Mismatch.
+        let other_addr = bloodchat.core.PeerAddr.parse("${std.text.repeat("b", 51)}q.b32.i2p")?
+        let swapped = PublicIdentity {
+            node_id: victim.public.node_id,
+            ed25519_pub: victim.public.ed25519_pub,
+            x25519_pub: victim.public.x25519_pub,
+            has_mlkem768: victim.public.has_mlkem768,
+            mlkem768_pub: victim.public.mlkem768_pub,
+            relay_dest_pub: dest_pub,
+            relay_addr: .Some(other_addr),
+        }
+        assert verify_tofu(swapped) is .Mismatch { .. }
+    }
+}
+
+test "IdentityExtension tracks I2P relay warmup state and protocol_id" {
+    let ext = IdentityExtension.new()
+    assert ext.protocol_id() == "bc/identity/1"
+    assert !ext.warmup.is_ready()
+
+    ext.set_warmup(move .Starting)
+    assert !ext.warmup.is_ready()
+
+    ext.set_warmup(move .BuildingTunnels { progress_pct: 60 })
+    assert !ext.warmup.is_ready()
+
+    let addr = bloodchat.core.PeerAddr.parse("${std.text.repeat("a", 51)}q.b32.i2p")?
+    ext.set_warmup(move .Ready { addr })
+    assert ext.warmup.is_ready()
+
+    ext.on_peer_connected(bloodchat.core.NodeId { bytes: [1u8; 32] })
+    ext.on_tick(123456)
+    assert ext.connected_peers.len() == 1
+    assert ext.last_tick_ns == 123456
+}

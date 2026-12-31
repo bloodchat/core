@@ -1,0 +1,181 @@
+namespace bloodchat.ext_sync;
+
+test "Bloom and Merkle prefix set reconciliation catches up 1200 missed encrypted events in <= 2 round trips with zero duplicates" {
+    provide {
+        std.sys.Random.Live,
+        bloodchat.crypto.Crypto.PureBlood,
+    } {
+        let local = ReconcileSet.new()
+        let remote = ReconcileSet.new()
+
+        // 200 shared events already stored on both peers (content-addressed by BLAKE2s(ciphertext))
+        let i: u64 = 0
+        while i < 200 {
+            let ct = std.bytes.of_str("encrypted-shared-payload-${i}")
+            let _ = local.insert_ciphertext(ct)
+            let _ = remote.insert_ciphertext(ct)
+            i += 1
+        }
+
+        // 1,200 missed encrypted events present only on the remote sync peer
+        let j: u64 = 0
+        while j < 1200 {
+            let ct = std.bytes.of_str("encrypted-missed-payload-${j}")
+            let _ = remote.insert_ciphertext(ct)
+            j += 1
+        }
+
+        assert local.len() == 200
+        assert remote.len() == 1400
+
+        let stats = reconcile_pull(mut local, remote)
+        assert stats.round_trips >= 1 && stats.round_trips <= 2
+        assert stats.events_sent == 1200
+        assert stats.duplicate_events_sent == 0
+        assert stats.rejected_corrupt == 0
+        assert local.len() == 1400
+
+        // Verify every single missed event is now stored locally
+        let k: u64 = 0
+        while k < 1200 {
+            let id = content_record_id(std.bytes.of_str("encrypted-missed-payload-${k}"))
+            assert local.contains(id)
+            k += 1
+        }
+
+        // Second reconciliation when already in sync sends 0 events in 1 round trip
+        let stats2 = reconcile_pull(mut local, remote)
+        assert stats2.round_trips == 1
+        assert stats2.events_sent == 0
+        assert stats2.duplicate_events_sent == 0
+
+        // Malicious peer sending garbage under a real event's ID is rejected and NEVER stored!
+        let victim_id = content_record_id("real-unseen-event")
+        let poisoned_reply = ReconcileStep1Reply {
+            events: [EncryptedRecord { id: victim_id, ciphertext: std.bytes.of_str("garbage-bytes") }],
+            remote_bucket_hashes: local.build_digest().bucket_hashes,
+        }
+        let (_, rejected) = local.apply_step1_and_build_step2(poisoned_reply)
+        assert rejected == 1
+        assert !local.contains(victim_id)
+
+        // Full wire round trips for all 4 reconciliation messages
+        let d = local.build_digest()
+        let wire_d = encode_reconcile_digest(d)?
+        let parsed_d = decode_reconcile_digest(wire_d)?
+        assert parsed_d.local_count == 1400
+        assert parsed_d.bucket_hashes.len() == RECONCILE_BUCKETS
+
+        let r1 = remote.respond_step1(parsed_d)
+        let wire_r1 = encode_step1_reply(r1)?
+        let parsed_r1 = decode_step1_reply(wire_r1)?
+        assert parsed_r1.remote_bucket_hashes.len() == RECONCILE_BUCKETS
+
+        let req2 = ReconcileStep2Request { buckets: [BucketKnownIds { bucket: 3u8, known_ids: [victim_id] }] }
+        let wire_req2 = encode_step2_request(req2)?
+        let parsed_req2 = decode_step2_request(wire_req2)?
+        assert parsed_req2.buckets.len() == 1 && parsed_req2.buckets[0].bucket == 3u8
+
+        let r2 = ReconcileStep2Reply { events: [EncryptedRecord { id: victim_id, ciphertext: std.bytes.of_str("real-unseen-event") }] }
+        let wire_r2 = encode_step2_reply(r2)?
+        let parsed_r2 = decode_step2_reply(wire_r2)?
+        assert parsed_r2.events.len() == 1
+
+        // Pagination check: respond_step1_paged splits missing events cleanly across bounded pages
+        let empty_local = ReconcileSet.new()
+        let empty_d = empty_local.build_digest()
+        let (page1, more1) = remote.respond_step1_paged(empty_d, 0, 500)
+        assert page1.events.len() == 500 && more1
+        let (page2, more2) = remote.respond_step1_paged(empty_d, 500, 500)
+        assert page2.events.len() == 500 && more2
+        let (page3, more3) = remote.respond_step1_paged(empty_d, 1000, 500)
+        assert page3.events.len() == 400 && !more3
+
+        // Max-sized encoded RoomEvent (~132 KiB) fits within MAX_WIRE_RECORD_LEN
+        let big_buf = std.bytes.Bytes.with_capacity(132000)
+        let bi: u64 = 0
+        while bi < 132000 { big_buf.push_byte(0xABu8); bi += 1 }
+        let big_bytes = big_buf.into_vec()
+        let big_id = content_record_id(big_bytes)
+        let big_wire = encode_step2_reply(ReconcileStep2Reply {
+            events: [EncryptedRecord { id: big_id, ciphertext: big_bytes }],
+        })?
+        let big_parsed = decode_step2_reply(big_wire)?
+        assert big_parsed.events.len() == 1 && big_parsed.events[0].ciphertext.len() == 132000
+    }
+}
+
+test "reconcile wire decoders fuzzing with std.Tape never panic" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let len = t.pick(256)
+    let buf = std.bytes.Bytes.new()
+    for _ in 0..len {
+        buf.push_byte(t.draw<u8>())
+    }
+    let view = buf.view_of()
+    let r1 = try decode_reconcile_digest(view)
+    let r2 = try decode_step1_reply(view)
+    let r3 = try decode_step2_request(view)
+    let r4 = try decode_step2_reply(view)
+    assert (r1 is .Ok(_) || r1 is .Err(_))
+        && (r2 is .Ok(_) || r2 is .Err(_))
+        && (r3 is .Ok(_) || r3 is .Err(_))
+        && (r4 is .Ok(_) || r4 is .Err(_))
+}
+
+test "reconciliation integrates with signed SyncEvents and persists across EncryptedSqliteDb reopen" {
+    let db_path = "/tmp/bloodchat-ext-sync-reconcile-db.sqlite"
+    let key = [0x77u8; 32]
+    provide {
+        std.sys.SystemFs,
+        std.sys.Random.Live,
+        DummyKemBackend,
+        bloodchat.crypto.Crypto.PureBlood,
+    } {
+        let _ = try std.sys.Fs.remove(db_path)
+
+        let alice = bloodchat.ext_identity.IdentityRecord.generate(false, "", [])?
+        defer bloodchat.ext_identity.IdentityRecord.wipe(move alice)
+        let bob = bloodchat.ext_identity.IdentityRecord.generate(false, "", [])?
+        defer bloodchat.ext_identity.IdentityRecord.wipe(move bob)
+
+        let ev1 = sign_event(alice, 1, std.bytes.of_str("signed-1"))?
+        let ev2 = sign_event(alice, 2, std.bytes.of_str("signed-2"))?
+        let forged = SyncEvent {
+            author: alice.public.node_id,
+            seq: 3,
+            payload: std.bytes.of_str("forged"),
+            signature: ev2.signature,
+        }
+
+        let remote = ReconcileSet.new()
+        assert remote.insert_signed_sync_event(ev1, alice.public)?
+        assert remote.insert_signed_sync_event(ev2, alice.public)?
+        assert (try remote.insert_signed_sync_event(forged, alice.public)) is .Err(.InvalidSignature)
+
+        // Reconcile into local set and persist in EncryptedSqliteDb
+        {
+            let k1 = key
+            let db1 = EncryptedSqliteDb.open(db_path, mut k1)?
+            defer EncryptedSqliteDb.close(move db1)
+            let local = ReconcileSet.load_from_db(mut db1, "room/r1")?
+            assert local.len() == 0
+            let stats = reconcile_pull(mut local, remote)
+            assert stats.events_sent == 2 && stats.duplicate_events_sent == 0 && stats.rejected_corrupt == 0
+            local.persist_to_db(mut db1, "room/r1")?
+        }
+
+        // Reopen EncryptedSqliteDb and verify all reconciled signed SyncEvents survived encrypted storage
+        {
+            let k2 = key
+            let db2 = EncryptedSqliteDb.open(db_path, mut k2)?
+            defer EncryptedSqliteDb.close(move db2)
+            let reloaded = ReconcileSet.load_from_db(mut db2, "room/r1")?
+            assert reloaded.len() == 2
+            let decoded = decode_event(reloaded.records[0].ciphertext)?
+            assert verify_event(decoded, alice.public)
+        }
+
+        let _ = try std.sys.Fs.remove(db_path)
+    }
+}
