@@ -1,0 +1,47 @@
+namespace bloodchat.core;
+
+// The transport supplies authenticated, decoded events. Only an open
+// event selects a protocol. Subsequent data cannot redirect a stream.
+priv fn route<E: Extension>(r: ExtensionRegistry<E>, id: str) -> u64 fails { MuxError } {
+    if !r.ready { fail .NotNegotiated }
+    r.active.get(id) catch { _ => fail .Unsupported }
+}
+
+/// Reserve a locally opened stream before sending its open event.
+pub fn ExtensionRegistry.open_stream<E: Extension>(mut r: ExtensionRegistry<E>, id: str, stream: StreamId) fails { MuxError } {
+    bind_stream(mut r, id, stream, true)?
+}
+
+/// Process an incoming open event. A rejected open is a protocol error.
+/// The transport must stop processing that session before dispatching data.
+pub fn ExtensionRegistry.accept_stream<E: Extension>(mut r: ExtensionRegistry<E>, id: str, stream: StreamId) fails { MuxError } {
+    bind_stream(mut r, id, stream, false)?
+}
+
+priv fn bind_stream<E: Extension>(mut r: ExtensionRegistry<E>, id: str, stream: StreamId, local: bool) fails { MuxError } {
+    let index = route(r, id)?
+    let locally_owned = (stream.value % 2 == 1) == (r.role == .Initiator)
+    if local != locally_owned { fail .WrongStreamOwner }
+    if r.streams.contains(stream.value) { fail .StreamInUse }
+    if r.streams.len() >= r.limit { fail .StreamLimit }
+    r.streams.insert(stream.value, index)
+    r.handlers[index].on_stream_open(r.peer, stream)
+}
+
+pub fn ExtensionRegistry.stream_data<E: Extension>(mut r: ExtensionRegistry<E>, stream: StreamId, data: [u8]) fails { MuxError } {
+    if !r.ready { fail .NotNegotiated }
+    let index = r.streams.get(stream.value) catch { _ => fail .UnknownStream }
+    r.handlers[index].on_stream_data(r.peer, stream, data)
+}
+
+pub fn ExtensionRegistry.close_stream<E: Extension>(mut r: ExtensionRegistry<E>, stream: StreamId) fails { MuxError } {
+    if !r.ready { fail .NotNegotiated }
+    if r.streams.remove(stream.value) is .None { fail .UnknownStream }
+}
+
+/// Deliver immediately in arrival order, independent of stream state.
+/// Authentication and replay filtering belong to the transport.
+pub fn ExtensionRegistry.datagram<E: Extension>(mut r: ExtensionRegistry<E>, id: str, data: [u8]) fails { MuxError } {
+    let index = route(r, id)?
+    r.handlers[index].on_datagram(r.peer, data)
+}
