@@ -14,6 +14,7 @@ BloodChat coordinates its roadmap, tasks, and independent code reviews on **[Col
    - Follow the sans-I/O and `service Crypto` / `Transport` / `Store` rules in [AGENTS.md](AGENTS.md) and [WHITEPAPER.md](WHITEPAPER.md).
    - Add unit tests and (for wire/crypto/state-machine changes) deterministic `SimNet` or `std.Tape` property tests.
    - Run `blood test`, `blood check`, and `blood lint` before opening a PR.
+   - A full `blood test` needs **OpenSSL 3.5 or newer** with its development files, because `pkg/crypto/audited` links to it. Ubuntu 24.04 ships 3.0, which is too old; [blood.yml](.github/workflows/blood.yml) shows how CI builds a suitable version. If the linker can't find it in `/usr/local/lib`, set `LIBRARY_PATH=/usr/local/lib`. You can test other packages without it, for example with `blood test pkg/core`.
 5. **Open a Pull Request**  
    Use [.github/pull_request_template.md](.github/pull_request_template.md):
    - Link the Colnera task ID.

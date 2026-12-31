@@ -2,6 +2,7 @@ Workspace {
     toolchain: "0.0.28"
     members: [
         "pkg/crypto"
+        "pkg/crypto/audited"
         "pkg/wire"
         "pkg/core"
         "pkg/p2p"
