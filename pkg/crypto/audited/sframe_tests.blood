@@ -45,10 +45,10 @@ priv fn matches_all(s: Sender, media: Vec<Media>, own: Vec<Vec<u8>>, other: Vec<
 test "both layers seal the same media frames and open each other's" {
     // Frame n has n bytes, which passes every block boundary and moves the
     // counter from inside the first header byte to one and then two more bytes.
-    // A video key frame and the longest frame allowed follow.
+    // Sizes of video packets, a key frame and the longest frame allowed follow.
     let media: Vec<Media> = []
     for size in 0..258u64 { media.push(Media { data: Vec.filled<u8>(size, 0x5au8), metadata: Vec.filled<u8>(size % 20, 0xa5u8) }) }
-    for size in [60_000u64, bloodchat.ext_media.SFRAME_MAX_FRAME_LEN] { media.push(Media { data: Vec.filled<u8>(size, 0x5au8), metadata: Vec.filled<u8>(9, 0xa5u8) }) }
+    for size in [511u64, 512, 513, 1023, 1025, 1200, 1500, 4097, 16_385, 60_000, bloodchat.ext_media.SFRAME_MAX_FRAME_LEN] { media.push(Media { data: Vec.filled<u8>(size, 0x5au8), metadata: Vec.filled<u8>(9, 0xa5u8) }) }
     provide { std.sys.Random.Fixed } {
         // KIDs of every length an epoch and a slot can give.
         for (epoch, slot) in [(0u32, 0u16), (0, 7), (0, 8), (0, 256), (1, 2), (0x100, 1), (0x1_0000, 1), (0xffff_ffff, 0xffff)] {
