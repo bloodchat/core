@@ -1,0 +1,166 @@
+namespace bloodchat.i2p_relay;
+
+// Sends one frame through the active Transport and reads it at `sub_id`.
+priv fn relay_frame(endpoint: SamEndpoint, sub_id: str, to: bloodchat.core.PeerAddr, frame: [u8]) -> Vec<u8> needs { bloodchat.core.Transport, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { SamError, bloodchat.core.TransportError } {
+    let pending = prepare_accept_stream(endpoint, sub_id)?
+    let accepting = SamAcceptPending.into_raw_fd(move pending)
+    let id = bloodchat.core.Transport.open_stream(to)?
+    bloodchat.core.Transport.send_stream(to, id, frame)?
+    bloodchat.core.Transport.close_stream(to, id)?
+    read_frame(accepting)?
+}
+
+priv fn read_frame(accepting: i32) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { SamError } {
+    let stream = finish_accept_stream_raw(accepting)?
+    defer SamStream.close(move stream)
+    let got = std.bytes.Bytes.new()
+    while stream.recv_upto(mut got, 65536)? > 0 {}
+    got.into_vec()
+}
+
+// The answering direction, from a plain session to the relay backend's subsession.
+priv fn answer_frame(endpoint: SamEndpoint, from: SamSession, sub_id: str, to: bloodchat.core.PeerAddr, frame: [u8]) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { SamError } {
+    let pending = prepare_accept_stream(endpoint, sub_id)?
+    let accepting = SamAcceptPending.into_raw_fd(move pending)
+    let stream = from.open_stream(to)?
+    let sent = try stream.send(frame)
+    SamStream.close(move stream)
+    if sent is .Err(_) { fail .IoError }
+    read_frame(accepting)?
+}
+
+test "onboarding, DM, room, file and voice flows in I2pRelayOnly reach only the configured router" {
+    let log = new_audit()
+    defer std.sync.Shared.release_mutex(move log)
+    provide {
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks, std.sys.Random.Live,
+        bloodchat.crypto.NativeKem, bloodchat.crypto.Crypto.PureBlood, bloodchat.crypto.Crypto.Hybrid, bloodchat.core.MemStore,
+    } {
+        let (ep, raw_tcp, raw_udp) = open_router()?
+        let stop = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move stop)
+        scope {
+            let router = fork { run_router(raw_tcp, raw_udp, stop)? }
+            try {
+                provide { AuditNet(log), AuditDns(log) } {
+                    // Onboarding: identity, encrypted storage, session.
+                    let kdf = bloodchat.ext_identity.KdfParams.fast_test()
+                    let gen_a = bloodchat.ext_identity.IdentityRecord.generate_with_sam(true, ep)?
+                    defer bloodchat.ext_identity.IdentityRecord.wipe(move gen_a)
+                    bloodchat.ext_identity.save_encrypted_at("a", gen_a, "pw", kdf)?
+                    let a_id = bloodchat.ext_identity.load_encrypted_at("a", "pw")?
+                    defer bloodchat.ext_identity.IdentityRecord.wipe(move a_id)
+                    let b_id = bloodchat.ext_identity.IdentityRecord.generate_with_sam(true, ep)?
+                    defer bloodchat.ext_identity.IdentityRecord.wipe(move b_id)
+                    let bob = SamSession.connect(ep, "bob", b_id.relay_destination_private()?)?
+                    defer SamSession.close(move bob)
+                    let .Some(b_addr) = b_id.public.relay_addr else { fail SamError.ProtocolError }
+                    let .Some(a_addr) = a_id.public.relay_addr else { fail SamError.ProtocolError }
+
+                    provide { ClearnetDirect, SamRelayBackend(ep, "alice", a_id.relay_destination_private()?), ComposedTransport(.I2pRelayOnly) } {
+                        // The handshake flights travel through the relay in both directions.
+                        // ext_dm.InitiatorFinish cannot be taken apart outside ext_dm, so the
+                        // initiator finishes with bloodchat.core.
+                        let a_peer = a_id.public.to_peer_identity()?
+                        let b_peer = b_id.public.to_peer_identity()?
+                        let dh = a_id.x25519_key()?
+                        defer bloodchat.crypto.SecretKey.wipe(move dh)
+                        let sign = a_id.ed25519_key()?
+                        defer bloodchat.crypto.SecretKey.wipe(move sign)
+                        let peer_b = bloodchat.core.PeerAddr.parse(b_addr.as_str())?
+                        let init = bloodchat.ext_dm.dm_handshake_start()?
+                        let hello = relay_frame(ep, bob.stream_sub_id, b_addr, init.hello) catch {
+                            e => { bloodchat.core.Initiator.cancel(move init); fail e }
+                        }
+                        let resp = bloodchat.ext_dm.dm_handshake_respond(hello, b_id) catch {
+                            e => { bloodchat.core.Initiator.cancel(move init); fail e }
+                        }
+                        let reply = answer_frame(ep, bob, "alice-stream", a_addr, resp.reply) catch {
+                            e => {
+                                bloodchat.core.Initiator.cancel(move init)
+                                bloodchat.core.Responder.cancel(move resp)
+                                fail e
+                            }
+                        }
+                        let done = bloodchat.core.Initiator.complete(move init, reply, b_peer, a_peer, dh, sign) catch {
+                            e => { bloodchat.core.Responder.cancel(move resp); fail e }
+                        }
+                        let finish_flight = done.finish.clone()
+                        let keys = bloodchat.core.Completion.take_keys(move done)
+                        let a_dm = bloodchat.ext_dm.DmSession.from_session_keys(a_id.public.node_id, b_id.public.node_id, move peer_b, move keys)
+                        defer bloodchat.ext_dm.DmSession.wipe(move a_dm)
+                        let finish = relay_frame(ep, bob.stream_sub_id, b_addr, finish_flight) catch {
+                            e => { bloodchat.core.Responder.cancel(move resp); fail e }
+                        }
+                        let b_dm = bloodchat.ext_dm.dm_handshake_accept(move resp, finish, b_id, a_id.public)?
+                        defer bloodchat.ext_dm.DmSession.wipe(move b_dm)
+
+                        // Direct message.
+                        let pending = prepare_accept_stream(ep, bob.stream_sub_id)?
+                        let accepting = SamAcceptPending.into_raw_fd(move pending)
+                        let _ = a_dm.send_message("hi bob")?
+                        assert std.bytes.eq(b_dm.open_message(read_frame(accepting)?)?.body, "hi bob")
+
+                        // Room event.
+                        let pub_a = a_id.public.ed25519_pub
+                        let pub_b = b_id.public.ed25519_pub
+                        let sec_a = [7u8; 32]
+                        let sec_b = [7u8; 32]
+                        let room_a = bloodchat.ext_rooms.GroupCipher.init("room", pub_a, 1, mut sec_a, [pub_a, pub_b])?
+                        defer bloodchat.ext_rooms.GroupCipher.wipe(move room_a)
+                        let room_b = bloodchat.ext_rooms.GroupCipher.init("room", pub_b, 1, mut sec_b, [pub_a, pub_b])?
+                        defer bloodchat.ext_rooms.GroupCipher.wipe(move room_b)
+                        let sealed = room_a.seal(bloodchat.ext_rooms.encode_payload(.ChatText { text: "hi room" })?)?
+                        let ev = bloodchat.ext_rooms.create_room_event_from_identity("room", a_id, sealed, [], 1)?
+                        let got_ev = bloodchat.ext_rooms.decode_room_event(relay_frame(ep, bob.stream_sub_id, b_addr, bloodchat.ext_rooms.encode_room_event(ev)?)?)?
+                        assert bloodchat.ext_rooms.decode_payload(room_b.open_event(got_ev)?)? is .ChatText { text: _ }
+
+                        // File: manifest and three chunks.
+                        let plain: Vec<u8> = std.Vec.filled(40000, 5u8)
+                        let manifest = bloodchat.ext_files.build_manifest("a.bin", plain, bloodchat.ext_files.DEFAULT_I2P_CHUNK_SIZE)?
+                        let key_a = [9u8; 32]
+                        let key_b = [9u8; 32]
+                        let tx_key = bloodchat.crypto.SecretKey.take(mut key_a)
+                        defer bloodchat.crypto.SecretKey.wipe(move tx_key)
+                        let got_manifest = bloodchat.ext_files.decode_manifest(relay_frame(ep, bob.stream_sub_id, b_addr, bloodchat.ext_files.encode_manifest(manifest)?)?)?
+                        let chunks: Vec<Vec<u8>> = []
+                        for i in 0..3 {
+                            let c = bloodchat.ext_files.encrypt_chunk(manifest, tx_key, plain, i.to_u32())?
+                            chunks.push(relay_frame(ep, bob.stream_sub_id, b_addr, c.ciphertext)?)
+                        }
+                        let file = bloodchat.ext_files.FileReceiver.new(got_manifest, bloodchat.crypto.SecretKey.take(mut key_b))?
+                        for i in 0..3 {
+                            let _ = try file.accept_chunk(bloodchat.ext_files.EncryptedChunk { transfer_id: manifest.transfer_id, index: i.to_u32(), ciphertext: chunks[i].clone() })
+                        }
+                        assert std.bytes.eq(bloodchat.ext_files.FileReceiver.finalize(move file)?, plain)
+
+                        // Voice.
+                        let call = [3u8; 32]
+                        let a_call = bloodchat.ext_media.SFrameSession.new("room", 1, 1, call)?
+                        defer bloodchat.ext_media.SFrameSession.wipe(move a_call)
+                        let b_call = bloodchat.ext_media.SFrameSession.new("room", 1, 2, call)?
+                        defer bloodchat.ext_media.SFrameSession.wipe(move b_call)
+                        for i in 0..3 {
+                            let sealed_frame = a_call.seal("voice", "audio/opus")?
+                            bloodchat.ext_media.send_media_datagram(.I2pRelayVoice, b_addr, bloodchat.ext_media.MediaPacket { kind: .Audio, seq: i.to_u32(), timestamp_ms: 20 * i.to_u32(), sframe_payload: sealed_frame })?
+                            let pkt = bloodchat.ext_media.decode_media_packet(bob.recv_datagram(4096)?.payload)?
+                            let (_, voice) = b_call.open_from_peer(1, call, a_call.local_session_salt, pkt.sframe_payload, "audio/opus")?
+                            assert std.bytes.eq(voice, "voice")
+                        }
+                    }
+                }
+            } catch {
+                e => {
+                    stop.notify_all()
+                    let _ = std.tasks.Task.join(move router)
+                    fail e
+                }
+            }
+            stop.notify_all()
+            std.tasks.Task.join(move router)?
+        }
+        check_no_leak(log)
+        // 2 identities, 2 sessions, 9 streams of two connections each, 3 voice packets.
+        check_traffic(log, ep, 22, 3)
+    }
+}

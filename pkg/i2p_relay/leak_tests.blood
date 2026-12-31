@@ -232,6 +232,7 @@ priv layer ScriptNet(s: std.sync.Shared<std.sync.Mutex<Script>>): std.sys.Net {
     fn set_nonblocking(_fd: std.os.Fd, _on: bool) fails { std.sys.IoError } {}
     fn local_port(_fd: std.os.Fd) -> u16 fails { std.sys.IoError } { 40001 }
     fn send(_fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        script_up(s)?
         s.with_mutex(|mut r: Script| {
             r.sent.push(bytes.to_vec())
             let k = r.sent.len() - 1
@@ -510,7 +511,7 @@ test "I2pRelayOnly onboarding, streams and voice reach only the configured route
             }
 
             // At least a connection for each destination source, session, stream and accept.
-            check_traffic(log, endpoint, 11, 3)
+            check_traffic(log, endpoint, 12, 3)
             if policy == .I2pRelayOnly { check_no_leak(log) } else {
                 // The control: with a direct route allowed, frames try clearnet first.
                 log.with_mutex(|mut a: NetAudit| {
@@ -558,7 +559,7 @@ test "a relay that fails under I2pRelayOnly never falls back to the direct route
         }
     }
 
-    // The same through SAM: the router can't reach the peer or hangs up, then it goes away.
+    // The same with the real SAM client under ComposedTransport: the router can't reach the peer or hangs up, then it goes away.
     let local = SamEndpoint.default_local()
     for reply in ["STREAM STATUS RESULT=CANT_REACH_PEER\n", ""] {
         let replies = router_script("", router_key(1, false))
@@ -591,6 +592,45 @@ priv fn outside_addrs() -> Vec<std.sys.SocketAddr> fails { std.Malformed } {
         out.push(std.sys.SocketAddr.parse(text)?)
     }
     out
+}
+
+priv fn try_backend(net: std.sync.Shared<std.sync.Mutex<Script>>, peer: bloodchat.core.PeerAddr) needs { RelayBackend } fails { bloodchat.core.TransportError } {
+    let id = RelayBackend.open_stream(peer)?
+    net.with_mutex(|mut r: Script| { r.down = true })
+    assert (try RelayBackend.send_stream(peer, id, "frame")) is .Err(_)
+    assert (try RelayBackend.open_stream(peer)) is .Err(_)
+    assert (try RelayBackend.send_datagram(peer, "voice")) is .Err(_)
+    RelayBackend.close_stream(peer, id)?
+}
+
+test "a router that is down is never replaced by another address" {
+    let peer = sample_peer()?
+    let local = SamEndpoint.default_local()
+    // 0 to 2: each backend loses its router after opening a stream. 3: the router was never there.
+    for case in 0..4 {
+        let replies = router_script("", router_key(1, false))
+        if case == 0 { replies = replies.view_of()[5..].to_vec() }
+        let log = new_audit()
+        defer std.sync.Shared.release_mutex(move log)
+        let net = script(move replies, false, [])
+        defer std.sync.Shared.release_mutex(move net)
+        provide { ScriptNet(net), AuditNet(log), AuditDns(log), std.sys.Poll.Live, std.sys.Clock.Live } {
+            match case {
+                0 => { provide { SamRelayBackendForSession(local, "bc-stream", []) } { try_backend(net, peer)? } }
+                1 => { provide { SamRelayBackendWithOptions(local, "bc", "TRANSIENT", [], []) } { try_backend(net, peer)? } }
+                2 => { provide { SamRelayBackend(local, "bc", "TRANSIENT") } { try_backend(net, peer)? } }
+                _ => {
+                    net.with_mutex(|mut r: Script| { r.down = true })
+                    assert (try { let d = generate_destination(local)?; GeneratedDestination.wipe(move d) }) is .Err(_)
+                    assert (try { let s = SamSession.connect(local, "bc", "TRANSIENT")?; SamSession.close(move s) }) is .Err(_)
+                    assert (try { let s = open_stream_on(local, "bc-stream", peer, "")?; SamStream.close(move s) }) is .Err(_)
+                    assert (try { let p = prepare_accept_stream(local, "bc-stream")?; SamAcceptPending.cancel(move p) }) is .Err(_)
+                }
+            }
+        }
+        check_no_leak(log)
+        check_traffic(log, local, 1, 0)
+    }
 }
 
 test "the audit catches a leaking client before the call reaches the network" {
