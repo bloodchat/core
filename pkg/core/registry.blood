@@ -3,13 +3,19 @@ namespace bloodchat.core;
 @derive(Copy, Eq)
 pub enum MuxError {
     InvalidProtocol, DuplicateProtocol, AlreadyNegotiated, NotNegotiated,
-    Unsupported, StreamInUse, UnknownStream, StreamLimit
+    Unsupported, StreamInUse, UnknownStream, StreamLimit, WrongStreamOwner
 }
+
+/// Local role in the authenticated handshake. Initiators open odd stream
+/// numbers and responders open even ones, including zero.
+@derive(Copy, Eq)
+pub enum MuxRole { Initiator, Responder }
 
 /// One registry per authenticated peer session. A host with different
 /// handler types can implement Extension on an enum of those handlers.
 pub struct ExtensionRegistry<E: Discard> {
     priv peer: NodeId,
+    priv role: MuxRole,
     priv handlers: Vec<E>,
     priv ids: Vec<str>,
     priv active: Map<str, u64>,
@@ -18,9 +24,9 @@ pub struct ExtensionRegistry<E: Discard> {
     priv limit: u64,
 }
 
-pub fn ExtensionRegistry.new<E: Extension>(peer: NodeId, max_streams: u64) -> ExtensionRegistry<E> {
+pub fn ExtensionRegistry.new<E: Extension>(peer: NodeId, role: MuxRole, max_streams: u64) -> ExtensionRegistry<E> {
     ExtensionRegistry {
-        peer, handlers: [], ids: [], active: Map.new<str, u64>(),
+        peer, role, handlers: [], ids: [], active: Map.new<str, u64>(),
         ready: false, streams: Map.new<u64, u64>(), limit: max_streams,
     }
 }
@@ -53,4 +59,23 @@ pub fn ExtensionRegistry.negotiate<E: Extension>(mut r: ExtensionRegistry<E>, re
 
 pub fn ExtensionRegistry.supports<E: Extension>(r: ExtensionRegistry<E>, id: str) -> bool {
     r.active.contains(id)
+}
+
+/// Borrow the negotiated handler in place, for example to drain its inbox.
+/// The callback must preserve the handler's registered protocol ID.
+pub fn ExtensionRegistry.with_handler<E: Extension, T>(
+    mut r: ExtensionRegistry<E>, id: str, visit: (mut E) -> T,
+) -> T fails { MuxError } {
+    let index = route(r, id)?
+    visit(mut r.handlers[index])
+}
+
+/// The host supplies monotonic time. Before negotiation there are no
+/// active handlers. After negotiation, tick each exactly once in offer order.
+pub fn ExtensionRegistry.tick<E: Extension>(mut r: ExtensionRegistry<E>, now_ns: u64) {
+    for i in 0..r.ids.len() {
+        if r.active.contains(r.ids[i]) {
+            r.handlers[i].on_tick(now_ns)
+        }
+    }
 }

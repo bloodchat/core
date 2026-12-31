@@ -1,0 +1,49 @@
+namespace bloodchat.core;
+
+/// Two extension types in a single registry. Nest pairs for more types.
+@derive(Copy)
+pub enum ExtensionPair<A: Discard, B: Discard> { First(A), Second(B) }
+
+impl<A: Extension, B: Extension> Extension for ExtensionPair<A, B> {
+    fn protocol_id(ext: Self) -> str {
+        match ext {
+            .First(a) => a.protocol_id()
+            .Second(b) => b.protocol_id()
+        }
+    }
+
+    fn on_peer_connected(mut ext: Self, peer: NodeId) {
+        match move ext {
+            .First(a) => { a.on_peer_connected(peer); ext = .First(move a) }
+            .Second(b) => { b.on_peer_connected(peer); ext = .Second(move b) }
+        }
+    }
+
+    fn on_stream_open(mut ext: Self, peer: NodeId, stream: StreamId) {
+        match move ext {
+            .First(a) => { a.on_stream_open(peer, stream); ext = .First(move a) }
+            .Second(b) => { b.on_stream_open(peer, stream); ext = .Second(move b) }
+        }
+    }
+
+    fn on_stream_data(mut ext: Self, peer: NodeId, stream: StreamId, data: [u8]) {
+        match move ext {
+            .First(a) => { a.on_stream_data(peer, stream, data); ext = .First(move a) }
+            .Second(b) => { b.on_stream_data(peer, stream, data); ext = .Second(move b) }
+        }
+    }
+
+    fn on_datagram(mut ext: Self, peer: NodeId, data: [u8]) {
+        match move ext {
+            .First(a) => { a.on_datagram(peer, data); ext = .First(move a) }
+            .Second(b) => { b.on_datagram(peer, data); ext = .Second(move b) }
+        }
+    }
+
+    fn on_tick(mut ext: Self, now_ns: u64) {
+        match move ext {
+            .First(a) => { a.on_tick(now_ns); ext = .First(move a) }
+            .Second(b) => { b.on_tick(now_ns); ext = .Second(move b) }
+        }
+    }
+}

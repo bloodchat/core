@@ -4,6 +4,7 @@ priv struct Recorder {
     id: str,
     peer: u8 = 0,
     connections: u64 = 0,
+    ticks: Vec<u64> = [],
     opened: Vec<u64> = [],
     streams: Vec<u64> = [],
     chunks: Vec<Vec<u8>> = [],
@@ -29,12 +30,12 @@ impl Extension for Recorder {
         ext.packets.push(data.to_vec())
         ext.peer = peer.bytes[0]
     }
-    fn on_tick(mut _ext: Recorder, _now_ns: u64) {}
+    fn on_tick(mut ext: Recorder, now_ns: u64) { ext.ticks.push(now_ns) }
 }
 
 test "two peers negotiate by name and interleave independent streams and datagrams" {
-    let a = ExtensionRegistry.new<Recorder>(NodeId { bytes: [2u8; 32] }, 3)
-    let b = ExtensionRegistry.new<Recorder>(NodeId { bytes: [1u8; 32] }, 3)
+    let a = ExtensionRegistry.new<Recorder>(NodeId { bytes: [2u8; 32] }, .Initiator, 3)
+    let b = ExtensionRegistry.new<Recorder>(NodeId { bytes: [1u8; 32] }, .Responder, 3)
     a.register(Recorder { id: "bc/dm/1" })?
     a.register(Recorder { id: "bc/files/1" })?
     a.register(Recorder { id: "bc/media/1" })?
@@ -48,14 +49,17 @@ test "two peers negotiate by name and interleave independent streams and datagra
     let x = StreamId { value: 7 }
     let y = StreamId { value: 8 }
     let z = StreamId { value: 9 }
-    b.open_stream("bc/dm/1", x)?
+    // Both sides can open concurrently and then accept the other's stream.
+    a.open_stream("bc/dm/1", x)?
     b.open_stream("bc/files/1", y)?
-    b.open_stream("bc/dm/1", z)?
+    b.accept_stream("bc/dm/1", x)?
+    a.accept_stream("bc/files/1", y)?
+    a.open_stream("bc/dm/1", z)?
+    b.accept_stream("bc/dm/1", z)?
     b.stream_data(x, "one")?
     b.datagram("bc/files/1", "3")?
     b.stream_data(y, "file")?
-    a.open_stream("bc/files/1", x)?
-    a.stream_data(x, "reply")?
+    a.stream_data(y, "reply")?
     b.stream_data(z, "two")?
     a.datagram("bc/dm/1", "ack")?
     b.datagram("bc/files/1", "1")?
@@ -78,7 +82,7 @@ test "two peers negotiate by name and interleave independent streams and datagra
 }
 
 test "registry rejects ambiguous registration and freezes the negotiated set" {
-    let r = ExtensionRegistry.new<Recorder>(NodeId { bytes: [1u8; 32] }, 1)
+    let r = ExtensionRegistry.new<Recorder>(NodeId { bytes: [1u8; 32] }, .Initiator, 1)
     let s = StreamId { value: 0 }
     assert (try r.register(Recorder { id: "" })) is .Err(.InvalidProtocol)
     r.register(Recorder { id: "dm" })?
@@ -97,7 +101,7 @@ test "registry rejects ambiguous registration and freezes the negotiated set" {
 }
 
 test "no common protocol leaves the session idle" {
-    let r = ExtensionRegistry.new<Recorder>(NodeId { bytes: [1u8; 32] }, 0)
+    let r = ExtensionRegistry.new<Recorder>(NodeId { bytes: [1u8; 32] }, .Initiator, 0)
     r.register(Recorder { id: "dm" })?
     r.negotiate(["files"])?
     assert !r.supports("dm")
@@ -106,27 +110,109 @@ test "no common protocol leaves the session idle" {
 }
 
 test "stream ownership survives conflicts and close releases capacity" (seed: u64, mut t: std.Tape) {
-    let r = ExtensionRegistry.new<Recorder>(NodeId { bytes: [1u8; 32] }, 1)
+    let r = ExtensionRegistry.new<Recorder>(NodeId { bytes: [1u8; 32] }, .Initiator, 1)
     r.register(Recorder { id: "dm" })?
     r.register(Recorder { id: "files" })?
     r.negotiate(["files", "dm"])?
-    let s = StreamId { value: seed }
-    let other = StreamId { value: seed ^ 1u64 }
+    let s = StreamId { value: seed | 1u64 }
+    let other = StreamId { value: s.value ^ 1u64 }
     let data = Vec.filled<u8>(t.pick(64), 42u8)
+    assert (try r.open_stream("dm", other)) is .Err(.WrongStreamOwner)
+    assert (try r.accept_stream("files", s)) is .Err(.WrongStreamOwner)
     r.open_stream("dm", s)?
+    assert (try r.accept_stream("files", s)) is .Err(.WrongStreamOwner)
     assert (try r.open_stream("files", s)) is .Err(.StreamInUse)
-    assert (try r.open_stream("files", other)) is .Err(.StreamLimit)
+    assert (try r.accept_stream("files", other)) is .Err(.StreamLimit)
     assert (try r.close_stream(other)) is .Err(.UnknownStream)
     r.stream_data(s, data)?
     r.datagram("files", data)?
     r.close_stream(s)?
     assert (try r.stream_data(s, data)) is .Err(.UnknownStream)
     assert (try r.close_stream(s)) is .Err(.UnknownStream)
-    r.open_stream("files", other)?
+    r.accept_stream("files", other)?
     r.stream_data(other, "")?
-    assert r.handlers[0].streams == [seed]
+    assert r.handlers[0].streams == [s.value]
     assert std.bytes.eq(r.handlers[0].chunks[0], data)
     assert r.handlers[1].opened == [other.value]
     assert r.handlers[1].chunks[0].is_empty()
     assert std.bytes.eq(r.handlers[1].packets[0], data)
+}
+
+test "responder reserves even numbers and refuses peer collisions" {
+    let r = ExtensionRegistry.new<Recorder>(NodeId { bytes: [1u8; 32] }, .Responder, 2)
+    r.register(Recorder { id: "dm" })?
+    r.register(Recorder { id: "files" })?
+    r.negotiate(["dm", "files"])?
+    let even = StreamId { value: 0 }
+    let odd = StreamId { value: 1 }
+    assert (try r.open_stream("files", odd)) is .Err(.WrongStreamOwner)
+    r.open_stream("files", even)?
+    assert (try r.accept_stream("dm", even)) is .Err(.WrongStreamOwner)
+    r.accept_stream("dm", odd)?
+    assert (try r.accept_stream("files", odd)) is .Err(.StreamInUse)
+    assert r.with_handler("dm", |mut h| { h.opened == [1u64] })?
+    assert r.with_handler("files", |mut h| { h.opened == [0u64] })?
+}
+
+priv struct Meter {
+    bytes: u64 = 0,
+    ticks: Vec<u64> = [],
+}
+
+impl Extension for Meter {
+    fn protocol_id(_ext: Self) -> str { "files" }
+    fn on_peer_connected(mut _ext: Self, _peer: NodeId) {}
+    fn on_stream_open(mut _ext: Self, _peer: NodeId, _stream: StreamId) {}
+    fn on_stream_data(mut ext: Self, _peer: NodeId, _stream: StreamId, data: [u8]) {
+        ext.bytes += data.len
+    }
+    fn on_datagram(mut ext: Self, _peer: NodeId, data: [u8]) { ext.bytes += data.len }
+    fn on_tick(mut ext: Self, now_ns: u64) { ext.ticks.push(now_ns) }
+}
+
+test "mixed handlers are accessible by protocol and tick only when negotiated" {
+    let peer = NodeId { bytes: [4u8; 32] }
+    let r = ExtensionRegistry.new<ExtensionPair<Recorder, Meter>>(peer, .Responder, 2)
+    r.register(.First(Recorder { id: "dm" }))?
+    r.register(.Second(Meter {}))?
+    r.register(.First(Recorder { id: "inactive" }))?
+    r.tick(5)
+    assert (try r.with_handler("dm", |mut _h| { true })) is .Err(.NotNegotiated)
+    r.negotiate(["files", "dm", "files"])?
+    let s = StreamId { value: 1 }
+    r.accept_stream("dm", s)?
+    r.stream_data(s, "hello")?
+    r.tick(11)
+    r.datagram("files", "ack")?
+    let f = StreamId { value: 0 }
+    r.open_stream("files", f)?
+    r.stream_data(f, "file")?
+    r.tick(23)
+    let message = r.with_handler("dm", |mut h| {
+        match move h {
+            .First(inbox) => {
+                let frame = inbox.chunks.pop() ?? Vec.new<u8>()
+                h = .First(move inbox)
+                frame
+            }
+            .Second(files) => { h = .Second(move files); Vec.new<u8>() }
+        }
+    })?
+    assert std.bytes.eq(message, "hello")
+    assert r.with_handler("dm", |mut h| {
+        match h {
+            .First(inbox) => inbox.chunks.is_empty() && inbox.opened == [1u64]
+                && inbox.connections == 1 && inbox.ticks == [11u64, 23]
+            .Second(_) => false
+        }
+    })?
+    assert r.with_handler("files", |mut h| {
+        match h {
+            .First(_) => false
+            .Second(files) => files.bytes == 7 && files.ticks == [11u64, 23]
+        }
+    })?
+    assert (try r.with_handler("inactive", |mut _h| { true })) is .Err(.Unsupported)
+    assert (try r.with_handler("unknown", |mut _h| { true })) is .Err(.Unsupported)
+    assert r.handlers[2] is .First(inactive) && inactive.ticks.is_empty()
 }
