@@ -744,11 +744,15 @@ test "a failed lookup of the own name never passes the private key off as the pu
         defer std.sync.Shared.release_mutex(move net)
         provide { ScriptNet(net), std.sys.Poll.Live, std.sys.Clock.Live } {
             // Connect may also refuse to go on without its own name.
-            let public_dest = try {
+            let named = try {
                 let session = SamSession.connect(SamEndpoint.default_local(), "bc", "TRANSIENT")?
                 defer SamSession.close(move session)
                 session.local_public_dest.clone()
-            } catch { _ => "" }
+            }
+            let public_dest = match named {
+                .Ok(dest) => dest
+                .Err(_) => ""
+            }
             assert !public_dest.contains(router_key(0, true))
         }
     }
