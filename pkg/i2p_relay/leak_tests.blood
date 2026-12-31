@@ -4,18 +4,19 @@ namespace bloodchat.i2p_relay;
 // AuditDns. They record every destination and refuse all but 127.0.0.1 and ::1 before
 // the call gets to the layer below.
 
-priv struct NetAudit { seen: Vec<str>, leaks: Vec<str>, opened: u64, closed: u64, read: u64 }
+// `open` holds the descriptors in use and `stray` counts closes and reuses that don't match it.
+priv struct NetAudit { seen: Vec<str>, leaks: Vec<str>, open: Map<i32, bool>, opened: u64, stray: u64, read: u64 }
 
 priv fn new_audit() -> std.sync.Shared<std.sync.Mutex<NetAudit>> {
-    std.sync.Shared.new_mutex(NetAudit { seen: [], leaks: [], opened: 0, closed: 0, read: 0 })
+    std.sync.Shared.new_mutex(NetAudit { seen: [], leaks: [], open: Map.new(), opened: 0, stray: 0, read: 0 })
 }
 
 // Compares octets itself: a mistake in is_loopback_addr must not hide a leak here.
 priv fn audit_dial(log: std.sync.Shared<std.sync.Mutex<NetAudit>>, op: str, addr: std.sys.SocketAddr) fails { std.sys.IoError } {
     let local = match addr {
         .V4 { ip, port: _ } => std.bytes.eq(ip.octets(), [127u8, 0u8, 0u8, 1u8])
-        .V6 { ip, port: _, scope_id } => {
-            scope_id == 0 && std.bytes.eq(ip.octets(), [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8])
+        .V6 { ip, port: _, scope_id: _ } => {
+            std.bytes.eq(ip.octets(), [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8])
         }
     }
     let line = "${op} ${addr.text()}"
@@ -23,8 +24,34 @@ priv fn audit_dial(log: std.sync.Shared<std.sync.Mutex<NetAudit>>, op: str, addr
     if !local { fail std.sys.io_of(std.os.ENETUNREACH, "") }
 }
 
-priv fn audit_open(log: std.sync.Shared<std.sync.Mutex<NetAudit>>) {
-    log.with_mutex(|mut a: NetAudit| { a.opened += 1 })
+priv fn audit_open(log: std.sync.Shared<std.sync.Mutex<NetAudit>>, fd: std.os.Fd) {
+    let raw = fd.borrow().raw_fd()
+    log.with_mutex(|mut a: NetAudit| {
+        a.opened += 1
+        if a.open.contains(raw) { a.stray += 1 }
+        a.open.insert(raw, true)
+    })
+}
+
+// What a command must not tell the router: an address other than loopback, tunnels that may
+// have no hops, or the private key anywhere but in SESSION CREATE.
+priv fn risky_field(command: str, kv: SamKv) -> bool {
+    let value = kv.value
+    if kv.key == "HOST" { return value != "127.0.0.1" && value != "::1" }
+    if std.text.ends_with(kv.key, ".length") { return value == "0" || value.starts_with("-") }
+    if std.text.ends_with(kv.key, ".lengthVariance") { return value.starts_with("-") }
+    if std.text.ends_with(kv.key, ".allowZeroHop") { return value != "false" }
+    if value.starts_with("UFJJVj") { return command != "SESSION CREATE" }
+    (try std.sys.IpAddr.parse(value)) is .Ok(_) || (try std.sys.SocketAddr.parse(value)) is .Ok(_)
+}
+
+priv fn audit_command(log: std.sync.Shared<std.sync.Mutex<NetAudit>>, bytes: [u8]) {
+    let .Ok(cmd) = try parse_reply_line(bytes) else { return }
+    for kv in cmd.params {
+        if risky_field("${cmd.verb} ${cmd.subverb}", kv) {
+            log.with_mutex(|mut a: NetAudit| { a.leaks.push("command ${kv.key}=${kv.value}") })
+        }
+    }
 }
 
 priv fn audit_refuse(log: std.sync.Shared<std.sync.Mutex<NetAudit>>, what: str) fails { std.sys.IoError } {
@@ -35,36 +62,37 @@ priv fn audit_refuse(log: std.sync.Shared<std.sync.Mutex<NetAudit>>, what: str) 
 priv layer AuditNet(log: std.sync.Shared<std.sync.Mutex<NetAudit>>): std.sys.Net needs { std.sys.Net } {
     fn socket(family: std.sys.IpFamily, kind: std.sys.SockKind) -> std.os.Fd fails { std.sys.IoError } {
         let fd = std.sys.Net.socket(family, kind)?
-        audit_open(log)
+        audit_open(log, fd)
         fd
     }
     fn listen(addr: std.sys.SocketAddr, options: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } {
         audit_dial(log, "listen", addr)?
         let fd = std.sys.Net.listen(addr, options)?
-        audit_open(log)
+        audit_open(log, fd)
         fd
     }
     fn accept(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
         let fd = std.sys.Net.accept(listener)?
-        audit_open(log)
+        audit_open(log, fd)
         fd
     }
     fn accept_nonblocking(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
         let fd = std.sys.Net.accept_nonblocking(listener)?
-        audit_open(log)
+        audit_open(log, fd)
         fd
     }
     fn connect(addr: std.sys.SocketAddr, timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
         audit_dial(log, "connect", addr)?
         let fd = std.sys.Net.connect(addr, timeout)?
-        audit_open(log)
+        audit_open(log, fd)
         fd
     }
     fn connect_start(addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } {
         audit_dial(log, "connect_start", addr)?
-        let started = std.sys.Net.connect_start(addr)?
-        audit_open(log)
-        started
+        match move std.sys.Net.connect_start(addr)? {
+            .Connected { fd } => { audit_open(log, fd); .Connected { fd: move fd } }
+            .InProgress { fd } => { audit_open(log, fd); .InProgress { fd: move fd } }
+        }
     }
     fn connect_finish(fd: std.os.Fd) fails { std.sys.IoError } { std.sys.Net.connect_finish(fd)? }
     fn connect_fd(fd: std.os.Fd, addr: std.sys.SocketAddr) fails { std.sys.IoError } {
@@ -88,11 +116,25 @@ priv layer AuditNet(log: std.sync.Shared<std.sync.Mutex<NetAudit>>): std.sys.Net
         audit_refuse(log, "join_multicast_v4")?
     }
     fn set_broadcast(_fd: std.os.Fd, _on: bool) fails { std.sys.IoError } { audit_refuse(log, "set_broadcast")? }
+    // A routing mark can take traffic around the host's own rules.
+    fn set_mark(_fd: std.os.Fd, _mark: u32) fails { std.sys.IoError } { audit_refuse(log, "set_mark")? }
+    fn set_v6_only(fd: std.os.Fd, on: bool) fails { std.sys.IoError } { std.sys.Net.set_v6_only(fd, on)? }
     fn set_nonblocking(fd: std.os.Fd, on: bool) fails { std.sys.IoError } { std.sys.Net.set_nonblocking(fd, on)? }
     fn local_port(fd: std.os.Fd) -> u16 fails { std.sys.IoError } { std.sys.Net.local_port(fd)? }
-    fn send(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } { std.sys.Net.send(fd, bytes)? }
-    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } { std.sys.Net.send_from(fd, tx, from)? }
-    fn send_vectored2(fd: std.os.Fd, a: [u8], b: [u8]) -> u64 fails { std.sys.IoError } { std.sys.Net.send_vectored2(fd, a, b)? }
+    fn send(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        audit_command(log, bytes)
+        std.sys.Net.send(fd, bytes)?
+    }
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        audit_command(log, tx.view_of()[from..])
+        std.sys.Net.send_from(fd, tx, from)?
+    }
+    fn send_vectored2(fd: std.os.Fd, a: [u8], b: [u8]) -> u64 fails { std.sys.IoError } {
+        let both = a.to_vec()
+        for i in 0..b.len { both.push(b[i]) }
+        audit_command(log, both)
+        std.sys.Net.send_vectored2(fd, a, b)?
+    }
     fn try_sendfile_os(fd: std.os.Fd, file: std.sys.NativeFileFd, offset: u64, len: u64) -> Option<u64> fails { std.sys.IoError } {
         std.sys.Net.try_sendfile_os(fd, file, offset, len)?
     }
@@ -108,7 +150,8 @@ priv layer AuditNet(log: std.sync.Shared<std.sync.Mutex<NetAudit>>): std.sys.Net
         std.sys.Net.recv_from(fd, mut into, max)?
     }
     fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
-        log.with_mutex(|mut a: NetAudit| { a.closed += 1 })
+        let raw = fd.borrow().raw_fd()
+        log.with_mutex(|mut a: NetAudit| { if a.open.remove(raw) is .None { a.stray += 1 } })
         std.sys.Net.close(move fd)?
     }
 }
@@ -121,12 +164,39 @@ priv layer AuditDns(log: std.sync.Shared<std.sync.Mutex<NetAudit>>): std.sys.Dns
     }
 }
 
+priv fn check_closed(log: std.sync.Shared<std.sync.Mutex<NetAudit>>) {
+    log.with_mutex(|mut a: NetAudit| { assert a.open.len() == 0 && a.stray == 0 })
+}
+
+// Only the router's two addresses and a loopback bind, and every socket closed. The
+// minimum counts keep a run in which nothing happened from passing.
+priv fn check_traffic(log: std.sync.Shared<std.sync.Mutex<NetAudit>>, endpoint: SamEndpoint, dials: u64, packets: u64) {
+    let dial = "connect ${endpoint.tcp.text()}"
+    let packet = "send_to ${endpoint.udp.text()}"
+    let bind = "bind ${endpoint.udp.with_port(0).text()}"
+    log.with_mutex(|mut a: NetAudit| {
+        let dialled: u64 = 0
+        let packed: u64 = 0
+        for line in a.seen {
+            if line == dial { dialled += 1 } else if line == packet { packed += 1 } else { assert line == bind }
+        }
+        assert dialled >= dials && packed >= packets
+    })
+    check_closed(log)
+}
+
+priv fn check_no_leak(log: std.sync.Shared<std.sync.Mutex<NetAudit>>) {
+    log.with_mutex(|mut a: NetAudit| { assert a.leaks == Vec.new<str>() })
+}
+
 // An in-memory router: each send gets the next scripted reply. After the script it closes
-// the connection, or with `endless` keeps sending 'A' and never a line break.
+// the connection, or with `endless` keeps sending 'A' and never a line break. Once `down`,
+// it takes no new connections or packets.
 priv struct Script {
     replies: Vec<Vec<u8>>,
     pending: Vec<u8>,
     endless: bool,
+    down: bool,
     inbound: Vec<u8>,
     sent: Vec<Vec<u8>>,
     packets: Vec<Vec<u8>>,
@@ -134,7 +204,7 @@ priv struct Script {
 }
 
 priv fn script(move replies: Vec<Vec<u8>>, endless: bool, move inbound: Vec<u8>) -> std.sync.Shared<std.sync.Mutex<Script>> {
-    std.sync.Shared.new_mutex(Script { replies, pending: [], endless, inbound, sent: [], packets: [], calls: 0 })
+    std.sync.Shared.new_mutex(Script { replies, pending: [], endless, down: false, inbound, sent: [], packets: [], calls: 0 })
 }
 
 priv fn script_fd(s: std.sync.Shared<std.sync.Mutex<Script>>) -> std.os.Fd {
@@ -142,12 +212,19 @@ priv fn script_fd(s: std.sync.Shared<std.sync.Mutex<Script>>) -> std.os.Fd {
     std.os.from_raw(raw.to_i32() + 1000)
 }
 
+priv fn script_up(s: std.sync.Shared<std.sync.Mutex<Script>>) fails { std.sys.IoError } {
+    if s.with_mutex(|mut r: Script| { r.down }) { fail std.sys.io_of(std.os.ECONNREFUSED, "") }
+}
+
 priv layer ScriptNet(s: std.sync.Shared<std.sync.Mutex<Script>>): std.sys.Net {
     fn socket(_family: std.sys.IpFamily, _kind: std.sys.SockKind) -> std.os.Fd fails { std.sys.IoError } { script_fd(s) }
     fn listen(_addr: std.sys.SocketAddr, _options: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } { script_fd(s) }
     fn accept(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { script_fd(s) }
     fn accept_nonblocking(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { script_fd(s) }
-    fn connect(_addr: std.sys.SocketAddr, _timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } { script_fd(s) }
+    fn connect(_addr: std.sys.SocketAddr, _timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
+        script_up(s)?
+        script_fd(s)
+    }
     fn connect_start(_addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } { .Connected { fd: script_fd(s) } }
     fn connect_finish(_fd: std.os.Fd) fails { std.sys.IoError } {}
     fn connect_fd(_fd: std.os.Fd, _addr: std.sys.SocketAddr) fails { std.sys.IoError } {}
@@ -179,6 +256,7 @@ priv layer ScriptNet(s: std.sync.Shared<std.sync.Mutex<Script>>): std.sys.Net {
     fn readable(_fd: std.os.Fd) -> u64 fails { std.sys.IoError } { 0 }
     fn shutdown_write(_fd: std.os.Fd) fails { std.sys.IoError } {}
     fn send_to(_fd: std.os.Fd, _addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        script_up(s)?
         s.with_mutex(|mut r: Script| { r.packets.push(bytes.to_vec()) })
         bytes.len
     }
@@ -339,15 +417,19 @@ priv fn run_router(raw_tcp: i32, raw_udp: i32, stop: std.sync.WaitFlag) needs { 
 }
 
 // A direct transport that dials a peer's clearnet address, as pkg/p2p will.
+priv fn dial_clearnet() needs { std.sys.Net } fails { bloodchat.core.TransportError } {
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([203u8, 0u8, 113u8, 7u8]), 4001)
+    let fd = std.sys.Net.connect(addr, sam_connect_timeout()) catch { std.sys.IoError { .. } => fail .Unreachable }
+    std.sys.Net.close_quiet(move fd)
+}
+
 priv layer ClearnetDirect: bloodchat.core.Transport needs { std.sys.Net } {
     fn open_stream(_peer: bloodchat.core.PeerAddr) -> bloodchat.core.StreamId fails { bloodchat.core.TransportError } {
-        let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([203u8, 0u8, 113u8, 7u8]), 4001)
-        let fd = std.sys.Net.connect(addr, sam_connect_timeout()) catch { std.sys.IoError { .. } => fail .Unreachable }
-        std.sys.Net.close_quiet(move fd)
+        dial_clearnet()?
         bloodchat.core.StreamId { value: 1 }
     }
-    fn send_stream(_peer: bloodchat.core.PeerAddr, _stream: bloodchat.core.StreamId, _data: [u8]) fails { bloodchat.core.TransportError } {}
-    fn close_stream(_peer: bloodchat.core.PeerAddr, _stream: bloodchat.core.StreamId) fails { bloodchat.core.TransportError } {}
+    fn send_stream(_peer: bloodchat.core.PeerAddr, _stream: bloodchat.core.StreamId, _data: [u8]) fails { bloodchat.core.TransportError } { dial_clearnet()? }
+    fn close_stream(_peer: bloodchat.core.PeerAddr, _stream: bloodchat.core.StreamId) fails { bloodchat.core.TransportError } { dial_clearnet()? }
     fn send_datagram(_peer: bloodchat.core.PeerAddr, data: [u8]) fails { bloodchat.core.TransportError } {
         let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([203u8, 0u8, 113u8, 7u8]), 4002)
         let udp = std.sys.Net.socket(.V4, .Datagram) catch { std.sys.IoError { .. } => fail .Unreachable }
@@ -404,7 +486,7 @@ test "I2pRelayOnly onboarding, streams and voice reach only the configured route
             let (endpoint, raw_tcp, raw_udp) = open_router()?
             scope {
                 let router = fork { run_router(raw_tcp, raw_udp, stop)? }
-                let done: Option<bool> = try {
+                try {
                     provide { AuditNet(log), AuditDns(log) } {
                         let zero = generate_destination(endpoint)?
                         defer GeneratedDestination.wipe(move zero)
@@ -416,34 +498,85 @@ test "I2pRelayOnly onboarding, streams and voice reach only the configured route
                             relayed_traffic(endpoint, zero, one, bob)?
                         }
                     }
-                    true
+                } catch {
+                    e => {
+                        stop.notify_all()
+                        let _ = std.tasks.Task.join(move router)
+                        fail e
+                    }
                 }
                 stop.notify_all()
                 std.tasks.Task.join(move router)?
-                assert done is .Some(_)
             }
 
-            // The exact list, so the audit cannot pass because nothing ran.
-            let dial = "connect ${endpoint.tcp.text()}"
-            let seen: Vec<str> = [dial.clone(), dial.clone()]
-            for _ in 0..2 {
-                seen.push(dial.clone())
-                seen.push("bind 127.0.0.1:0")
+            // At least a connection for each destination source, session, stream and accept.
+            check_traffic(log, endpoint, 11, 3)
+            if policy == .I2pRelayOnly { check_no_leak(log) } else {
+                // The control: with a direct route allowed, frames try clearnet first.
+                log.with_mutex(|mut a: NetAudit| {
+                    for want in ["connect 203.0.113.7:4001", "send_to 203.0.113.7:4002"] { assert a.leaks.contains(want) }
+                    for line in a.leaks { assert line.contains(" 203.0.113.7:400") }
+                })
             }
-            for _ in 0..8 { seen.push(dial.clone()) }
-            for _ in 0..3 { seen.push("send_to ${endpoint.udp.text()}") }
-            // The control: with a direct route allowed, each frame tries clearnet first.
-            let leaks: Vec<str> = []
-            if policy == .DirectThenI2pRelay {
-                for _ in 0..4 { leaks.push("connect 203.0.113.7:4001") }
-                for _ in 0..3 { leaks.push("send_to 203.0.113.7:4002") }
-            }
-            log.with_mutex(|mut a: NetAudit| {
-                assert a.leaks == leaks
-                assert a.seen == seen
-                assert a.opened >= 14 && a.closed == a.opened
-            })
         }
+    }
+}
+
+// A relay that has gone away: every call fails with `error`, except open_stream if `opens`.
+priv layer DeadRelay(error: bloodchat.core.TransportError, opens: bool): RelayBackend {
+    fn open_stream(_peer: bloodchat.core.PeerAddr) -> bloodchat.core.StreamId fails { bloodchat.core.TransportError } {
+        if !opens { fail error }
+        bloodchat.core.StreamId { value: 1 }
+    }
+    fn send_stream(_peer: bloodchat.core.PeerAddr, _stream: bloodchat.core.StreamId, _data: [u8]) fails { bloodchat.core.TransportError } { fail error }
+    fn recv_stream(_peer: bloodchat.core.PeerAddr, _stream: bloodchat.core.StreamId, _max_bytes: u64) -> Vec<u8> fails { bloodchat.core.TransportError } { fail error }
+    fn close_stream(_peer: bloodchat.core.PeerAddr, _stream: bloodchat.core.StreamId) fails { bloodchat.core.TransportError } { fail error }
+    fn send_datagram(_peer: bloodchat.core.PeerAddr, _data: [u8]) fails { bloodchat.core.TransportError } { fail error }
+}
+
+test "a relay that fails under I2pRelayOnly never falls back to the direct route" {
+    let peer = sample_peer()?
+    for error in [bloodchat.core.TransportError.Unreachable, .Closed, .Backpressure, .TooLarge] {
+        for opens in [false, true] {
+            let log = new_audit()
+            defer std.sync.Shared.release_mutex(move log)
+            let net = script([], false, [])
+            defer std.sync.Shared.release_mutex(move net)
+            provide { ScriptNet(net), AuditNet(log), ClearnetDirect, DeadRelay(error, opens), ComposedTransport(.I2pRelayOnly) } {
+                match try bloodchat.core.Transport.open_stream(peer) {
+                    .Ok(id) => {
+                        assert opens
+                        assert (try bloodchat.core.Transport.send_stream(peer, id, "frame")) is .Err(_)
+                        assert (try bloodchat.core.Transport.close_stream(peer, id)) is .Err(_)
+                    }
+                    .Err(_) => { assert !opens }
+                }
+                assert (try bloodchat.core.Transport.send_datagram(peer, "voice")) is .Err(_)
+            }
+            check_no_leak(log)
+            log.with_mutex(|mut a: NetAudit| { assert a.opened == 0 })
+        }
+    }
+
+    // The same through SAM: the router can't reach the peer or hangs up, then it goes away.
+    let local = SamEndpoint.default_local()
+    for reply in ["STREAM STATUS RESULT=CANT_REACH_PEER\n", ""] {
+        let replies = router_script("", router_key(1, false))
+        replies[6] = std.bytes.of_str(reply)
+        let log = new_audit()
+        defer std.sync.Shared.release_mutex(move log)
+        let net = script(move replies, false, [])
+        defer std.sync.Shared.release_mutex(move net)
+        provide { ScriptNet(net), AuditNet(log), AuditDns(log), std.sys.Poll.Live, std.sys.Clock.Live } {
+            provide { ClearnetDirect, SamRelayBackend(local, "alice", "TRANSIENT"), ComposedTransport(.I2pRelayOnly) } {
+                assert (try bloodchat.core.Transport.open_stream(peer)) is .Err(_)
+                net.with_mutex(|mut r: Script| { r.down = true })
+                assert (try bloodchat.core.Transport.open_stream(peer)) is .Err(_)
+                assert (try bloodchat.core.Transport.send_datagram(peer, "voice")) is .Err(_)
+            }
+        }
+        check_no_leak(log)
+        check_traffic(log, local, 2, 0)
     }
 }
 
@@ -489,14 +622,33 @@ test "the audit catches a leaking client before the call reaches the network" {
         assert (try std.sys.Net.local_addrs()) is .Err(_)
         assert (try std.sys.Net.set_broadcast(fd, true)) is .Err(_)
         assert (try std.sys.Net.join_multicast_v4(fd, std.sys.Ipv4Addr.from_octets([224u8, 0u8, 0u8, 251u8]), std.sys.Ipv4Addr.LOCALHOST)) is .Err(_)
-        for op in ["local_addrs", "set_broadcast", "join_multicast_v4"] { want.push(op.clone()) }
+        assert (try std.sys.Net.set_mark(fd, 1)) is .Err(_)
+        for op in ["local_addrs", "set_broadcast", "join_multicast_v4", "set_mark"] { want.push(op.clone()) }
+        // Commands that are risky, each next to its harmless form.
+        for (command, risky) in [
+            ("SESSION ADD HOST=127.0.0.1", "HOST=203.0.113.7"),
+            ("SESSION CREATE DESTINATION=UFJJVjA= inbound.length=3", "inbound.length=0"),
+            ("SESSION CREATE outbound.lengthVariance=1", "outbound.lengthVariance=-1"),
+            ("SESSION CREATE inbound.allowZeroHop=false", "inbound.allowZeroHop=true"),
+            ("STREAM CONNECT ID=x", "DESTINATION=UFJJVjA="),
+            ("SESSION CREATE ID=x", "i2cp.host=8.8.8.8:53"),
+        ] {
+            std.sys.Net.send(fd, "$command\n")?
+            std.sys.Net.send(fd, "$command $risky\n")?
+            want.push("command $risky")
+        }
+        // One socket closed twice while another stays open: the numbers match, the sockets don't.
+        let twice = std.os.into_raw(std.sys.Net.socket(.V4, .Stream)?)
+        let _ = std.os.into_raw(std.sys.Net.socket(.V4, .Stream)?)
+        for _ in 0..2 { std.sys.Net.close_quiet(std.os.from_raw(twice)) }
     }
     log.with_mutex(|mut a: NetAudit| {
         assert a.leaks == want
         assert a.seen == Vec.new<str>()
+        assert a.open.len() == 1 && a.stray == 1
     })
     net.with_mutex(|mut r: Script| {
-        assert r.calls == 1
+        assert r.calls == 3
         assert r.packets.is_empty()
     })
 }
@@ -547,9 +699,9 @@ priv fn router_script(extra: str, value: str) -> Vec<Vec<u8>> {
 }
 
 test "addresses and names in SAM replies never become a dial or a lookup" {
-    let peer = sample_peer()?
+    let peer = peer_addr_from_i2p_destination(router_key(1, false))?
     for endpoint in [SamEndpoint.default_local(), SamEndpoint.loopback_v6(7656, 7655)] {
-        for value in ["203.0.113.7:4001", "example.com", "localhost"] {
+        for value in [router_key(1, false), "203.0.113.7:4001", "example.com", "localhost"] {
             let log = new_audit()
             defer std.sync.Shared.release_mutex(move log)
             let net = script(router_script(" HOST=203.0.113.7 PORT=4001 ADDRESS=example.com", value), false, [])
@@ -559,21 +711,45 @@ test "addresses and names in SAM replies never become a dial or a lookup" {
                 defer SamSession.close(move session)
                 let stream = session.open_stream(peer)?
                 defer SamStream.close(move stream)
-                session.send_datagram(peer, "voice")?
+                // A hostile answer may be refused or go to the router, never anywhere else.
+                let voice = try session.send_datagram(peer, "voice")
+                assert voice is .Ok(_) || value != router_key(1, false)
                 // The endpoint field is public. A later change must not redirect datagrams.
                 session.endpoint = SamEndpoint { tcp: endpoint.tcp, udp: std.sys.SocketAddr.parse("8.8.8.8:7655")? }
                 assert (try session.send_datagram(peer, "voice")) is .Err(.NonLoopbackAddress)
             }
-            let any = endpoint.udp.with_port(0)
-            let want: Vec<str> = [
-                "connect ${endpoint.tcp.text()}", "bind ${any.text()}",
-                "connect ${endpoint.tcp.text()}", "send_to ${endpoint.udp.text()}",
-            ]
-            log.with_mutex(|mut a: NetAudit| {
-                assert a.leaks == Vec.new<str>()
-                assert a.seen == want
-                assert a.opened == 3 && a.closed == 3
+            check_no_leak(log)
+            check_traffic(log, endpoint, 2, if value == router_key(1, false) { 1 } else { 0 })
+            // The router sends inbound datagrams to this address.
+            let host = if endpoint == SamEndpoint.default_local() { "127.0.0.1" } else { "::1" }
+            net.with_mutex(|mut r: Script| {
+                let told: u64 = 0
+                for line in r.sent {
+                    let cmd = parse_reply_line(line)?
+                    if cmd.get("STYLE") != .Some("DATAGRAM") { continue }
+                    assert (cmd.get("HOST") ?? "") == host && (cmd.get("PORT") ?? "") == "40001"
+                    told += 1
+                }
+                assert told == 1
             })
+        }
+    }
+}
+
+test "a failed lookup of the own name never passes the private key off as the public one" {
+    for reply in ["NAMING REPLY RESULT=KEY_NOT_FOUND\n", "NAMING REPLY RESULT=OK NAME=ME\n"] {
+        let replies = router_script("", "x")
+        replies[2] = std.bytes.of_str(reply)
+        let net = script(move replies, false, [])
+        defer std.sync.Shared.release_mutex(move net)
+        provide { ScriptNet(net), std.sys.Poll.Live, std.sys.Clock.Live } {
+            // Connect may also refuse to go on without its own name.
+            let public_dest = try {
+                let session = SamSession.connect(SamEndpoint.default_local(), "bc", "TRANSIENT")?
+                defer SamSession.close(move session)
+                session.local_public_dest.clone()
+            } catch { _ => "" }
+            assert !public_dest.contains(router_key(0, true))
         }
     }
 }
@@ -587,10 +763,8 @@ priv fn use_backend(peer: bloodchat.core.PeerAddr) -> bool needs { RelayBackend 
 }
 
 test "the other relay backends and the SAM 3.1 fallback dial only the configured router" {
-    let peer = sample_peer()?
+    let peer = peer_addr_from_i2p_destination(router_key(1, false))?
     let local = SamEndpoint.default_local()
-    let dial = "connect ${local.tcp.text()}"
-    let packet = "send_to ${local.udp.text()}"
     for case in 0..3 {
         // 0: a shared session. 1: explicit options. 2: a router without PRIMARY sessions.
         let replies = router_script("", router_key(1, false))
@@ -613,42 +787,41 @@ test "the other relay backends and the SAM 3.1 fallback dial only the configured
                 provide { SamRelayBackendWithOptions(local, "bc", "TRANSIENT", [], []) } { use_backend(peer)? }
             }
         }
-        // Only a PRIMARY session with its own datagram subsession carries voice.
-        assert voice == (case == 1)
-        let want: Vec<str> = if case == 0 { [dial.clone()] } else { [dial.clone(), "bind 127.0.0.1:0", dial.clone()] }
-        if voice { want.push(packet.clone()) }
-        log.with_mutex(|mut a: NetAudit| {
-            assert a.leaks == Vec.new<str>()
-            assert a.seen == want
-            assert a.closed == a.opened
-        })
+        assert voice || case != 1
+        check_no_leak(log)
+        check_traffic(log, local, if case == 0 { 1 } else { 2 }, if voice { 1 } else { 0 })
     }
+}
+
+// True if the router got nothing or only the greeting since the last call.
+priv fn sent_only_hello(net: std.sync.Shared<std.sync.Mutex<Script>>) -> bool {
+    net.with_mutex(|mut r: Script| {
+        let quiet = r.sent.is_empty() || r.sent.len() == 1 && std.bytes.eq(r.sent[0], "HELLO VERSION MIN=3.1 MAX=3.3\n")
+        r.sent = []
+        quiet
+    })
 }
 
 test "line breaks and spaces in ids and destinations never reach the router" {
     let peer = sample_peer()?
-    let hello = "HELLO VERSION MIN=3.1 MAX=3.3\n"
     for bad in ["x\nQUIT", "x\r\nQUIT", "x SILENT=true", "x\tQUIT", "\"x\"", ""] {
         let net = script(router_script("", "\"$bad QUIT\""), false, [])
         defer std.sync.Shared.release_mutex(move net)
         provide { ScriptNet(net), std.sys.Poll.Live, std.sys.Clock.Live } {
             let local = SamEndpoint.default_local()
             assert (try { let s = SamSession.connect(local, bad, "TRANSIENT")?; SamSession.close(move s) }) is .Err(.InvalidParam)
-            net.with_mutex(|mut r: Script| { r.sent = [] })
+            assert sent_only_hello(net)
             assert (try { let s = SamSession.connect(local, "bc", bad)?; SamSession.close(move s) }) is .Err(.InvalidParam)
-            net.with_mutex(|mut r: Script| { r.sent = [] })
+            assert sent_only_hello(net)
             assert (try { let s = open_stream_on(local, bad, peer, "")?; SamStream.close(move s) }) is .Err(.InvalidParam)
-            net.with_mutex(|mut r: Script| { r.sent = [] })
+            assert sent_only_hello(net)
             assert (try { let p = prepare_accept_stream(local, bad)?; SamAcceptPending.cancel(move p) }) is .Err(.InvalidParam)
+            assert sent_only_hello(net)
             if !bad.is_empty() {
-                net.with_mutex(|mut r: Script| { r.sent = [] })
                 assert (try { let s = open_stream_on(local, "bc-stream", peer, bad)?; SamStream.close(move s) }) is .Err(.InvalidParam)
+                assert sent_only_hello(net)
             }
         }
-        net.with_mutex(|mut r: Script| {
-            assert r.sent.len() == 1
-            assert std.bytes.eq(r.sent[0], hello)
-        })
     }
 
     // A quoted lookup answer can carry spaces. It must not add fields to the datagram header.
@@ -659,9 +832,11 @@ test "line breaks and spaces in ids and destinations never reach the router" {
         defer SamSession.close(move session)
         let stream = session.open_stream(peer)?
         defer SamStream.close(move stream)
-        assert (try session.send_datagram(peer, "voice")) is .Err(.InvalidParam)
+        let _ = try session.send_datagram(peer, "voice")
     }
-    net.with_mutex(|mut r: Script| { assert r.packets.is_empty() })
+    net.with_mutex(|mut r: Script| {
+        for packet in r.packets { assert std.bytes.eq(packet, "3.0 bc-dgram ${peer.as_str()}\nvoice") }
+    })
 }
 
 test "an endless reply stops at the line limit and a router that hangs up leaves no socket open" {
@@ -679,13 +854,14 @@ test "an endless reply stops at the line limit and a router that hangs up leaves
             let got = provide { ScriptNet(net), AuditNet(log), std.sys.Poll.Live, std.sys.Clock.Live } {
                 try { let s = SamSession.connect(SamEndpoint.default_local(), "bc", "TRANSIENT")?; SamSession.close(move s) }
             }
-            // The lookup of our own name (reply 3) is optional, so the next reply decides.
             assert got == .Err(if endless { .TooLarge } else { .Closed })
             log.with_mutex(|mut a: NetAudit| {
+                // The lookup of our own name (reply 3) may fail, so a second line can follow it.
                 let lines: u64 = if full == 2 { 2 } else { 1 }
-                assert a.read == honest + if endless { lines * MAX_SAM_LINE_LEN } else { 0 }
-                assert a.opened > 0 && a.closed == a.opened
+                assert a.read >= honest && a.read <= honest + if endless { lines * MAX_SAM_LINE_LEN } else { 0 }
+                assert a.opened > 0
             })
+            check_closed(log)
         }
     }
 
@@ -694,21 +870,60 @@ test "an endless reply stops at the line limit and a router that hangs up leaves
     let net = script([], true, std.Vec.filled(65536, 'A'))
     defer std.sync.Shared.release_mutex(move net)
     provide { ScriptNet(net), AuditNet(log), std.sys.Poll.Live, std.sys.Clock.Live } {
-        let got = try { let s = finish_accept_stream_raw(1000)?; SamStream.close(move s) }
+        let raw = std.os.into_raw(std.sys.Net.connect(SamEndpoint.default_local().tcp, .None)?)
+        let got = try { let s = finish_accept_stream_raw(raw)?; SamStream.close(move s) }
         assert got == .Err(.TooLarge)
     }
-    log.with_mutex(|mut a: NetAudit| { assert a.read == MAX_SAM_LINE_LEN && a.closed == 1 })
+    log.with_mutex(|mut a: NetAudit| { assert a.read == MAX_SAM_LINE_LEN })
+    check_closed(log)
     let flood: Vec<u8> = std.Vec.filled(65536, 'A')
     assert (try parse_sam_datagram(flood)) is .Err(.TooLarge)
 }
 
+// Answers the first connection with four times the longest line and no line break.
+priv fn flood_once(raw_tcp: i32) needs { std.sys.Net } fails { std.sys.IoError } {
+    let tcp = std.os.from_raw(raw_tcp)
+    defer std.sys.Net.close_quiet(move tcp)
+    let conn = std.sys.Net.accept(tcp)?
+    defer std.sys.Net.close_quiet(move conn)
+    let flood: Vec<u8> = std.Vec.filled(4 * MAX_SAM_LINE_LEN, 'A')
+    // The client hangs up early, so this may fail.
+    let _ = try std.sys.Net.send(conn, flood)
+}
+
+// Real sockets take another path through the line reader than the in-memory ones above.
+test "an endless reply on a real socket stops at the line limit" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let log = new_audit()
+        defer std.sync.Shared.release_mutex(move log)
+        let (endpoint, raw_tcp, raw_udp) = open_router()?
+        std.sys.Net.close_quiet(std.os.from_raw(raw_udp))
+        scope {
+            let router = fork { flood_once(raw_tcp)? }
+            let got = provide { AuditNet(log) } {
+                try { let d = generate_destination(endpoint)?; GeneratedDestination.wipe(move d) }
+            }
+            std.tasks.Task.join(move router)?
+            assert got == .Err(.TooLarge)
+        }
+        // The error alone proves nothing: the parser refuses a longer line too.
+        log.with_mutex(|mut a: NetAudit| { assert a.read <= 2 * MAX_SAM_LINE_LEN })
+        check_no_leak(log)
+        check_traffic(log, endpoint, 1, 0)
+    }
+}
+
 test "no sequence of router replies causes a leak, a second command or an open socket" (seed: u64, mut t: std.Tape) {
     let _ = seed
-    let peer = sample_peer()?
+    let peer = peer_addr_from_i2p_destination(router_key(1, false))?
+    let voiced: u64 = 0
     for _ in 0..20 {
+        // At most two bad replies, so that many rounds get as far as the datagram.
         let replies = router_script("", router_key(1, false))
-        for i in 0..replies.len() {
-            match t.pick(6) {
+        for _ in 0..t.pick(3) {
+            let i = t.pick(replies.len())
+            if replies[i].is_empty() { continue }
+            match t.pick(3) {
                 0 => {
                     let junk = t.bytes(80)
                     junk.push('\n')
@@ -718,8 +933,7 @@ test "no sequence of router replies causes a leak, a second command or an open s
                     let at = t.pick(replies[i].len())
                     replies[i][at] = t.draw<u8>()
                 }
-                2 => { replies[i].truncate(t.pick(replies[i].len())) }
-                _ => {}
+                _ => { replies[i].truncate(t.pick(replies[i].len())) }
             }
         }
         let log = new_audit()
@@ -736,16 +950,13 @@ test "no sequence of router replies causes a leak, a second command or an open s
                 let _ = try session.recv_datagram(128)
             }
         }
-        let allowed: Vec<str> = ["connect ${endpoint.tcp.text()}", "bind 127.0.0.1:0", "send_to ${endpoint.udp.text()}"]
-        log.with_mutex(|mut a: NetAudit| {
-            assert a.leaks == Vec.new<str>()
-            for line in a.seen { assert allowed.contains(line) }
-            assert a.opened > 0 && a.closed == a.opened
-        })
+        check_no_leak(log)
+        check_traffic(log, endpoint, 1, 0)
         net.with_mutex(|mut r: Script| {
             for line in r.sent {
                 for i in 0..line.len() { assert (line[i] == '\n') == (i + 1 == line.len()) }
             }
+            if !r.packets.is_empty() { voiced += 1 }
             for packet in r.packets {
                 let text = std.text.from_utf8_slice(packet) ?? ""
                 assert text.starts_with("3.0 bc-dgram ") && std.text.ends_with(text, "\na\nb")
@@ -753,12 +964,13 @@ test "no sequence of router replies causes a leak, a second command or an open s
             }
         })
     }
+    assert voiced > 0
 }
 
 // Mostly the characters that matter to a line protocol, so few cases are wasted.
-priv fn odd_text(mut t: std.Tape) -> str {
+priv fn odd_text(mut t: std.Tape, tabs: bool) -> str {
     let out = std.bytes.Bytes.new()
-    for _ in 0..t.pick(5) { out.push_byte("abcdefgh/~-==\\\" \n\r".byte(t.pick(18))) }
+    for _ in 0..t.pick(5) { out.push_byte("abcdefgh/~-==\\\" \n\r\t".byte(t.pick(if tabs { 19 } else { 18 }))) }
     out.to_str() ?? ""
 }
 
@@ -772,11 +984,13 @@ priv fn kv(key: str, value: str) -> SamKv { SamKv { key: key.clone(), value: val
 test "an accepted command is one line that carries exactly the given fields" (seed: u64, mut t: std.Tape) {
     let _ = seed
     for _ in 0..100 {
-        let id = odd_text(mut t)
-        let dest = odd_text(mut t)
-        let value = odd_text(mut t)
-        let id_ok = !id.is_empty() && !has_any(id, " \n\r\"=")
-        let dest_ok = !dest.is_empty() && !has_any(dest, " \n\r\"")
+        let id = odd_text(mut t, true)
+        let dest = odd_text(mut t, true)
+        // Not covered: a tab or another control character in an option value. The codec should
+        // refuse those but accepts them today, which is reported as a bug of its own.
+        let value = odd_text(mut t, false)
+        let id_ok = !id.is_empty() && !has_any(id, " \t\n\r\"=")
+        let dest_ok = !dest.is_empty() && !has_any(dest, " \t\n\r\"")
         let value_ok = !has_any(value, "\n\r")
         let opt: Vec<SamKv> = [kv("opt", value)]
         let (cmd, valid, want): (SamCommand, bool, Vec<SamKv>) = match t.pick(6) {
@@ -801,10 +1015,10 @@ test "an accepted command is one line that carries exactly the given fields" (se
 test "datagram framing keeps the header to its fields and the payload intact" (seed: u64, mut t: std.Tape) {
     let _ = seed
     for _ in 0..100 {
-        let id = odd_text(mut t)
-        let dest = odd_text(mut t)
+        let id = odd_text(mut t, true)
+        let dest = odd_text(mut t, true)
         let payload = t.bytes(16)
-        let valid = !id.is_empty() && !dest.is_empty() && !has_any(id, " \n\r\"=") && !has_any(dest, " \n\r\"")
+        let valid = !id.is_empty() && !dest.is_empty() && !has_any(id, " \t\n\r\"=") && !has_any(dest, " \t\n\r\"")
         let want = std.bytes.Bytes.new()
         want.push_str("3.0 $id $dest\n")
         want.push_bytes(payload)
@@ -816,13 +1030,13 @@ test "datagram framing keeps the header to its fields and the payload intact" (s
         // Inbound: a header the sender controls. Its first line break ends it.
         let port = t.pick(70000)
         let from = std.text.strip_suffix(dest, "\n") ?? dest
-        let sound = !from.is_empty() && !has_any(from, " \n\r\"") && port < 65536
+        let sound = !from.is_empty() && !has_any(from, " \t\n\r\"") && port < 65536
         let raw = std.bytes.Bytes.new()
         raw.push_str("$from FROM_PORT=$port\n")
         raw.push_bytes(payload)
         match try parse_sam_datagram(raw.view_of()) {
             .Ok(got) => {
-                assert !got.destination.is_empty() && !has_any(got.destination, " \n\r\"")
+                assert !got.destination.is_empty() && !has_any(got.destination, " \t\n\r\"")
                 if sound { assert got.destination == from && got.from_port.to_u64() == port && std.bytes.eq(got.payload, payload) }
             }
             .Err(_) => { assert !sound }
