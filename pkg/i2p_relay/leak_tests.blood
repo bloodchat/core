@@ -930,6 +930,11 @@ priv fn flood_once(raw_tcp: i32) needs { std.sys.Net } fails { std.sys.IoError }
     defer std.sys.Net.close_quiet(move tcp)
     let conn = std.sys.Net.accept(tcp)?
     defer std.sys.Net.close_quiet(move conn)
+    // On Windows, closing with an unread greeting resets the connection before the client has the reply.
+    let greeting = std.bytes.Bytes.new()
+    while !std.text.ends_with(greeting.to_str() ?? "", "\n") {
+        if std.sys.Net.recv_upto(conn, mut greeting, 1)? == 0 { return }
+    }
     let flood: Vec<u8> = std.Vec.filled(4 * MAX_SAM_LINE_LEN, 'A')
     // The client hangs up early, so this may fail.
     let _ = try std.sys.Net.send(conn, flood)
