@@ -238,8 +238,10 @@ priv fn naming_lookup_until(fd: std.os.Fd, name: str, deadline: u64) -> str need
 
 /// What `SamRelayBackendForSession` uses of a session, in a form that tasks can share. The session
 /// still owns and closes the two sockets. Its lock is held during each name lookup, because
-/// replies on the control socket don't say which lookup they answer.
+/// replies on the control socket don't say which lookup they answer. `SamSession.close` sets
+/// `closed`, so a later send can't reach another socket that got the same number.
 pub struct SamLink {
+    priv closed: bool,
     priv control: i32,
     priv udp: i32,
     priv endpoint: SamEndpoint,
@@ -413,6 +415,7 @@ priv fn connect_within(
     }
 
     let link = std.sync.Shared.new_mutex(SamLink {
+        closed: false,
         control: control_fd.borrow().raw_fd(),
         udp: udp_fd.borrow().raw_fd(),
         endpoint,
@@ -656,6 +659,7 @@ pub fn SamSession.close(move session: SamSession) needs { std.sys.Net } {
         has_datagram_subsession: _,
     } = session
     local_private_dest.zeroize()
+    link.with_mutex(|mut l: SamLink| { l.closed = true })
     std.sync.Shared.release_mutex(move link)
     std.sys.Net.close_quiet(move control_fd)
     std.sys.Net.close_quiet(move udp_fd)
@@ -690,6 +694,7 @@ priv fn link_route(link: std.sync.Shared<std.sync.Mutex<SamLink>>) -> LinkRoute 
 }
 
 priv fn send_link_datagram(l: SamLink, peer: bloodchat.core.PeerAddr, data: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { SamError } {
+    if l.closed { fail .Closed }
     if !l.has_datagram_subsession { fail .DatagramsUnavailable }
     let control = std.os.from_raw(l.control)
     let udp = std.os.from_raw(l.udp)

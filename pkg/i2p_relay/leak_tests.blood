@@ -855,6 +855,24 @@ test "the other relay backends and the SAM 3.1 fallback dial only the configured
     }
 }
 
+test "a shared session that was closed sends no more datagrams" {
+    let peer = peer_addr_from_i2p_destination(router_key(1, false))?
+    let net = script(router_script("", router_key(1, false)), false, [])
+    defer std.sync.Shared.release_mutex(move net)
+    provide { ScriptNet(net), std.sys.Poll.Live, std.sys.Clock.Live } {
+        let session = SamSession.connect(SamEndpoint.default_local(), "bc", "TRANSIENT")?
+        // The compiler refuses to close a session that a layer still borrows, but not with a second handle.
+        let link = session.link.share()
+        defer std.sync.Shared.release_mutex(move link)
+        SamSession.close(move session)
+        net.with_mutex(|mut r: Script| { r.sent = [] })
+        provide { SamRelayBackendForSession(link, []) } {
+            assert (try RelayBackend.send_datagram(peer, "voice")) is .Err(.Closed)
+        }
+        assert sent_only_hello(net)
+    }
+}
+
 // True if the router got nothing or only the greeting since the last call.
 priv fn sent_only_hello(net: std.sync.Shared<std.sync.Mutex<Script>>) -> bool {
     net.with_mutex(|mut r: Script| {
