@@ -636,24 +636,26 @@ pub service RelayBackend {
     fn send_datagram(peer: bloodchat.core.PeerAddr, data: [u8]) fails { bloodchat.core.TransportError };
 }
 
-priv fn validate_endpoint_loopback(endpoint: SamEndpoint) fails { SamError } {
-    validate_loopback(endpoint.tcp)?
-    validate_loopback(endpoint.udp)?
+priv fn validate_session_loopback(session: SamSession) fails { SamError } {
+    validate_loopback(session.endpoint.tcp)?
+    validate_loopback(session.endpoint.udp)?
 }
 
-/// Live `RelayBackend` layer using an already-connected `SamSession`'s `stream_sub_id`,
+/// Live `RelayBackend` layer using an already-connected `SamSession`,
 /// allowing a peer to share one persistent SAM session across inbound `STREAM ACCEPT`
 /// and outbound `ComposedTransport` traffic without reopening duplicate destinations.
+/// The caller keeps the session and closes it after this layer. Datagrams look their peer up on the
+/// session's control socket, so don't call `naming_lookup` from another task at the same time.
 pub layer SamRelayBackendForSession(
-    endpoint: SamEndpoint,
-    stream_sub_id: str,
+    session: view SamSession,
     known_dests: Vec<SamKv>,
 ): RelayBackend needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { SamError } {
-    let _checked: () = validate_endpoint_loopback(endpoint)?;
+    let _checked: () = validate_session_loopback(session)?;
     let state: std.sync.Shared<std.sync.Mutex<SamRelayPool>> = std.sync.Shared.new_mutex(SamRelayPool {
         next_stream_id: 1,
         streams: Map.new<u64, i32>(),
     });
+    defer close_pool(state);
 
     fn open_stream(peer: bloodchat.core.PeerAddr) -> bloodchat.core.StreamId fails { bloodchat.core.TransportError } {
         let addr = peer.as_str()
@@ -664,7 +666,7 @@ pub layer SamRelayBackendForSession(
                 break
             }
         }
-        let stream = open_stream_on(endpoint, stream_sub_id, peer, dest_override) catch { e => fail sam_error_to_transport(e) }
+        let stream = session.open_stream_dest(peer, dest_override) catch { e => fail sam_error_to_transport(e) }
         let SamStream { fd, peer: _ } = stream
         let raw_fd = std.os.into_raw(move fd)
         let id = state.with_mutex(|mut pool: SamRelayPool| {
@@ -714,8 +716,8 @@ pub layer SamRelayBackendForSession(
         }
     }
 
-    fn send_datagram(_peer: bloodchat.core.PeerAddr, _data: [u8]) fails { bloodchat.core.TransportError } {
-        fail .Unreachable
+    fn send_datagram(peer: bloodchat.core.PeerAddr, data: [u8]) fails { bloodchat.core.TransportError } {
+        session.send_datagram(peer, data) catch { e => fail sam_error_to_transport(e) }
     }
 }
 
@@ -734,6 +736,7 @@ pub layer SamRelayBackendWithOptions(
         streams: Map.new<u64, i32>(),
     });
     defer SamSession.close(move session);
+    defer close_pool(state);
 
     fn open_stream(peer: bloodchat.core.PeerAddr) -> bloodchat.core.StreamId fails { bloodchat.core.TransportError } {
         let addr = peer.as_str()
@@ -812,6 +815,7 @@ pub layer SamRelayBackend(
         streams: Map.new<u64, i32>(),
     });
     defer SamSession.close(move session);
+    defer close_pool(state);
 
     fn open_stream(peer: bloodchat.core.PeerAddr) -> bloodchat.core.StreamId fails { bloodchat.core.TransportError } {
         let stream = session.open_stream(peer) catch { e => fail sam_error_to_transport(e) }
@@ -872,6 +876,13 @@ pub layer SamRelayBackend(
 priv struct SamRelayPool {
     next_stream_id: u64,
     streams: Map<u64, i32>,
+}
+
+// Closes the streams still open when a backend goes out of scope. `close_stream` removes
+// its stream from the pool, so none is closed twice.
+priv fn close_pool(state: std.sync.Shared<std.sync.Mutex<SamRelayPool>>) needs { std.sys.Net } {
+    let left = state.with_mutex(|mut pool: SamRelayPool| { std.mem.replace(mut pool.streams, Map.new<u64, i32>()) })
+    for raw in left.values_view() { std.sys.Net.close_quiet(std.os.from_raw(raw)) }
 }
 
 @derive(Copy)
