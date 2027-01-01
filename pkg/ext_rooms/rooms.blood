@@ -27,6 +27,11 @@ pub enum RoomError {
     ReplayDetected,
     TooLarge,
     CryptoFailed,
+    InviteUsed,
+    NotCreator,
+    AlreadyMember,
+    RoomFull,
+    MissingKeys,
 }
 
 // ---------------------------------------------------------------------------
@@ -530,6 +535,8 @@ pub linear struct GroupCipher {
     pub active_members: Vec<[u8; 32]>,
     pub revoked_members: Vec<[u8; 32]>,
     priv seen_event_ids: Map<str, bool>,
+    /// Set by `create_room` and `join_room`; only this key may change the epoch.
+    priv creator_pub: Option<[u8; 32]>,
 }
 
 priv fn contains_member(list: Vec<[u8; 32]>, member: [u8; 32]) -> bool {
@@ -565,6 +572,7 @@ pub fn GroupCipher.init(
         active_members: active_members.clone(),
         revoked_members: [],
         seen_event_ids: Map.new<str, bool>(),
+        creator_pub: .None,
     }
 }
 
@@ -576,6 +584,7 @@ pub fn GroupCipher.is_active(cipher: GroupCipher, member: [u8; 32]) -> bool {
     contains_member(cipher.active_members, member) && !contains_member(cipher.revoked_members, member)
 }
 
+/// Only for ciphers made with `init`; those of `create_room` and `join_room` are refused.
 /// Rotates to a new epoch when `joined_member` joins (or rejoins after a previous revocation).
 /// Every join starts a fresh epoch with a new secret so the joining member cannot read prior
 /// epochs, while allowing a previously revoked member to return via a new creator invite.
@@ -584,6 +593,12 @@ pub fn GroupCipher.rotate_on_join(
     joined_member: [u8; 32],
     mut new_epoch_secret: [u8; 32],
 ) -> GroupCipher needs { bloodchat.crypto.Crypto } fails { RoomError } {
+    // Rooms with a known creator change epochs through admit, revoke and install_keys.
+    if cipher.creator_pub is .Some(_) {
+        GroupCipher.wipe(move cipher)
+        for k in 0..32 { new_epoch_secret[k] = 0u8 }
+        fail .NotCreator
+    }
     let GroupCipher {
         room_id,
         local_pub,
@@ -595,6 +610,7 @@ pub fn GroupCipher.rotate_on_join(
         active_members,
         revoked_members,
         seen_event_ids,
+        creator_pub,
     } = cipher
 
     let next_archived: Vec<ArchivedEpoch> = []
@@ -655,6 +671,7 @@ pub fn GroupCipher.rotate_on_join(
         active_members: next_active,
         revoked_members: next_revoked,
         seen_event_ids,
+        creator_pub,
     }
 }
 
@@ -773,6 +790,7 @@ pub fn GroupCipher.open_event_in_dag(
     cipher.open_verified_event(ev, allow_revoked)?
 }
 
+/// Only for ciphers made with `init`; those of `create_room` and `join_room` are refused.
 /// Immediately rotates the room's Sender Keys epoch upon revoking `revoked_member`:
 /// increments `epoch`, removes `revoked_member` from `active_members`, archives the previous
 /// epoch secret + member list (bounded to `MAX_ARCHIVED_EPOCHS`), generates a fresh `local_salt`,
@@ -782,6 +800,12 @@ pub fn GroupCipher.rotate_on_revoke(
     revoked_member: [u8; 32],
     mut new_epoch_secret: [u8; 32],
 ) -> GroupCipher needs { bloodchat.crypto.Crypto } fails { RoomError } {
+    // Rooms with a known creator change epochs through admit, revoke and install_keys.
+    if cipher.creator_pub is .Some(_) {
+        GroupCipher.wipe(move cipher)
+        for k in 0..32 { new_epoch_secret[k] = 0u8 }
+        fail .NotCreator
+    }
     let GroupCipher {
         room_id,
         local_pub,
@@ -793,6 +817,7 @@ pub fn GroupCipher.rotate_on_revoke(
         active_members,
         revoked_members,
         seen_event_ids,
+        creator_pub,
     } = cipher
 
     let next_archived: Vec<ArchivedEpoch> = []
@@ -853,6 +878,7 @@ pub fn GroupCipher.rotate_on_revoke(
         active_members: next_active,
         revoked_members: next_revoked,
         seen_event_ids,
+        creator_pub,
     }
 }
 
@@ -869,6 +895,7 @@ pub fn GroupCipher.wipe(move cipher: GroupCipher) {
         active_members: _,
         revoked_members: _,
         seen_event_ids: _,
+        creator_pub: _,
     } = cipher
     epoch_secret.zeroize()
     for i in 0..archived_epochs.len() {

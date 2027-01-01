@@ -1,0 +1,706 @@
+namespace bloodchat.ext_rooms;
+
+// Room key delivery: join messages and epoch keys.
+//
+// Everything here is bytes in and bytes out. The app sends the join request,
+// room keys and key request only inside an authenticated 1:1 session, and passes
+// in the identity that session proved. The join hello is the exception: it comes
+// before that session, so nothing in it is trusted.
+
+pub const MAX_ROOM_MEMBERS: u64 = 256;
+pub const MAX_USED_INVITES: u64 = 1024;
+/// The current epoch and every archived one.
+pub const MAX_KEY_EPOCHS: u64 = MAX_ARCHIVED_EPOCHS + 1;
+
+priv const KEY_MESSAGE_VERSION: u8 = 1;
+priv const KIND_JOIN_HELLO: u8 = 1;
+priv const KIND_JOIN_REQUEST: u8 = 2;
+priv const KIND_ROOM_KEYS: u8 = 3;
+priv const KIND_KEY_REQUEST: u8 = 4;
+priv const KIND_KEY_ANSWER: u8 = 5;
+
+priv const PEER_ADDR_LEN: u64 = 60;
+/// Creator address, creator key, epoch, expiry, nonce and signature.
+priv const INVITE_TAIL_LEN: u64 = PEER_ADDR_LEN + 32 + 4 + 8 + 16 + 64;
+/// Ed25519 key, X25519 key, ML-KEM flag and key, and relay address.
+priv const IDENTITY_LEN: u64 = 32 + 32 + 1 + 1184 + PEER_ADDR_LEN;
+priv const EPOCH_HEAD_LEN: u64 = 4 + 32 + 2;
+priv const USED_INVITE_LEN: u64 = 24;
+
+/// Identifies who to expect in the 1:1 handshake. Unauthenticated: it admits nobody.
+pub struct JoinHello {
+    pub invite: RoomInvite,
+    pub joiner: bloodchat.ext_identity.PublicIdentity,
+}
+
+/// One room key message and the members it is for. `message` holds epoch secrets
+/// in the clear, so send it only inside each recipient's 1:1 session. Recipients
+/// must wipe the decrypted message after use.
+pub linear struct KeyDelivery {
+    pub message: Vec<u8>,
+    pub recipients: Vec<[u8; 32]>,
+}
+
+pub fn KeyDelivery.wipe(move delivery: KeyDelivery) {
+    let KeyDelivery { message, recipients: _ } = delivery
+    message.zeroize()
+}
+
+// ---------------------------------------------------------------------------
+// Used invites
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct UsedInvite {
+    nonce: [u8; 16],
+    expires_at_ns: u64,
+}
+
+/// Which invites to one room no longer work: those already accepted, and all made
+/// before the last removal. It holds no secrets. The app must save it after every
+/// `admit` and `revoke`, before sending keys, and restore it on start. Otherwise
+/// those invites work again.
+///
+/// Restore it only together with the room it belongs to. A new room with the same id
+/// starts again at epoch 1, so with the old list every invite fails with
+/// `InviteExpired` until the epoch reaches that of the last removal.
+pub struct UsedInvites {
+    priv room_id: str,
+    /// Invites made in an earlier epoch are refused.
+    priv oldest_epoch: u32,
+    priv entries: Vec<UsedInvite>,
+}
+
+pub fn UsedInvites.new(room_id: str) -> UsedInvites {
+    UsedInvites { room_id: room_id.clone(), oldest_epoch: 0, entries: [] }
+}
+
+pub fn UsedInvites.contains(used: UsedInvites, nonce: [u8; 16]) -> bool {
+    for entry in used.entries {
+        if std.bytes.eq(entry.nonce, nonce) { return true }
+    }
+    false
+}
+
+/// Expired entries are dropped only when the list is full, so a clock that jumps
+/// back for a moment doesn't revive an invite.
+priv fn UsedInvites.has_space(used: UsedInvites, now_ns: u64) -> bool {
+    if used.entries.len() < MAX_USED_INVITES { return true }
+    for entry in used.entries {
+        if now_ns > entry.expires_at_ns { return true }
+    }
+    false
+}
+
+priv fn UsedInvites.add(mut used: UsedInvites, nonce: [u8; 16], expires_at_ns: u64, now_ns: u64) {
+    if used.entries.len() >= MAX_USED_INVITES {
+        let kept: Vec<UsedInvite> = []
+        for entry in used.entries {
+            if now_ns <= entry.expires_at_ns { kept.push(entry) }
+        }
+        used.entries = kept
+    }
+    used.entries.push(UsedInvite { nonce, expires_at_ns })
+}
+
+pub fn UsedInvites.encode(used: UsedInvites) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(KEY_MESSAGE_VERSION)
+    out.push_byte(used.room_id.len().to_u8())
+    out.push_str(used.room_id)
+    push_u32_be(mut out, used.oldest_epoch)
+    for entry in used.entries {
+        out.push_bytes(entry.nonce)
+        push_u64_be(mut out, entry.expires_at_ns)
+    }
+    out.into_vec()
+}
+
+pub fn UsedInvites.decode(raw: [u8]) -> UsedInvites fails { RoomError } {
+    if raw.len < 2 || raw[0] != KEY_MESSAGE_VERSION { fail .InvalidPayload }
+    let room_id = read_room_id(raw, 1)?
+    let pos = 2 + room_id.len()
+    let oldest_epoch = read_u32_be(raw, pos)?
+    pos += 4
+    let body = raw.len - pos
+    if body % USED_INVITE_LEN != 0 || body / USED_INVITE_LEN > MAX_USED_INVITES { fail .InvalidPayload }
+    let entries: Vec<UsedInvite> = []
+    while pos < raw.len {
+        entries.push(UsedInvite { nonce: read_arr16(raw, pos)?, expires_at_ns: read_u64_be(raw, pos + 16)? })
+        pos += USED_INVITE_LEN
+    }
+    UsedInvites { room_id, oldest_epoch, entries }
+}
+
+// ---------------------------------------------------------------------------
+// Encoding helpers
+// ---------------------------------------------------------------------------
+
+priv fn read_arr16(data: [u8], pos: u64) -> [u8; 16] fails { RoomError } {
+    if pos + 16 > data.len { fail .InvalidPayload }
+    let out = [0u8; 16]
+    for i in 0..16 { out[i] = data[pos + i] }
+    out
+}
+
+/// Marker, version, kind and room id: the start of every message.
+priv fn head_len(room_id: str) -> u64 { 7 + room_id.len() }
+
+priv fn push_head(mut out: std.bytes.Bytes, kind: u8, room_id: str) {
+    out.push_str("BCRK")
+    out.push_byte(KEY_MESSAGE_VERSION)
+    out.push_byte(kind)
+    out.push_byte(room_id.len().to_u8())
+    out.push_str(room_id)
+}
+
+/// Checks the start of a message and returns its room id.
+priv fn read_head(raw: [u8], kind: u8) -> str fails { RoomError } {
+    if raw.len < 7 || !std.bytes.eq(raw[0..4], "BCRK") { fail .InvalidPayload }
+    if raw[4] != KEY_MESSAGE_VERSION || raw[5] != kind { fail .InvalidPayload }
+    read_room_id(raw, 6)?
+}
+
+/// Reads a room id with its length byte at `pos`.
+priv fn read_room_id(raw: [u8], pos: u64) -> str fails { RoomError } {
+    if pos >= raw.len { fail .InvalidPayload }
+    let at = pos + 1
+    let size = raw[pos].to_u64()
+    if size == 0 || size > MAX_ROOM_ID_LEN || at + size > raw.len { fail .InvalidPayload }
+    let room_id = std.text.from_utf8_slice(raw[at..at + size]) catch {
+        std.Malformed { .. } => fail .InvalidPayload
+    }
+    if !is_valid_room_id(room_id) { fail .InvalidPayload }
+    room_id
+}
+
+priv fn read_addr(raw: [u8], pos: u64) -> bloodchat.core.PeerAddr fails { RoomError } {
+    if pos + PEER_ADDR_LEN > raw.len { fail .InvalidPayload }
+    let text = std.text.from_utf8_slice(raw[pos..pos + PEER_ADDR_LEN]) catch {
+        std.Malformed { .. } => fail .InvalidPayload
+    }
+    bloodchat.core.PeerAddr.parse(text) catch {
+        bloodchat.core.InvalidPeer {} => fail .InvalidPayload
+    }
+}
+
+priv fn push_invite(mut out: std.bytes.Bytes, invite: RoomInvite) {
+    out.push_str(invite.inviter_peer.as_str())
+    out.push_bytes(invite.inviter_pub)
+    push_u32_be(mut out, invite.epoch)
+    push_u64_be(mut out, invite.expires_at_ns)
+    out.push_bytes(invite.nonce)
+    out.push_bytes(invite.signature)
+}
+
+priv fn read_invite(raw: [u8], room_id: str, pos: u64) -> RoomInvite fails { RoomError } {
+    let at = pos + PEER_ADDR_LEN
+    RoomInvite {
+        room_id: room_id.clone(),
+        inviter_peer: read_addr(raw, pos)?,
+        inviter_pub: read_arr32(raw, at)?,
+        epoch: read_u32_be(raw, at + 32)?,
+        expires_at_ns: read_u64_be(raw, at + 36)?,
+        nonce: read_arr16(raw, at + 44)?,
+        signature: read_arr64(raw, at + 60)?,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Messages from joiners and members
+// ---------------------------------------------------------------------------
+
+/// Encodes the first message to the creator. It contains the unused invite and
+/// isn't encrypted here, so send it only over I2P, to `invite.inviter_peer`.
+pub fn encode_join_hello(
+    invite: RoomInvite,
+    joiner: bloodchat.ext_identity.PublicIdentity,
+) -> Vec<u8> fails { RoomError } {
+    if !is_valid_room_id(invite.room_id) { fail .InvalidInvite }
+    let .Some(addr) = joiner.relay_addr else { fail .InvalidPayload }
+    let out = std.bytes.Bytes.new()
+    push_head(mut out, KIND_JOIN_HELLO, invite.room_id)
+    push_invite(mut out, invite)
+    out.push_bytes(joiner.ed25519_pub)
+    out.push_bytes(joiner.x25519_pub)
+    out.push_byte(if joiner.has_mlkem768 { 1u8 } else { 0u8 })
+    out.push_bytes(if joiner.has_mlkem768 { joiner.mlkem768_pub } else { [0u8; 1184] })
+    out.push_str(addr.as_str())
+    out.push_bytes(joiner.node_id.bytes)
+    out.into_vec()
+}
+
+/// Decodes a join hello. Nothing in the result is verified yet; creators use
+/// `GroupCipher.check_join_hello` instead.
+pub fn decode_join_hello(raw: [u8]) -> JoinHello fails { RoomError } {
+    let room_id = read_head(raw, KIND_JOIN_HELLO)?
+    let at = head_len(room_id)
+    if raw.len != at + INVITE_TAIL_LEN + IDENTITY_LEN + 32 { fail .InvalidPayload }
+    let invite = read_invite(raw, room_id, at)?
+    let pos = at + INVITE_TAIL_LEN
+    if raw[pos + 64] > 1 { fail .InvalidPayload }
+    let mlkem768_pub = [0u8; 1184]
+    for i in 0..1184 {
+        mlkem768_pub[i] = raw[pos + 65 + i]
+        // Without an ML-KEM key the field must be empty.
+        if raw[pos + 64] == 0 && mlkem768_pub[i] != 0 { fail .InvalidPayload }
+    }
+    JoinHello {
+        invite,
+        joiner: bloodchat.ext_identity.PublicIdentity {
+            node_id: bloodchat.core.NodeId { bytes: read_arr32(raw, pos + IDENTITY_LEN)? },
+            ed25519_pub: read_arr32(raw, pos)?,
+            x25519_pub: read_arr32(raw, pos + 32)?,
+            has_mlkem768: raw[pos + 64] == 1,
+            mlkem768_pub,
+            relay_dest_pub: "",
+            relay_addr: .Some(read_addr(raw, pos + 1249)?),
+        },
+    }
+}
+
+/// Encodes the request that uses up the invite. Send it inside the 1:1 session.
+pub fn encode_join_request(invite: RoomInvite) -> Vec<u8> fails { RoomError } {
+    if !is_valid_room_id(invite.room_id) { fail .InvalidInvite }
+    let out = std.bytes.Bytes.new()
+    push_head(mut out, KIND_JOIN_REQUEST, invite.room_id)
+    push_invite(mut out, invite)
+    out.into_vec()
+}
+
+pub fn decode_join_request(raw: [u8]) -> RoomInvite fails { RoomError } {
+    let room_id = read_head(raw, KIND_JOIN_REQUEST)?
+    let at = head_len(room_id)
+    if raw.len != at + INVITE_TAIL_LEN { fail .InvalidPayload }
+    read_invite(raw, room_id, at)?
+}
+
+/// Encodes a request for every key after `have_epoch`; 0 means the member has none.
+pub fn encode_key_request(room_id: str, have_epoch: u32) -> Vec<u8> fails { RoomError } {
+    if !is_valid_room_id(room_id) { fail .InvalidPayload }
+    let out = std.bytes.Bytes.new()
+    push_head(mut out, KIND_KEY_REQUEST, room_id)
+    push_u32_be(mut out, have_epoch)
+    out.into_vec()
+}
+
+// ---------------------------------------------------------------------------
+// Room key messages
+// ---------------------------------------------------------------------------
+
+/// One decoded epoch. The secret stays in the message; `secret_at` says where.
+priv struct KeyEpoch {
+    epoch: u32,
+    secret_at: u64,
+    members: Vec<[u8; 32]>,
+}
+
+@derive(Copy)
+priv enum KeyKind {
+    /// A new epoch, and who was admitted with it. A removal admits nobody.
+    New { admitted: Option<[u8; 32]> },
+    /// The answer to a key request for every epoch after `have`.
+    Answer { have: u32 },
+}
+
+priv struct RoomKeys {
+    room_id: str,
+    creator: [u8; 32],
+    kind: KeyKind,
+    epochs: Vec<KeyEpoch>,
+}
+
+priv fn push_epoch(mut out: std.bytes.Bytes, epoch: u32, secret: [u8], members: Vec<[u8; 32]>) {
+    push_u32_be(mut out, epoch)
+    out.push_bytes(secret)
+    push_u16_be(mut out, members.len().to_u16())
+    for member in sort_parents_canonical(members) { out.push_bytes(member) }
+}
+
+/// Reserves enough space up front: a buffer that grows would leave copies of the
+/// secrets behind.
+priv fn start_keys(room_id: str, creator: [u8; 32], kind: KeyKind, epochs: u64, members: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(head_len(room_id) + 66 + epochs * EPOCH_HEAD_LEN + members * 32)
+    push_head(mut out, if kind is .Answer { .. } { KIND_KEY_ANSWER } else { KIND_ROOM_KEYS }, room_id)
+    out.push_bytes(creator)
+    match kind {
+        .New { admitted: .Some(member) } => {
+            out.push_byte(1)
+            out.push_bytes(member)
+        }
+        .New { admitted: .None } => out.push_byte(0)
+        .Answer { have } => push_u32_be(mut out, have)
+    }
+    out.push_byte(epochs.to_u8())
+    out
+}
+
+/// Accepts only the one canonical form: epochs and members strictly ascending,
+/// the creator in every epoch, and no spare bytes. Sizes are checked first. A new
+/// key is one epoch, and whoever it admits is a member other than the creator. An
+/// answer has only epochs after the one the member had.
+priv fn decode_room_keys(raw: [u8]) -> RoomKeys fails { RoomError } {
+    let is_answer = raw.len > 5 && raw[5] == KIND_KEY_ANSWER
+    let room_id = read_head(raw, if is_answer { KIND_KEY_ANSWER } else { KIND_ROOM_KEYS })?
+    let pos = head_len(room_id)
+    let creator = read_arr32(raw, pos)?
+    pos += 32
+    let last_epoch = 0u32
+    let admitted: Option<[u8; 32]> = .None
+    if is_answer {
+        last_epoch = read_u32_be(raw, pos)?
+        pos += 4
+    } else {
+        if pos >= raw.len || raw[pos] > 1 { fail .InvalidPayload }
+        pos += 1
+        if raw[pos - 1] == 1 {
+            admitted = .Some(read_arr32(raw, pos)?)
+            pos += 32
+        }
+    }
+    let kind: KeyKind = if is_answer { .Answer { have: last_epoch } } else { .New { admitted } }
+    if pos >= raw.len { fail .InvalidPayload }
+    let count = raw[pos].to_u64()
+    pos += 1
+    if count == 0 || count > (if is_answer { MAX_KEY_EPOCHS } else { 1 }) { fail .InvalidPayload }
+    let epochs: Vec<KeyEpoch> = []
+    for _ in 0..count {
+        if pos + EPOCH_HEAD_LEN > raw.len { fail .InvalidPayload }
+        let epoch = read_u32_be(raw, pos)?
+        if epoch <= last_epoch { fail .InvalidPayload }
+        last_epoch = epoch
+        let secret_at = pos + 4
+        let size = read_u16_be(raw, pos + 36)?.to_u64()
+        pos += EPOCH_HEAD_LEN
+        if size == 0 || size > MAX_ROOM_MEMBERS || pos + size * 32 > raw.len { fail .InvalidPayload }
+        let members: Vec<[u8; 32]> = []
+        for i in 0..size {
+            let member = read_arr32(raw, pos)?
+            if i > 0 && cmp_arr32(members[i - 1], member) >= 0 { fail .InvalidPayload }
+            members.push(member)
+            pos += 32
+        }
+        if !contains_member(members, creator) { fail .InvalidPayload }
+        if admitted is .Some(member) && (eq_arr32(member, creator) || !contains_member(members, member)) {
+            fail .InvalidPayload
+        }
+        epochs.push(KeyEpoch { epoch, secret_at, members })
+    }
+    if pos != raw.len { fail .InvalidPayload }
+    RoomKeys { room_id, creator, kind, epochs }
+}
+
+/// Decodes `raw` and checks that `sender` is the creator it names and that
+/// `local_pub` is a member in every epoch.
+priv fn read_keys_from_creator(
+    sender: bloodchat.ext_identity.PublicIdentity,
+    creator: [u8; 32],
+    room_id: str,
+    local_pub: [u8; 32],
+    raw: [u8],
+) -> RoomKeys needs { bloodchat.crypto.Crypto } fails { RoomError } {
+    if !eq_arr32(sender.ed25519_pub, creator) || !sender.verify_node_id() { fail .NotCreator }
+    let keys = decode_room_keys(raw)?
+    if keys.room_id != room_id { fail .InvalidPayload }
+    if !eq_arr32(keys.creator, creator) { fail .NotCreator }
+    for entry in keys.epochs {
+        if !contains_member(entry.members, local_pub) { fail .UnknownSender }
+    }
+    keys
+}
+
+priv fn random_secret() -> [u8; 32] needs { bloodchat.crypto.Crypto } fails { RoomError } {
+    let random = bloodchat.crypto.Crypto.random_bytes(32) catch { _ => fail .CryptoFailed }
+    if random.len() != 32 { fail .CryptoFailed }
+    let out = [0u8; 32]
+    for i in 0..32 { out[i] = random[i] }
+    random.zeroize()
+    out
+}
+
+priv fn same_members(a: Vec<[u8; 32]>, b: Vec<[u8; 32]>) -> bool {
+    if a.len() != b.len() { return false }
+    for member in a {
+        if !contains_member(b, member) { return false }
+    }
+    true
+}
+
+/// Archives the current epoch and switches to a newer one. Cannot fail.
+priv fn GroupCipher.start_epoch(
+    mut cipher: GroupCipher,
+    epoch: u32,
+    secret: [u8],
+    members: Vec<[u8; 32]>,
+    salt: [u8; 16],
+) {
+    while cipher.archived_epochs.len() >= MAX_ARCHIVED_EPOCHS {
+        cipher.archived_epochs[0].epoch_secret.zeroize()
+        let _ = cipher.archived_epochs.try_remove(0)
+    }
+    cipher.archived_epochs.push(ArchivedEpoch {
+        epoch: cipher.epoch,
+        epoch_secret: cipher.epoch_secret.clone(),
+        members: cipher.active_members.clone(),
+    })
+    let revoked: Vec<[u8; 32]> = []
+    for member in cipher.revoked_members {
+        if !contains_member(members, member) { revoked.push(member) }
+    }
+    for member in cipher.active_members {
+        if !contains_member(members, member) && !contains_member(revoked, member) { revoked.push(member) }
+    }
+    for i in 0..32 { cipher.epoch_secret[i] = secret[i] }
+    cipher.revoked_members = revoked
+    cipher.active_members = members.clone()
+    cipher.epoch = epoch
+    cipher.local_salt = salt
+    cipher.own_index = 0
+}
+
+// ---------------------------------------------------------------------------
+// Creator
+// ---------------------------------------------------------------------------
+
+/// Creates a room with a fresh secret and the creator as its only member.
+pub fn create_room(room_id: str, creator_pub: [u8; 32]) -> GroupCipher needs { bloodchat.crypto.Crypto } fails { RoomError } {
+    let secret = random_secret()?
+    defer { for i in 0..32 { secret[i] = 0 } }
+    let cipher = GroupCipher.init(room_id, creator_pub, 1, mut secret, [creator_pub])?
+    cipher.creator_pub = .Some(creator_pub)
+    cipher
+}
+
+priv fn GroupCipher.require_creator(cipher: GroupCipher) fails { RoomError } {
+    let .Some(creator) = cipher.creator_pub else { fail .NotCreator }
+    if !eq_arr32(creator, cipher.local_pub) { fail .NotCreator }
+}
+
+/// Checks an invite for this room. The signature comes last, so everything that
+/// needs no key operation is refused before it.
+priv fn GroupCipher.check_invite(
+    cipher: GroupCipher,
+    used: UsedInvites,
+    invite: RoomInvite,
+    now_ns: u64,
+) needs { bloodchat.crypto.Crypto } fails { RoomError } {
+    cipher.require_creator()?
+    if used.room_id != cipher.room_id { fail .InvalidInvite }
+    if invite.room_id != cipher.room_id || !eq_arr32(invite.inviter_pub, cipher.local_pub) { fail .InvalidInvite }
+    if invite.epoch > cipher.epoch { fail .InvalidInvite }
+    // Used invites are remembered until they expire, so every invite must.
+    if invite.expires_at_ns == 0 { fail .InvalidInvite }
+    // A removed member may still hold an invite from before the removal.
+    if invite.epoch < used.oldest_epoch { fail .InviteExpired }
+    if now_ns > invite.expires_at_ns { fail .InviteExpired }
+    if used.contains(invite.nonce) { fail .InviteUsed }
+    if cipher.active_members.len() >= MAX_ROOM_MEMBERS || !used.has_space(now_ns) { fail .RoomFull }
+    if cipher.epoch == 0xffffffffu32 { fail .EpochMismatch }
+    verify_invite(invite, now_ns)?
+}
+
+/// Checks a join hello and returns the identity to expect in the 1:1 handshake.
+/// Anyone can send one, so the app must limit how many it handles at once.
+/// This admits nobody and uses up nothing. On failure, send no reply.
+pub fn GroupCipher.check_join_hello(
+    cipher: GroupCipher,
+    used: UsedInvites,
+    raw: [u8],
+    now_ns: u64,
+) -> bloodchat.ext_identity.PublicIdentity needs { bloodchat.crypto.Crypto } fails { RoomError } {
+    let hello = decode_join_hello(raw)?
+    cipher.check_invite(used, hello.invite, now_ns)?
+    let JoinHello { invite: _, joiner } = hello
+    if !joiner.verify_node_id() { fail .InvalidPayload }
+    if cipher.is_active(joiner.ed25519_pub) { fail .AlreadyMember }
+    joiner
+}
+
+/// Starts a new epoch with `members` and returns its key for everyone but the creator.
+priv fn GroupCipher.rotate_to(mut cipher: GroupCipher, members: Vec<[u8; 32]>, admitted: Option<[u8; 32]>) -> KeyDelivery needs { bloodchat.crypto.Crypto } fails { RoomError } {
+    if cipher.epoch == 0xffffffffu32 { fail .EpochMismatch }
+    let salt = fresh_group_salt()?
+    let secret = random_secret()?
+    defer { for i in 0..32 { secret[i] = 0 } }
+    let epoch = cipher.epoch + 1
+    cipher.start_epoch(epoch, secret, members, salt)
+    let out = start_keys(cipher.room_id, cipher.local_pub, .New { admitted }, 1, members.len())
+    push_epoch(mut out, epoch, secret, members)
+    let recipients: Vec<[u8; 32]> = []
+    for member in members {
+        if !eq_arr32(member, cipher.local_pub) { recipients.push(member) }
+    }
+    KeyDelivery { message: out.into_vec(), recipients }
+}
+
+/// Admits `sender`, the identity the 1:1 session proved, if its invite is valid
+/// and unused. Save `used` before sending the returned keys.
+pub fn GroupCipher.admit(
+    mut cipher: GroupCipher,
+    mut used: UsedInvites,
+    sender: bloodchat.ext_identity.PublicIdentity,
+    raw: [u8],
+    now_ns: u64,
+) -> KeyDelivery needs { bloodchat.crypto.Crypto } fails { RoomError } {
+    let invite = decode_join_request(raw)?
+    cipher.check_invite(used, invite, now_ns)?
+    if !sender.verify_node_id() { fail .AuthFailed }
+    if cipher.is_active(sender.ed25519_pub) { fail .AlreadyMember }
+    let members = cipher.active_members.clone()
+    members.push(sender.ed25519_pub)
+    let delivery = cipher.rotate_to(members, .Some(sender.ed25519_pub))?
+    used.add(invite.nonce, invite.expires_at_ns, now_ns)
+    delivery
+}
+
+/// Removes `member` and returns a fresh key for the remaining members only. All
+/// invites made before this stop working, also unused ones, so the creator must
+/// make new ones. Save `used` before sending the returned keys.
+pub fn GroupCipher.revoke(mut cipher: GroupCipher, mut used: UsedInvites, member: [u8; 32]) -> KeyDelivery needs { bloodchat.crypto.Crypto } fails { RoomError } {
+    cipher.require_creator()?
+    if used.room_id != cipher.room_id { fail .InvalidInvite }
+    if eq_arr32(member, cipher.local_pub) || !cipher.is_active(member) { fail .UnknownSender }
+    let members: Vec<[u8; 32]> = []
+    for current in cipher.active_members {
+        if !eq_arr32(current, member) { members.push(current) }
+    }
+    let delivery = cipher.rotate_to(members, .None)?
+    used.oldest_epoch = cipher.epoch
+    // Every remembered invite is older than this epoch.
+    used.entries = []
+    delivery
+}
+
+/// Answers a key request from `sender`, the identity the 1:1 session proved, with
+/// the newer epochs it was a member of. Returns `.None` if it has the newest key.
+/// An answer can be about 41 KB, so the app must limit how often a member may ask.
+pub fn GroupCipher.answer_key_request(
+    cipher: GroupCipher,
+    sender: bloodchat.ext_identity.PublicIdentity,
+    raw: [u8],
+) -> Option<KeyDelivery> needs { bloodchat.crypto.Crypto } fails { RoomError } {
+    cipher.require_creator()?
+    let room_id = read_head(raw, KIND_KEY_REQUEST)?
+    if room_id != cipher.room_id || raw.len != head_len(room_id) + 4 { fail .InvalidPayload }
+    let have = read_u32_be(raw, head_len(room_id))?
+    let member = sender.ed25519_pub
+    if eq_arr32(member, cipher.local_pub) || !cipher.is_active(member) { fail .UnknownSender }
+    if !sender.verify_node_id() { fail .AuthFailed }
+    if have > cipher.epoch { fail .EpochMismatch }
+    if have == cipher.epoch { return .None }
+
+    let epochs = 1u64
+    let members = cipher.active_members.len()
+    for old in cipher.archived_epochs {
+        if old.epoch > have && contains_member(old.members, member) {
+            epochs += 1
+            members += old.members.len()
+        }
+    }
+    let out = start_keys(cipher.room_id, cipher.local_pub, .Answer { have }, epochs, members)
+    for old in cipher.archived_epochs {
+        if old.epoch > have && contains_member(old.members, member) {
+            push_epoch(mut out, old.epoch, old.epoch_secret, old.members)
+        }
+    }
+    push_epoch(mut out, cipher.epoch, cipher.epoch_secret, cipher.active_members)
+    .Some(KeyDelivery { message: out.into_vec(), recipients: [member] })
+}
+
+// ---------------------------------------------------------------------------
+// Members
+// ---------------------------------------------------------------------------
+
+/// Joins a room with the key message that admits this member, or with the answer
+/// to a key request for epoch 0. `sender` is the identity the 1:1 session proved;
+/// it must be the one that signed `invite`.
+///
+/// Fails with `MissingKeys` if a later key arrives first. The app must then send
+/// `encode_key_request(room_id, 0)` and can drop the refused message.
+pub fn join_room(
+    invite: RoomInvite,
+    local_pub: [u8; 32],
+    sender: bloodchat.ext_identity.PublicIdentity,
+    raw: [u8],
+) -> GroupCipher needs { bloodchat.crypto.Crypto } fails { RoomError } {
+    let keys = read_keys_from_creator(sender, invite.inviter_pub, invite.room_id, local_pub, raw)?
+    // Admission starts a new epoch, so the newest one is later than the invite's.
+    if keys.epochs[keys.epochs.len() - 1].epoch <= invite.epoch { fail .EpochMismatch }
+    // Starting with anything else would hide the epochs since the admission.
+    let complete = match keys.kind {
+        .New { admitted: .Some(member) } => eq_arr32(member, local_pub)
+        .New { admitted: .None } => false
+        .Answer { have } => have == 0
+    }
+    if !complete { fail .MissingKeys }
+    let salt = fresh_group_salt()?
+    let secret = read_arr32(raw, keys.epochs[0].secret_at)?
+    defer { for i in 0..32 { secret[i] = 0 } }
+    let cipher = GroupCipher.init(invite.room_id, local_pub, keys.epochs[0].epoch, mut secret, keys.epochs[0].members)?
+    cipher.creator_pub = .Some(invite.inviter_pub)
+    for entry in keys.epochs[1..] {
+        cipher.start_epoch(entry.epoch, raw[entry.secret_at..entry.secret_at + 32], entry.members, salt)
+    }
+    cipher
+}
+
+/// Installs the newer epochs in a key message from the creator. An epoch this
+/// member already knows must match exactly. Any problem refuses the whole
+/// message and changes nothing.
+///
+/// Fails with `MissingKeys` if installing would skip an epoch without a word from
+/// the creator. The app must then send `encode_key_request(room_id, cipher.epoch)`
+/// and can drop the refused message, because the answer includes its key. Epochs
+/// left out of an answer are ones the member wasn't part of or that are too old.
+pub fn GroupCipher.install_keys(
+    mut cipher: GroupCipher,
+    sender: bloodchat.ext_identity.PublicIdentity,
+    raw: [u8],
+) needs { bloodchat.crypto.Crypto } fails { RoomError } {
+    let .Some(creator) = cipher.creator_pub else { fail .NotCreator }
+    let keys = read_keys_from_creator(sender, creator, cipher.room_id, cipher.local_pub, raw)?
+    let skips = match keys.kind {
+        .New { .. } => keys.epochs[0].epoch > cipher.epoch && keys.epochs[0].epoch - cipher.epoch > 1
+        .Answer { have } => have > cipher.epoch
+    }
+    if skips { fail .MissingKeys }
+    for entry in keys.epochs {
+        if entry.epoch <= cipher.epoch && !cipher.knows_epoch(entry, raw[entry.secret_at..entry.secret_at + 32]) {
+            fail .EpochMismatch
+        }
+    }
+    if keys.epochs[keys.epochs.len() - 1].epoch <= cipher.epoch { fail .ReplayDetected }
+    let salt = fresh_group_salt()?
+    for entry in keys.epochs {
+        if entry.epoch > cipher.epoch {
+            cipher.start_epoch(entry.epoch, raw[entry.secret_at..entry.secret_at + 32], entry.members, salt)
+        }
+    }
+}
+
+priv fn GroupCipher.knows_epoch(cipher: GroupCipher, entry: KeyEpoch, secret: [u8]) -> bool {
+    if entry.epoch == cipher.epoch {
+        return std.bytes.eq(cipher.epoch_secret, secret) && same_members(cipher.active_members, entry.members)
+    }
+    for old in cipher.archived_epochs {
+        if old.epoch == entry.epoch {
+            return std.bytes.eq(old.epoch_secret, secret) && same_members(old.members, entry.members)
+        }
+    }
+    false
+}
+
+/// The current epoch's secret for voice and video. It has its own label, so it
+/// reveals nothing about the room's messages, and the epoch secret stays here.
+/// The caller must wipe its copy after use.
+pub fn GroupCipher.media_secret(cipher: GroupCipher) -> [u8; 32] needs { bloodchat.crypto.Crypto } {
+    let input = std.bytes.Bytes.with_capacity(128)
+    input.push_str("bloodchat-room-media-v1")
+    input.push_byte(cipher.room_id.len().to_u8())
+    input.push_str(cipher.room_id)
+    push_u32_be(mut input, cipher.epoch)
+    input.push_bytes(cipher.epoch_secret)
+    let bytes = input.into_vec()
+    defer bytes.zeroize()
+    bloodchat.crypto.Crypto.blake2s(bytes)
+}

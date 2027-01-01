@@ -268,14 +268,14 @@ test "MediaExtension and SFrameSession sync real IdentityRecord NodeIds, slots, 
         assert bob_ext.sync_from_group_cipher(gc_b1, all_ids)
         assert bob_ext.take_outbound_salt_request() is .Some(.SaltRequest { epoch: 1 })
 
-        let sf_a1 = SFrameSession.from_group_cipher(gc_a1, sec1) catch {
+        let sf_a1 = SFrameSession.from_group_cipher(gc_a1) catch {
             e => {
                 bloodchat.ext_rooms.GroupCipher.wipe(move gc_a1)
                 bloodchat.ext_rooms.GroupCipher.wipe(move gc_b1)
                 fail e
             }
         }
-        let sf_b1 = SFrameSession.from_group_cipher(gc_b1, sec1) catch {
+        let sf_b1 = SFrameSession.from_group_cipher(gc_b1) catch {
             e => {
                 SFrameSession.wipe(move sf_a1)
                 bloodchat.ext_rooms.GroupCipher.wipe(move gc_a1)
@@ -283,7 +283,7 @@ test "MediaExtension and SFrameSession sync real IdentityRecord NodeIds, slots, 
                 fail e
             }
         }
-        let sf_c1 = SFrameSession.from_group_cipher(gc_c1, sec1) catch {
+        let sf_c1 = SFrameSession.from_group_cipher(gc_c1) catch {
             e => {
                 SFrameSession.wipe(move sf_a1)
                 SFrameSession.wipe(move sf_b1)
@@ -315,11 +315,11 @@ test "MediaExtension and SFrameSession sync real IdentityRecord NodeIds, slots, 
 
             let .Some(pop_a) = bob_ext.pop_next_for_slot(slot_a1) else { assert false; fail MediaError.InvalidPacket }
             let .Ok(got_a1_salt) = try bob_ext.peer_salts.get(slot_a1) else { assert false; fail MediaError.InvalidControl }
-            let (_, plain_a1) = sf_b1.open_from_peer(slot_a1, sec1, got_a1_salt, pop_a.sframe_payload, "audio/opus")?
+            let (_, plain_a1) = sf_b1.open_from_peer(slot_a1, gc_b1.media_secret(), got_a1_salt, pop_a.sframe_payload, "audio/opus")?
             assert std.bytes.eq(plain_a1, "hello-epoch1")
 
             // Rejoin in same epoch: Alice gets a new salt and restarts at seq=0 -> jitter buffer resets cleanly!
-            let sf_a1_rejoin = SFrameSession.from_group_cipher(gc_a1, sec1)?
+            let sf_a1_rejoin = SFrameSession.from_group_cipher(gc_a1)?
             defer SFrameSession.wipe(move sf_a1_rejoin)
             bob_ext.on_stream_data(node_a, sid, encode_control(.SessionSalt {
                 sender_slot: slot_a1,
@@ -367,7 +367,7 @@ test "MediaExtension and SFrameSession sync real IdentityRecord NodeIds, slots, 
         }
 
         // Alice rotates first and sends her epoch-2 SessionSalt BEFORE Bob rotates
-        let sf_a2 = SFrameSession.rotate_from_group_cipher(move sf_a1, gc_a2, sec2) catch {
+        let sf_a2 = SFrameSession.rotate_from_group_cipher(move sf_a1, gc_a2) catch {
             e => {
                 SFrameSession.wipe(move sf_b1)
                 bloodchat.ext_rooms.GroupCipher.wipe(move gc_a2)
@@ -452,7 +452,7 @@ test "MediaExtension and SFrameSession sync real IdentityRecord NodeIds, slots, 
         assert !bob_ext.sync_from_group_cipher(gc_c1, all_ids)
         assert bob_ext.active_epoch == 2
 
-        let sf_b2 = SFrameSession.rotate_from_group_cipher(move sf_b1, gc_b2, sec2) catch {
+        let sf_b2 = SFrameSession.rotate_from_group_cipher(move sf_b1, gc_b2) catch {
             e => {
                 SFrameSession.wipe(move sf_a2)
                 bloodchat.ext_rooms.GroupCipher.wipe(move gc_a2)
@@ -465,9 +465,9 @@ test "MediaExtension and SFrameSession sync real IdentityRecord NodeIds, slots, 
             let .Ok(promoted_a2_salt) = try bob_ext.peer_salts.get(slot_a2) else { assert false; fail MediaError.InvalidControl }
             assert std.bytes.eq(promoted_a2_salt, sf_a2.local_session_salt)
             let f_a2 = sf_a2.seal("hello-epoch2-after-revoke", "audio/opus")?
-            let (_, plain_a2) = sf_b2.open_from_peer(slot_a2, sec2, promoted_a2_salt, f_a2, "audio/opus")?
+            let (_, plain_a2) = sf_b2.open_from_peer(slot_a2, gc_b2.media_secret(), promoted_a2_salt, f_a2, "audio/opus")?
             assert std.bytes.eq(plain_a2, "hello-epoch2-after-revoke")
-            assert (try sf_b2.open_from_peer(slot_c1, sec2, sf_c1.local_session_salt, carol_e1_frame, "audio/opus")) is .Err(.RevokedEpoch)
+            assert (try sf_b2.open_from_peer(slot_c1, gc_b2.media_secret(), sf_c1.local_session_salt, carol_e1_frame, "audio/opus")) is .Err(.RevokedEpoch)
             true
         }
         if e2_res is .None {
@@ -495,7 +495,7 @@ test "MediaExtension and SFrameSession sync real IdentityRecord NodeIds, slots, 
         }
         defer bloodchat.ext_rooms.GroupCipher.wipe(move gc_d3)
 
-        let sf_d3 = SFrameSession.from_group_cipher(gc_d3, sec3) catch {
+        let sf_d3 = SFrameSession.from_group_cipher(gc_d3) catch {
             e => { SFrameSession.wipe(move sf_b2); fail e }
         }
         defer SFrameSession.wipe(move sf_d3)
@@ -525,11 +525,11 @@ test "MediaExtension and SFrameSession sync real IdentityRecord NodeIds, slots, 
 
         // Dave replies with his SessionSalt -> Bob receives it and opens Dave's epoch-3 frame!
         bob_ext.on_stream_data(node_d, sid, dave_salt_wire)
-        let sf_b3 = SFrameSession.rotate_from_group_cipher(move sf_b2, gc_b3, sec3)?
+        let sf_b3 = SFrameSession.rotate_from_group_cipher(move sf_b2, gc_b3)?
         defer SFrameSession.wipe(move sf_b3)
         let .Ok(got_d3_salt) = try bob_ext.peer_salts.get(slot_d3) else { assert false; return }
         let f_d3 = sf_d3.seal("dave-joined-epoch3", "audio/opus")?
-        let (_, plain_d3) = sf_b3.open_from_peer(slot_d3, sec3, got_d3_salt, f_d3, "audio/opus")?
+        let (_, plain_d3) = sf_b3.open_from_peer(slot_d3, gc_b3.media_secret(), got_d3_salt, f_d3, "audio/opus")?
         assert std.bytes.eq(plain_d3, "dave-joined-epoch3")
     }
 }

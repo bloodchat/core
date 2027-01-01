@@ -162,14 +162,14 @@ pub fn kid_slot(kid: u64) -> u16 {
     (kid & 0xFFFFu64).to_u16()
 }
 
-/// Derives an RFC 9605 `SFrameKey` from the room's PQ `GroupCipher` epoch secret AND a fresh
+/// Derives an RFC 9605 `SFrameKey` from the room's `GroupCipher.media_secret` AND a fresh
 /// per-session 16-byte `session_salt` via `service Crypto`, preventing key/nonce reuse if a
 /// sender rejoins or restarts within the same room epoch.
 pub fn SFrameKey.derive_from_group(
     room_id: str,
     epoch: u32,
     sender_slot: u16,
-    group_epoch_secret: [u8; 32],
+    media_secret: [u8; 32],
     session_salt: [u8; 16],
 ) -> SFrameKey needs { bloodchat.crypto.Crypto } {
     let kid = make_sframe_kid(epoch, sender_slot)
@@ -180,7 +180,7 @@ pub fn SFrameKey.derive_from_group(
     push_u32_be_s(mut key_info, epoch)
     push_u64_be_s(mut key_info, kid)
     key_info.push_bytes(session_salt)
-    let aead_key = bloodchat.crypto.Crypto.hkdf("bloodchat-sframe-v1", group_epoch_secret, key_info.view_of())
+    let aead_key = bloodchat.crypto.Crypto.hkdf("bloodchat-sframe-v1", media_secret, key_info.view_of())
 
     let salt_info = std.bytes.Bytes.new()
     salt_info.push_str("SFrame 1.0 Secret salt ")
@@ -191,7 +191,7 @@ pub fn SFrameKey.derive_from_group(
     let salt_digest = bloodchat.crypto.Crypto.blake2s(salt_info.view_of())
     let salt_mix = std.bytes.Bytes.new()
     salt_mix.push_bytes(salt_digest)
-    salt_mix.push_bytes(group_epoch_secret)
+    salt_mix.push_bytes(media_secret)
     salt_mix.push_bytes(session_salt)
     let salt_mix_vec = salt_mix.into_vec()
     let salt_hash = bloodchat.crypto.Crypto.blake2s(salt_mix_vec)
@@ -350,10 +350,10 @@ pub fn SFrameSession.new(
     room_id: str,
     epoch: u32,
     sender_slot: u16,
-    group_epoch_secret: [u8; 32],
+    media_secret: [u8; 32],
 ) -> SFrameSession needs { bloodchat.crypto.Crypto } fails { SFrameError } {
     let local_session_salt = fresh_session_salt()?
-    let local_key = SFrameKey.derive_from_group(room_id, epoch, sender_slot, group_epoch_secret, local_session_salt)
+    let local_key = SFrameKey.derive_from_group(room_id, epoch, sender_slot, media_secret, local_session_salt)
     SFrameSession {
         room_id: room_id.clone(),
         active_epoch: epoch,
@@ -390,7 +390,7 @@ pub fn SFrameSession.seal(
 pub fn SFrameSession.open_from_peer(
     mut sess: SFrameSession,
     peer_slot: u16,
-    group_epoch_secret: [u8; 32],
+    media_secret: [u8; 32],
     peer_session_salt: [u8; 16],
     frame: [u8],
     metadata: [u8],
@@ -443,7 +443,7 @@ pub fn SFrameSession.open_from_peer(
         sess.room_id,
         sess.active_epoch,
         peer_slot,
-        group_epoch_secret,
+        media_secret,
         peer_session_salt,
     )
     defer SFrameKey.wipe(move peer_key)
@@ -463,14 +463,16 @@ pub fn SFrameSession.open_from_peer(
 
 /// Creates an `SFrameSession` directly from a room's `bloodchat.ext_rooms.GroupCipher`,
 /// deriving the canonical `sender_slot` from `cipher.active_members` and refusing revoked members.
+/// To open frames from others, pass `cipher.media_secret()` to `open_from_peer`.
 pub fn SFrameSession.from_group_cipher(
     cipher: bloodchat.ext_rooms.GroupCipher,
-    group_epoch_secret: [u8; 32],
 ) -> SFrameSession needs { bloodchat.crypto.Crypto } fails { SFrameError } {
     let .Some(slot) = member_slot_in_group(cipher, cipher.local_pub) else {
         fail .RevokedEpoch
     }
-    SFrameSession.new(cipher.room_id, cipher.epoch, slot, group_epoch_secret)?
+    let media_secret = cipher.media_secret()
+    defer { for i in 0..32 { media_secret[i] = 0 } }
+    SFrameSession.new(cipher.room_id, cipher.epoch, slot, media_secret)?
 }
 
 /// Rotates an `SFrameSession` directly from an updated `bloodchat.ext_rooms.GroupCipher` after
@@ -479,7 +481,6 @@ pub fn SFrameSession.from_group_cipher(
 pub fn SFrameSession.rotate_from_group_cipher(
     move sess: SFrameSession,
     cipher: bloodchat.ext_rooms.GroupCipher,
-    new_group_epoch_secret: [u8; 32],
 ) -> SFrameSession needs { bloodchat.crypto.Crypto } fails { SFrameError } {
     if cipher.room_id != sess.room_id || cipher.epoch <= sess.active_epoch {
         SFrameSession.wipe(move sess)
@@ -505,7 +506,9 @@ pub fn SFrameSession.rotate_from_group_cipher(
     let next_salt = fresh_session_salt()?
     let next_revoked = revoked_epochs.clone()
     next_revoked.push(active_epoch)
-    let next_key = SFrameKey.derive_from_group(room_id, cipher.epoch, new_slot, new_group_epoch_secret, next_salt)
+    let media_secret = cipher.media_secret()
+    defer { for i in 0..32 { media_secret[i] = 0 } }
+    let next_key = SFrameKey.derive_from_group(room_id, cipher.epoch, new_slot, media_secret, next_salt)
     SFrameSession {
         room_id,
         active_epoch: cipher.epoch,
