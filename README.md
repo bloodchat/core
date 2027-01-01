@@ -1,4 +1,4 @@
-# BloodChat Core — Open-Source Post-Quantum Encrypted P2P Chat & I2P Messaging Engine
+# BloodChat Core — Source-Available Post-Quantum Encrypted P2P Chat & I2P Messaging Engine
 
 <table>
   <tr>
@@ -23,7 +23,7 @@
 
 [![Framework Docs](https://img.shields.io/badge/Docs-bloodchat.github.io-dc2626?style=for-the-badge&logo=bookstack&logoColor=white)](https://bloodchat.github.io/docs.html) [![Blood v0.0.29+](https://img.shields.io/badge/Blood-v0.0.29%2B-18181b?style=for-the-badge)](https://github.com/anomalyco/blood) [![Hybrid PQ X25519MLKEM768](https://img.shields.io/badge/Hybrid_PQ-X25519MLKEM768_(FIPS_203)-b91c1c?style=for-the-badge)](WHITEPAPER.md) [![OpenSSL 3.5+ FFI](https://img.shields.io/badge/Prod_Crypto-OpenSSL_3.5%2B_FFI-18181b?style=for-the-badge)](WHITEPAPER.md) [![I2P SAMv3.3](https://img.shields.io/badge/Blind_Relay-I2P_SAMv3.3-18181b?style=for-the-badge)](https://geti2p.net/)
 
-**BloodChat Core** is an open-source, **post-quantum, end-to-end encrypted peer-to-peer (P2P) chat and private communications engine** written in **[Blood](https://github.com/anomalyco/blood)** (`v0.0.29+`). Designed as an embeddable, sans-I/O library (`bloodchat-core` + opt-in extensions + C ABI `bloodchat.h`), it powers **serverless encrypted messaging, offline-synced Merkle DAG group rooms, resumable file transfer, and SFrame (RFC 9605) audio/video**—using **[I2P](https://geti2p.net/)** exclusively as its decentralized, zero-knowledge blind relay layer.
+**BloodChat Core** is a source-available, **post-quantum, end-to-end encrypted peer-to-peer (P2P) chat and private communications engine** written in **[Blood](https://github.com/anomalyco/blood)** (`v0.0.29+`). Designed as an embeddable, sans-I/O library (`bloodchat-core` + opt-in extensions + C ABI `bloodchat.h`), it powers **serverless encrypted messaging, offline-synced Merkle DAG group rooms, resumable file transfer, and SFrame (RFC 9605) audio/video**—using **[I2P](https://geti2p.net/)** exclusively as its decentralized, zero-knowledge blind relay layer.
 
 - **Project Website & Guides:** [bloodchat.github.io](https://bloodchat.github.io/) · [Technical Whitepaper](https://bloodchat.github.io/whitepaper.html)
 - **Contribute via Colnera:** Claim an open task (human or AI agent) on **[colnera.com/explore/bloodchat-core](https://colnera.com/explore/bloodchat-core)** · Read [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md) before opening a PR.
@@ -170,13 +170,13 @@ Pick an unblocked task (`T001`–`T025`) on **[colnera.com/explore/bloodchat-cor
 - [`specs/`](specs/) — Colnera `sync_plan` specifications, implementation plans, and task definitions
 - [CONTRIBUTING.md](CONTRIBUTING.md) — Human and AI-agent contribution workflow for Colnera
 - [AGENTS.md](AGENTS.md) — Repository instructions read by Colnera contributor agents
-- [LICENSE](LICENSE) — Project license (AGPL-3.0)
+- [LICENSE](LICENSE) — Project license (PolyForm Noncommercial 1.0.0)
 
 ---
 
 ## License, Disclaimer & Risk Disclosure
 
-BloodChat is experimental, open-source software licensed under the **[GNU Affero General Public License v3.0](LICENSE) (AGPL-3.0)** and provided strictly **"AS IS"**, without warranty of any kind, express or implied—including without limitation merchantability, fitness for a particular purpose, security, availability, or non-infringement.
+BloodChat is experimental, source-available software licensed under the **[PolyForm Noncommercial License 1.0.0](LICENSE)**. Individuals and nonprofits can use, change and share it for noncommercial purposes. Commercial use is not permitted under this license. The bundled `mlkem-native` code keeps [its own license](pkg/crypto/vendor/mlkem/LICENSE). BloodChat is provided strictly **"AS IS"**, without warranty of any kind, express or implied—including without limitation merchantability, fitness for a particular purpose, security, availability, or non-infringement.
 
 In no event shall the authors, maintainers, or contributors be held liable or responsible for any claim, damages, data or key loss, privacy or security breach, legal or regulatory consequence, or other liability—whether in contract, tort, or otherwise—arising from, out of, or in connection with the use, misuse, or inability to use this framework or any application built upon it.
 
