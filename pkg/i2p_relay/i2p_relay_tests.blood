@@ -15,7 +15,7 @@ test "SAMv3.3 command encoding supports TRANSIENT SIGNATURE_TYPE=7 and Base64 de
         destination: "TRANSIENT",
         options: [SamKv { key: "i2cp.leaseSetEncType", value: "4,0" }],
     })?
-    assert std.bytes.eq(prim, "SESSION CREATE STYLE=PRIMARY ID=bc0 DESTINATION=TRANSIENT i2cp.leaseSetEncType=4,0 SIGNATURE_TYPE=7\n")
+    assert std.bytes.eq(prim, "SESSION CREATE STYLE=MASTER ID=bc0 DESTINATION=TRANSIENT i2cp.leaseSetEncType=4,0 SIGNATURE_TYPE=7\n")
 
     // Persistent Base64 private destination ending in == is accepted.
     let saved_priv = "QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQQ=="
@@ -24,7 +24,7 @@ test "SAMv3.3 command encoding supports TRANSIENT SIGNATURE_TYPE=7 and Base64 de
         destination: saved_priv.clone(),
         options: [],
     })?
-    assert std.bytes.eq(prim_saved, "SESSION CREATE STYLE=PRIMARY ID=bc1 DESTINATION=${saved_priv}\n")
+    assert std.bytes.eq(prim_saved, "SESSION CREATE STYLE=MASTER ID=bc1 DESTINATION=${saved_priv}\n")
 
     let dgram = encode_command(.SessionAddDatagram {
         id: "bc0-dgram",
@@ -285,7 +285,7 @@ priv layer MockSamNet(state: std.sync.Shared<std.sync.Mutex<MockSamState>>): std
             s.sent_tcp.push(text.clone())
             let reply = if text.starts_with("HELLO VERSION") {
                 "HELLO REPLY RESULT=OK VERSION=3.3\n"
-            } else if text.starts_with("SESSION CREATE STYLE=PRIMARY") {
+            } else if text.starts_with("SESSION CREATE STYLE=MASTER") {
                 "SESSION STATUS RESULT=OK DESTINATION=PRIVATE_SECRET_KEY==\n"
             } else if text.starts_with("NAMING LOOKUP NAME=ME") {
                 "NAMING REPLY RESULT=OK NAME=ME VALUE=QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQQ==\n"

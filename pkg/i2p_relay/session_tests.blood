@@ -1,0 +1,26 @@
+namespace bloodchat.i2p_relay;
+
+test "a private key in a router's reply is wiped and never part of an error" {
+    let reply = parse_reply_line("SESSION STATUS RESULT=I2P_ERROR DESTINATION=UFJJVjA= MESSAGE=\"no\"\n")?
+    assert take_secret(mut reply, "DESTINATION") is .Some(key) && std.bytes.eq(key, "UFJJVjA=")
+    assert reply.get("DESTINATION") == .Some("")
+    assert (try reply.require_ok()) == .Err(.ResultError { code: "I2P_ERROR", message: "no" })
+}
+
+test "an option value that routers read differently is refused by name" {
+    for value in ["", "two words", "a\"b", "\"quoted\"", "v\\", "\\"] {
+        let commands: Vec<SamCommand> = [
+            SamCommand.SessionCreatePrimary { id: "bc", destination: "TRANSIENT", options: [kv("good", "1"), kv("inbound.nickname", value)] },
+            .SessionCreateStream { id: "bc", destination: "TRANSIENT", options: [kv("inbound.nickname", value)] },
+            .SessionAddStream { id: "bc", options: [kv("inbound.nickname", value)] },
+            .SessionAddDatagram { id: "bc", host: "127.0.0.1", port: 1, options: [kv("inbound.nickname", value)] },
+        ]
+        for cmd in commands {
+            assert (try encode_command(cmd)) is .Err(.InvalidOption { key }) && key == "inbound.nickname"
+        }
+    }
+    // Java I2P would join these to the field after them.
+    assert (try encode_command(.StreamAccept { id: "bc\\", silent: false })) is .Err(.InvalidParam)
+    assert (try encode_command(.NamingLookup { name: "x\\" })) is .Err(.InvalidParam)
+    assert (try encode_sam_datagram("bc\\", "QQ==", "x")) is .Err(.InvalidParam)
+}
