@@ -770,6 +770,207 @@ test "a key request from a false identity gets nothing" {
     }
 }
 
+/// `id` with the node id that fits its keys.
+priv fn with_own_node_id(id: bloodchat.ext_identity.PublicIdentity) -> bloodchat.ext_identity.PublicIdentity needs { bloodchat.crypto.Crypto } {
+    let out = id.clone()
+    let input = std.bytes.Bytes.new()
+    input.push_str("bloodchat-node-id-v1")
+    input.push_bytes(out.ed25519_pub)
+    input.push_bytes(out.x25519_pub)
+    input.push_byte(if out.has_mlkem768 { 1u8 } else { 0u8 })
+    if out.has_mlkem768 { input.push_bytes(bloodchat.crypto.Crypto.blake2s(out.mlkem768_pub)) }
+    out.node_id = bloodchat.core.NodeId { bytes: bloodchat.crypto.Crypto.blake2s(input.view_of()) }
+    out
+}
+
+priv fn other_relay() -> bloodchat.core.PeerAddr fails { RoomError } {
+    let base = std.text.repeat("b", 51)
+    bloodchat.core.PeerAddr.parse("${base}q.b32.i2p") catch { bloodchat.core.InvalidPeer {} => fail .InvalidPayload }
+}
+
+priv fn identity_message(room_id: str, id: bloodchat.ext_identity.PublicIdentity) -> Vec<u8> fails { RoomError } {
+    let out = std.bytes.Bytes.new()
+    push_head(mut out, KIND_CREATOR_IDENTITY, room_id)
+    push_identity(mut out, id)?
+    out.into_vec()
+}
+
+priv fn secret_of(seed: [u8; 32]) -> bloodchat.crypto.SecretKey {
+    let copy = seed
+    bloodchat.crypto.SecretKey.take(mut copy)
+}
+
+/// Runs the real 1:1 handshake between the joiner `tag` and someone who holds the
+/// signing key of `host`. Each side expects the identity it was given.
+priv fn handshake(
+    tag: u8,
+    host: u8,
+    expected_creator: bloodchat.ext_identity.PublicIdentity,
+    expected_joiner: bloodchat.ext_identity.PublicIdentity,
+) -> bool needs { bloodchat.crypto.Crypto } fails { RoomError } {
+    let joiner = person(tag)?.to_peer_identity() catch { _ => fail .InvalidPayload }
+    let creator = person(host)?.to_peer_identity() catch { _ => fail .InvalidPayload }
+    let to_creator = expected_creator.to_peer_identity() catch { _ => fail .InvalidPayload }
+    let to_joiner = expected_joiner.to_peer_identity() catch { _ => fail .InvalidPayload }
+    let joiner_sign = secret_of(make_seed(tag))
+    defer bloodchat.crypto.SecretKey.wipe(move joiner_sign)
+    let joiner_dh = secret_of(make_seed(tag + 100))
+    defer bloodchat.crypto.SecretKey.wipe(move joiner_dh)
+    let creator_sign = secret_of(make_seed(host))
+    defer bloodchat.crypto.SecretKey.wipe(move creator_sign)
+    let creator_dh = secret_of(make_seed(host + 100))
+    defer bloodchat.crypto.SecretKey.wipe(move creator_dh)
+
+    let first = bloodchat.core.Initiator.start() catch { _ => fail .CryptoFailed }
+    let second = bloodchat.core.Responder.respond(first.hello, creator, creator_dh, creator_sign) catch {
+        _ => { bloodchat.core.Initiator.cancel(move first); fail .CryptoFailed }
+    }
+    let done = bloodchat.core.Initiator.complete(move first, second.reply, to_creator, joiner, joiner_dh, joiner_sign) catch {
+        e => {
+            bloodchat.core.Responder.cancel(move second)
+            if e != bloodchat.core.HandshakeError.Authentication { fail .CryptoFailed }
+            return false
+        }
+    }
+    let server = bloodchat.core.Responder.accept(move second, done.finish, to_joiner) catch {
+        e => {
+            bloodchat.core.Completion.wipe(move done)
+            if e != bloodchat.core.HandshakeError.Authentication { fail .CryptoFailed }
+            return false
+        }
+    }
+    let client = bloodchat.core.Completion.take_keys(move done)
+    let same = std.bytes.eq(client.handshake_hash, server.handshake_hash)
+    bloodchat.core.SessionKeys.wipe(move client)
+    bloodchat.core.SessionKeys.wipe(move server)
+    same
+}
+
+test "a joiner with only an invite learns who the creator is and connects" {
+    provide { std.sys.Random.Live, bloodchat.crypto.NativeKem, bloodchat.crypto.Crypto.PureBlood, bloodchat.crypto.Crypto.Hybrid } {
+        let alice = person(1)?
+        let bob = person(2)?
+        let used = UsedInvites.new(ROOM)
+        let a = create_room(ROOM, alice.ed25519_pub)?
+        defer GroupCipher.wipe(move a)
+        let before = state_of(a)
+        let invite = invite_by(1, ROOM, a.epoch, NOW_NS + DAY_NS)?
+
+        let answer = a.answer_join_hello(used, alice, encode_join_hello(invite, bob)?, NOW_NS)?
+        // Answering admits nobody and leaves the invite unused.
+        assert std.bytes.eq(state_of(a), before) && !used.contains(invite.nonce)
+        let creator = read_creator_identity(invite, answer.reply)?
+        assert std.bytes.eq(identity_message(ROOM, creator)?, identity_message(ROOM, alice)?)
+        assert handshake(2, 1, creator, answer.joiner)?
+
+        // The session proved both identities, so the join works with them.
+        let keys = take_message(a.admit(mut used, answer.joiner, encode_join_request(invite)?, NOW_NS)?)
+        let b = join_room(invite, bob.ed25519_pub, creator, keys)?
+        defer GroupCipher.wipe(move b)
+        let hi = post(mut a, 1, "hi")?
+        assert reads(mut b, hi, "hi")
+    }
+}
+
+test "a swapped creator identity never completes the handshake" {
+    provide { std.sys.Random.Live, bloodchat.crypto.NativeKem, bloodchat.crypto.Crypto.PureBlood, bloodchat.crypto.Crypto.Hybrid } {
+        let alice = person(1)?
+        let bob = person(2)?
+        let invite = invite_by(1, ROOM, 1, NOW_NS + DAY_NS)?
+        // Control: with the right identities it completes.
+        assert handshake(2, 1, alice, bob)?
+
+        // The invite doesn't name these keys, so a swap passes the first checks.
+        let other_x = alice.clone()
+        other_x.x25519_pub = person(3)?.x25519_pub
+        let added_kem = alice.clone()
+        added_kem.has_mlkem768 = true
+        added_kem.mlkem768_pub = [7u8; 1184]
+        for fake in [other_x, added_kem] {
+            let claimed = read_creator_identity(invite, identity_message(ROOM, with_own_node_id(fake))?)?
+            assert !handshake(2, 1, claimed, bob)?
+        }
+        // Someone who answers with Alice's identity can't prove it, nor can a false joiner.
+        assert !handshake(2, 3, read_creator_identity(invite, identity_message(ROOM, alice)?)?, bob)?
+        assert !handshake(3, 1, alice, bob)?
+    }
+}
+
+test "a creator identity that doesn't fit the invite is refused" {
+    provide { std.sys.Random.Live, bloodchat.crypto.Crypto.PureBlood } {
+        let alice = person(1)?
+        let invite = invite_by(1, ROOM, 1, NOW_NS + DAY_NS)?
+        assert (try read_creator_identity(invite, identity_message(ROOM, alice)?)) is .Ok(_)
+
+        assert (try read_creator_identity(invite, identity_message(ROOM, person(3)?)?)) is .Err(.NotCreator)
+        let moved = alice.clone()
+        moved.relay_addr = .Some(other_relay()?)
+        assert (try read_creator_identity(invite, identity_message(ROOM, moved)?)) is .Err(.NotCreator)
+        let liar = alice.clone()
+        liar.x25519_pub[0] = liar.x25519_pub[0] ^ 1
+        assert (try read_creator_identity(invite, identity_message(ROOM, liar)?)) is .Err(.NotCreator)
+        assert (try read_creator_identity(invite, identity_message("other-room", alice)?)) is .Err(.InvalidPayload)
+        // A join hello is another kind of message.
+        assert (try read_creator_identity(invite, encode_join_hello(invite, alice)?)) is .Err(.InvalidPayload)
+    }
+}
+
+test "only valid hellos get an answer, and only with the invite's identity" {
+    provide { std.sys.Random.Live, bloodchat.crypto.Crypto.PureBlood } {
+        let alice = person(1)?
+        let used = UsedInvites.new(ROOM)
+        let a = room_with([2], mut used)?
+        defer GroupCipher.wipe(move a)
+        let invite = invite_by(1, ROOM, a.epoch, NOW_NS + DAY_NS)?
+        let hello = encode_join_hello(invite, person(3)?)?
+        assert (try a.answer_join_hello(used, alice, hello, NOW_NS)) is .Ok(_)
+
+        // Refused hellos: expired, forged, already a member, used.
+        assert (try a.answer_join_hello(used, alice, hello, NOW_NS + DAY_NS + 1)) is .Err(.InviteExpired)
+        let forged = invite_by(3, ROOM, a.epoch, NOW_NS + DAY_NS)?
+        assert (try a.answer_join_hello(used, alice, encode_join_hello(forged, person(3)?)?, NOW_NS)) is .Err(.InvalidInvite)
+        assert (try a.answer_join_hello(used, alice, encode_join_hello(invite, person(2)?)?, NOW_NS)) is .Err(.AlreadyMember)
+        let (spent, _) = admit_person(mut a, mut used, 4)?
+        assert (try a.answer_join_hello(used, alice, encode_join_hello(spent, person(3)?)?, NOW_NS)) is .Err(.InviteUsed)
+
+        // Identities the joiner would refuse: another person, address or node id, or no address.
+        let moved = alice.clone()
+        moved.relay_addr = .Some(other_relay()?)
+        let liar = alice.clone()
+        liar.x25519_pub[0] = liar.x25519_pub[0] ^ 1
+        let hidden = alice.clone()
+        hidden.relay_addr = .None
+        for own in [person(3)?, moved, liar, hidden] {
+            assert (try a.answer_join_hello(used, own, hello, NOW_NS)) is .Err(.NotCreator)
+        }
+    }
+}
+
+test "altered, cut or random creator identities are refused" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    provide { std.sys.Random.Live, bloodchat.crypto.Crypto.PureBlood } {
+        let invite = invite_by(1, ROOM, 1, NOW_NS + DAY_NS)?
+        let plain = person(1)?
+        let kem = plain.clone()
+        kem.has_mlkem768 = true
+        kem.mlkem768_pub = [9u8; 1184]
+        let raw = identity_message(ROOM, if t.pick(2) == 0 { plain } else { with_own_node_id(kem) })?
+        assert (try read_creator_identity(invite, raw)) is .Ok(_)
+        // Every byte matters, so any single change is refused.
+        let altered = raw.clone()
+        let at = t.pick(raw.len())
+        altered[at] = altered[at] ^ (1 + t.pick(255)).to_u8()
+        assert (try read_creator_identity(invite, altered)) is .Err(_)
+        assert (try read_creator_identity(invite, raw[..t.pick(raw.len())])) is .Err(.InvalidPayload)
+        let longer = raw.clone()
+        longer.push(0)
+        assert (try read_creator_identity(invite, longer)) is .Err(.InvalidPayload)
+        let noise: Vec<u8> = []
+        for _ in 0..t.pick(200) { noise.push(t.draw<u8>()) }
+        assert (try read_creator_identity(invite, noise)) is .Err(.InvalidPayload)
+    }
+}
+
 test "a full room refuses joins and its keys fit one message" {
     provide { std.sys.Random.Live, bloodchat.crypto.Crypto.PureBlood } {
         let used = UsedInvites.new(ROOM)
