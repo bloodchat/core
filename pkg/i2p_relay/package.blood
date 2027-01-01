@@ -1,8 +1,16 @@
 Package {
     name: "bloodchat.i2p_relay"
     caps: []
-    test_caps: [.Net, .Clock, .Scheduler]
+    test_caps: [.Net, .Clock, .Scheduler, .Random]
     deps: [
         Dep { name: "bloodchat.core", allow_ffi: true }
+        Dep { name: "bloodchat.crypto", allow_ffi: true }
+    ]
+    test_deps: [
+        Dep { name: "bloodchat.ext_identity", allow_ffi: true }
+        Dep { name: "bloodchat.ext_dm", allow_ffi: true }
+        Dep { name: "bloodchat.ext_rooms", allow_ffi: true }
+        Dep { name: "bloodchat.ext_files", allow_ffi: true }
+        Dep { name: "bloodchat.ext_media", allow_ffi: true }
     ]
 }
