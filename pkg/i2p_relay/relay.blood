@@ -549,6 +549,7 @@ pub fn SamSession.accept_stream(
 }
 
 /// Sends an opaque PQ-encrypted datagram via the SAMv3.3 UDP bridge on loopback.
+/// Fails with `SamError.ProtocolError` if the router resolves `peer` to another peer's destination.
 /// Fails with `SamError.DatagramsUnavailable` on stream-only routers where no datagram session was opened.
 pub fn SamSession.send_datagram(
     session: SamSession,
@@ -558,7 +559,11 @@ pub fn SamSession.send_datagram(
     if !session.has_datagram_subsession { fail .DatagramsUnavailable }
     validate_loopback(session.endpoint.udp)?
     let target_dest = match try session.naming_lookup(peer.as_str()) {
-        .Ok(full) => full
+        .Ok(full) => {
+            let owner = peer_addr_from_i2p_destination(full) catch { _ => fail .ProtocolError }
+            if owner.as_str() != peer.as_str() { fail .ProtocolError }
+            full
+        }
         .Err(_) => peer.as_str()
     }
     let packet = encode_sam_datagram(session.datagram_sub_id, target_dest, payload)?
@@ -567,7 +572,13 @@ pub fn SamSession.send_datagram(
     }
 }
 
-/// Receives one inbound SAMv3.3 datagram from the local UDP socket.
+// No UDP packet is larger. Asking for less would let an oversized packet from any local
+// program fail the receive before its sender can be checked.
+priv const MAX_UDP_LEN: u64 = 65536
+
+/// Receives one inbound SAMv3.3 datagram from the local UDP socket, waiting until one arrives.
+/// Packets that don't come from the router's UDP address are skipped. Fails with
+/// `SamError.IoError` if the router's packet is larger than `max_bytes`.
 /// Fails with `SamError.DatagramsUnavailable` on stream-only routers where no datagram session was opened.
 pub fn SamSession.recv_datagram(
     session: SamSession,
@@ -575,9 +586,14 @@ pub fn SamSession.recv_datagram(
 ) -> SamDatagram needs { std.sys.Net } fails { SamError } {
     if !session.has_datagram_subsession { fail .DatagramsUnavailable }
     let raw = std.bytes.Bytes.new()
-    let _ = std.sys.Net.recv_from(session.udp_fd, mut raw, max_bytes) catch {
-        std.sys.IoError { .. } => fail .IoError
+    loop {
+        raw.clear()
+        let info = std.sys.Net.recv_from(session.udp_fd, mut raw, MAX_UDP_LEN) catch {
+            std.sys.IoError { .. } => fail .IoError
+        }
+        if info.addr.ip() == session.endpoint.udp.ip() && info.addr.port() == session.endpoint.udp.port() { break }
     }
+    if raw.len() > max_bytes { fail .IoError }
     parse_sam_datagram(raw.view_of())?
 }
 

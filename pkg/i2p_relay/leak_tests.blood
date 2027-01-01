@@ -1185,3 +1185,48 @@ test "one deadline covers the whole session setup, however the router stalls" {
         assert dial is .Some(d) && d.sec == sec && d.nsec == nsec
     }
 }
+
+test "a datagram is sent only to the destination of the requested peer" {
+    let peer = peer_addr_from_i2p_destination(router_key(1, false))?
+    for value in [router_key(1, false), router_key(0, false), "QQ==", "example.com"] {
+        let replies = router_script("", value)
+        // No stream here, so the lookup follows the setup.
+        let _ = replies.remove(6)?
+        let _ = replies.remove(5)?
+        let net = script(move replies, false, [])
+        defer std.sync.Shared.release_mutex(move net)
+        let sent = provide { ScriptNet(net), std.sys.Poll.Live, std.sys.Clock.Live } {
+            let session = SamSession.connect(SamEndpoint.default_local(), "bc", "TRANSIENT")?
+            defer SamSession.close(move session)
+            try session.send_datagram(peer, "voice")
+        }
+        let packets = net.with_mutex(|mut r: Script| { r.packets.clone() })
+        if value == router_key(1, false) {
+            assert sent is .Ok(_) && packets.len() == 1
+            assert std.bytes.eq(packets[0], "3.0 bc-dgram $value\nvoice")
+        } else {
+            assert sent is .Err(.ProtocolError) && packets.is_empty()
+        }
+    }
+}
+
+test "only packets from the router's exact address are received" {
+    for endpoint in [SamEndpoint.default_local(), SamEndpoint.loopback_v6(7656, 7655)] {
+        let net = script(router_script("", "x"), false, std.bytes.of_str("QQ== FROM_PORT=1\nhi"))
+        defer std.sync.Shared.release_mutex(move net)
+        // The same port at another address, the router's address with another port, then the router twice.
+        net.with_mutex(|mut r: Script| {
+            r.senders = [
+                .V4 { ip: std.sys.Ipv4Addr.from_octets([127u8, 0u8, 0u8, 2u8]), port: 7655 },
+                if endpoint == SamEndpoint.default_local() { SamEndpoint.loopback_v6(7656, 7655).udp } else { SamEndpoint.default_local().udp },
+                endpoint.udp.with_port(7656), endpoint.udp, endpoint.udp,
+            ]
+        })
+        provide { ScriptNet(net), std.sys.Poll.Live, std.sys.Clock.Live } {
+            let session = SamSession.connect(endpoint, "bc", "TRANSIENT")?
+            defer SamSession.close(move session)
+            assert std.bytes.eq(session.recv_datagram(64)?.payload, "hi")
+        }
+        net.with_mutex(|mut r: Script| { assert r.senders == [endpoint.udp] })
+    }
+}
