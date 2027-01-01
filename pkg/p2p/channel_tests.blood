@@ -1,0 +1,97 @@
+namespace bloodchat.p2p;
+
+test "p2p secure channel authenticates both directions and separates lanes" {
+    provide { std.sys.Random.Fixed, bloodchat.crypto.NativeKem, bloodchat.crypto.Crypto.PureBlood, bloodchat.crypto.Crypto.Hybrid } {
+        let (client_keys, server_keys) = test_handshake_keys()?
+        let client = SecureChannel.new(move client_keys)
+        defer SecureChannel.wipe(move client)
+        let server = SecureChannel.new(move server_keys)
+        defer SecureChannel.wipe(move server)
+
+        let first = client.seal_tcp("tcp-1")?
+        assert std.bytes.eq(server.open_tcp(first)?, "tcp-1")
+        assert (try server.open_tcp(first.clone())) is .Err(.Authentication)
+        assert (try client.open_tcp(first.clone())) is .Err(.Authentication)
+
+        let tcp_second = client.seal_tcp("tcp-2")?
+        assert std.bytes.eq(server.open_tcp(tcp_second)?, "tcp-2")
+        let tcp_third = client.seal_tcp("tcp-3")?
+        let tcp_tampered = tcp_third.clone()
+        tcp_tampered[tcp_tampered.len() - 1] = tcp_tampered[tcp_tampered.len() - 1] ^ 1
+        assert (try server.open_tcp(tcp_tampered)) is .Err(.Authentication)
+        assert std.bytes.eq(server.open_tcp(tcp_third)?, "tcp-3")
+
+        assert (try server.open_udp(1, first)) is .Err(.Authentication)
+        let datagram = client.seal_udp("udp-1")?
+        assert datagram.seq == 1
+        assert std.bytes.eq(server.open_udp(datagram.seq, datagram.ciphertext)?, "udp-1")
+        assert (try server.open_udp(datagram.seq, datagram.ciphertext)) is .Err(.Replay)
+        assert !std.bytes.eq(first, datagram.ciphertext)
+
+        let server_reply = server.seal_tcp("pong")?
+        assert std.bytes.eq(client.open_tcp(server_reply)?, "pong")
+    }
+}
+
+test "p2p UDP replay window accepts late packets once and rejects old duplicates" {
+    provide { std.sys.Random.Fixed, bloodchat.crypto.NativeKem, bloodchat.crypto.Crypto.PureBlood, bloodchat.crypto.Crypto.Hybrid } {
+        let (client_keys, server_keys) = test_handshake_keys()?
+        let client = SecureChannel.new(move client_keys)
+        defer SecureChannel.wipe(move client)
+        let server = SecureChannel.new(move server_keys)
+        defer SecureChannel.wipe(move server)
+
+        let packets = Vec.new<SealedDatagram>()
+        for _ in 0..5 {
+            packets.push(client.seal_udp("late")?)
+        }
+        assert std.bytes.eq(server.open_udp(packets[4].seq, packets[4].ciphertext)?, "late")
+        assert std.bytes.eq(server.open_udp(packets[2].seq, packets[2].ciphertext)?, "late")
+        assert std.bytes.eq(server.open_udp(packets[0].seq, packets[0].ciphertext)?, "late")
+        assert (try server.open_udp(packets[2].seq, packets[2].ciphertext)) is .Err(.Replay)
+        assert (try server.open_udp(0, packets[0].ciphertext)) is .Err(.Replay)
+
+        let forged = client.seal_udp("forged")?
+        let forged_ct = forged.ciphertext.clone()
+        forged_ct[forged_ct.len() - 1] = forged_ct[forged_ct.len() - 1] ^ 1
+        assert (try server.open_udp(forged.seq, forged_ct)) is .Err(.Authentication)
+        assert std.bytes.eq(server.open_udp(forged.seq, forged.ciphertext)?, "forged")
+
+        for _ in 0..65 {
+            let future = client.seal_udp("future")?
+            if future.seq == 71 {
+                assert std.bytes.eq(server.open_udp(future.seq, future.ciphertext)?, "future")
+            }
+        }
+        assert (try server.open_udp(packets[4].seq, packets[4].ciphertext)) is .Err(.Replay)
+    }
+}
+
+test "p2p replay window matches a model across randomized sequences" (seed: u64, mut t: std.Tape) {
+    let window = ReplayWindow.new()
+    let seen = Set.new<u64>()
+    let highest = 0u64
+    let have_highest = false
+    let span = 96 + (seed % 3)
+    for _ in 0..128 {
+        let seq = if t.pick(8) == 0 { 0 } else { 1 + t.pick(span) }
+        let expected = if seq == 0 {
+            false
+        } else if !have_highest || seq > highest {
+            true
+        } else {
+            let diff = highest - seq
+            diff < REPLAY_WINDOW && !seen.contains(seq)
+        }
+        assert ReplayWindow.is_replay(window, seq) == !expected
+        if expected {
+            ReplayWindow.record(mut window, seq)
+            seen.insert(seq)
+            if !have_highest || seq > highest {
+                highest = seq
+                have_highest = true
+            }
+        }
+        assert ReplayWindow.is_replay(window, seq)
+    }
+}

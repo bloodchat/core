@@ -1,0 +1,76 @@
+namespace bloodchat.p2p;
+
+priv fn test_secret(seed: u8) -> bloodchat.crypto.SecretKey {
+    let raw = [0u8; 32]
+    raw[0] = seed
+    bloodchat.crypto.SecretKey.take(mut raw)
+}
+
+priv fn test_identity(
+    signing_key: bloodchat.crypto.SecretKey,
+    node_byte: u8,
+    prefix: str,
+) -> bloodchat.core.PeerIdentity needs { bloodchat.crypto.Crypto } fails { bloodchat.core.InvalidPeer } {
+    let bytes = [0u8; 32]
+    bytes[0] = node_byte
+    let base = std.text.repeat(prefix, 51)
+    bloodchat.core.PeerIdentity {
+        node: bloodchat.core.NodeId { bytes },
+        address: bloodchat.core.PeerAddr.parse("${base}q.b32.i2p")?,
+        signing_key: bloodchat.crypto.Crypto.sign_public(signing_key),
+    }
+}
+
+priv fn test_peer(seed: u8, node_byte: u8, prefix: str) -> bloodchat.core.PeerIdentity needs { bloodchat.crypto.Crypto } fails { P2pError } {
+    let signing = test_secret(seed)
+    defer bloodchat.crypto.SecretKey.wipe(move signing)
+    test_identity(signing, node_byte, prefix) catch { _ => fail .Malformed }
+}
+
+/// A real hybrid handshake used by the record-layer unit tests away from sockets.
+priv fn test_handshake_keys() -> (bloodchat.core.SessionKeys, bloodchat.core.SessionKeys) needs { bloodchat.crypto.Crypto } fails { bloodchat.core.HandshakeError, bloodchat.core.InvalidPeer } {
+    let a = test_secret(1)
+    defer bloodchat.crypto.SecretKey.wipe(move a)
+    let b = test_secret(2)
+    defer bloodchat.crypto.SecretKey.wipe(move b)
+    let sa = test_secret(3)
+    defer bloodchat.crypto.SecretKey.wipe(move sa)
+    let sb = test_secret(4)
+    defer bloodchat.crypto.SecretKey.wipe(move sb)
+    let alice = test_identity(a, 1, "a")?
+    let bob = test_identity(b, 2, "b")?
+    let initiator = bloodchat.core.Initiator.start()?
+    let responder = bloodchat.core.Responder.respond(
+        initiator.hello,
+        bob,
+        sb,
+        b,
+    ) catch {
+        e => {
+            bloodchat.core.Initiator.cancel(move initiator)
+            fail e
+        }
+    }
+    let completion = bloodchat.core.Initiator.complete(
+        move initiator,
+        responder.reply,
+        bob,
+        alice,
+        sa,
+        a,
+    ) catch {
+        e => {
+            bloodchat.core.Responder.cancel(move responder)
+            fail e
+        }
+    }
+    let finish = completion.finish.clone()
+    let client = bloodchat.core.Completion.take_keys(move completion)
+    let server = bloodchat.core.Responder.accept(move responder, finish, alice) catch {
+        e => {
+            bloodchat.core.SessionKeys.wipe(move client)
+            fail e
+        }
+    }
+    (client, server)
+}

@@ -1,0 +1,182 @@
+namespace bloodchat.p2p;
+
+/// Versioned direct-transport suite. The outer frame is a `bloodchat.wire`
+/// stream or datagram frame carrying this suite ID.
+pub const SUITE: u16 = 0xBC01
+pub const ENVELOPE_VERSION: u8 = 1
+
+pub const AEAD_TAG: u64 = 16
+/// Largest plaintext that fits in an encrypted TCP stream frame.
+pub const MAX_TCP_PLAINTEXT: u64 = bloodchat.wire.MAX_FRAME - bloodchat.wire.STREAM_HEADER - AEAD_TAG
+/// Largest UDP payload an IPv4 packet can carry: 65535 less the 20-byte IP and
+/// 8-byte UDP headers. This is smaller than `bloodchat.wire.MAX_FRAME`.
+pub const MAX_UDP_PACKET: u64 = 65_507
+/// Largest plaintext that fits in one encrypted UDP packet.
+pub const MAX_UDP_PLAINTEXT: u64 = MAX_UDP_PACKET - bloodchat.wire.DATAGRAM_HEADER - AEAD_TAG
+
+pub const MAX_PROTOCOL_ID: u64 = 255
+pub const MAX_OFFERED_PROTOCOLS: u64 = 64
+
+priv const KIND_OFFER: u8 = 1
+priv const KIND_OPEN: u8 = 2
+priv const KIND_DATA: u8 = 3
+priv const KIND_CLOSE: u8 = 4
+priv const KIND_DATAGRAM: u8 = 5
+
+@derive(Copy, Eq)
+pub enum P2pError {
+    Io,
+    Timeout,
+    Disconnected,
+    Backpressure,
+    TooLarge,
+    Malformed,
+    WrongSuite,
+    WrongVersion,
+    UnexpectedMessage,
+    Crypto,
+    Authentication,
+    Replay,
+    SequenceExhausted,
+    StreamExhausted,
+    Handshake(bloodchat.core.HandshakeError),
+    Mux(bloodchat.core.MuxError),
+    Failed,
+}
+
+/// Decoded authenticated payload. Which variants are legal depends on the
+/// outer lane: datagrams use `Datagram`; TCP streams use the other four.
+pub enum Incoming {
+    Offer { ids: Vec<str> },
+    StreamOpen { stream: bloodchat.core.StreamId, protocol: str },
+    StreamData { stream: bloodchat.core.StreamId, data: Vec<u8> },
+    StreamClosed { stream: bloodchat.core.StreamId },
+    Datagram { protocol: str, data: Vec<u8> },
+}
+
+priv fn require_bytes(raw: [u8], at: u64, count: u64) fails { P2pError } {
+    if at > raw.len() || count > raw.len() - at { fail .Malformed }
+}
+
+priv fn protocol_bytes(id: str) -> u16 fails { P2pError } {
+    if id.len() == 0 { fail .Malformed }
+    if id.len() > MAX_PROTOCOL_ID { fail .TooLarge }
+    id.len().to_u16()
+}
+
+pub fn encode_offer(ids: [str]) -> Vec<u8> fails { P2pError } {
+    if ids.len() > MAX_OFFERED_PROTOCOLS { fail .TooLarge }
+    let out = std.bytes.Bytes.with_capacity(4 + ids.len() * 8)
+    out.push_byte(ENVELOPE_VERSION)
+    out.push_byte(KIND_OFFER)
+    out.push_u16_be(ids.len().to_u16())
+    for id in ids {
+        let n = protocol_bytes(id)?
+        out.push_u16_be(n)
+        out.push_bytes(id)
+    }
+    let result = out.into_vec()
+    if result.len() > MAX_TCP_PLAINTEXT { fail .TooLarge }
+    result
+}
+
+pub fn encode_open(stream: bloodchat.core.StreamId, id: str) -> Vec<u8> fails { P2pError } {
+    let n = protocol_bytes(id)?
+    let out = std.bytes.Bytes.with_capacity(12 + n.to_u64())
+    out.push_byte(ENVELOPE_VERSION)
+    out.push_byte(KIND_OPEN)
+    out.push_u64_be(stream.value)
+    out.push_u16_be(n)
+    out.push_bytes(id)
+    let result = out.into_vec()
+    if result.len() > MAX_TCP_PLAINTEXT { fail .TooLarge }
+    result
+}
+
+pub fn encode_data(stream: bloodchat.core.StreamId, data: [u8]) -> Vec<u8> fails { P2pError } {
+    if data.len() > MAX_TCP_PLAINTEXT - 10 { fail .TooLarge }
+    let out = std.bytes.Bytes.with_capacity(10 + data.len())
+    out.push_byte(ENVELOPE_VERSION)
+    out.push_byte(KIND_DATA)
+    out.push_u64_be(stream.value)
+    out.push_bytes(data)
+    out.into_vec()
+}
+
+pub fn encode_close(stream: bloodchat.core.StreamId) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(10)
+    out.push_byte(ENVELOPE_VERSION)
+    out.push_byte(KIND_CLOSE)
+    out.push_u64_be(stream.value)
+    out.into_vec()
+}
+
+pub fn encode_datagram(id: str, data: [u8]) -> Vec<u8> fails { P2pError } {
+    let n = protocol_bytes(id)?
+    let base = 4 + n.to_u64()
+    if base > MAX_UDP_PLAINTEXT || data.len() > MAX_UDP_PLAINTEXT - base { fail .TooLarge }
+    let out = std.bytes.Bytes.with_capacity(base + data.len())
+    out.push_byte(ENVELOPE_VERSION)
+    out.push_byte(KIND_DATAGRAM)
+    out.push_u16_be(n)
+    out.push_bytes(id)
+    out.push_bytes(data)
+    out.into_vec()
+}
+
+priv fn read_protocol(raw: [u8], at: u64) -> (str, u64) fails { P2pError } {
+    require_bytes(raw, at, 2)?
+    let n = std.bytes.load_u16_be(raw, at).to_u64()
+    if n == 0 || n > MAX_PROTOCOL_ID { fail .Malformed }
+    let start = at + 2
+    require_bytes(raw, start, n)?
+    let id = std.text.from_utf8_slice(raw[start..start + n]) catch { _ => fail .Malformed }
+    (id, start + n)
+}
+
+/// Parses one complete inner envelope. Every length is checked before slicing;
+/// trailing bytes, unknown versions and unknown kinds are rejected.
+pub fn decode_inner(raw: [u8]) -> Incoming fails { P2pError } {
+    if raw.len() > MAX_TCP_PLAINTEXT { fail .TooLarge }
+    if raw.len() < 2 { fail .Malformed }
+    if raw[0] != ENVELOPE_VERSION { fail .WrongVersion }
+    let kind = raw[1]
+    if kind == KIND_OFFER {
+        require_bytes(raw, 2, 2)?
+        let count = std.bytes.load_u16_be(raw, 2).to_u64()
+        if count > MAX_OFFERED_PROTOCOLS { fail .TooLarge }
+        let ids = Vec.with_capacity<str>(count)
+        let cursor = 4u64
+        for _ in 0..count {
+            let (id, next) = read_protocol(raw, cursor)?
+            ids.push(move id)
+            cursor = next
+        }
+        if cursor != raw.len() { fail .Malformed }
+        return .Offer { ids }
+    }
+    if kind == KIND_OPEN {
+        require_bytes(raw, 2, 10)?
+        let stream = bloodchat.core.StreamId { value: std.bytes.load_u64_be(raw, 2) }
+        let (id, next) = read_protocol(raw, 10)?
+        if next != raw.len() { fail .Malformed }
+        return .StreamOpen { stream, protocol: id }
+    }
+    if kind == KIND_DATA {
+        require_bytes(raw, 2, 8)?
+        let stream = bloodchat.core.StreamId { value: std.bytes.load_u64_be(raw, 2) }
+        return .StreamData { stream, data: raw[10..].to_vec() }
+    }
+    if kind == KIND_CLOSE {
+        require_bytes(raw, 2, 8)?
+        if raw.len() != 10 { fail .Malformed }
+        return .StreamClosed {
+            stream: bloodchat.core.StreamId { value: std.bytes.load_u64_be(raw, 2) },
+        }
+    }
+    if kind == KIND_DATAGRAM {
+        let (id, next) = read_protocol(raw, 2)?
+        return .Datagram { protocol: id, data: raw[next..].to_vec() }
+    }
+    fail .Malformed
+}

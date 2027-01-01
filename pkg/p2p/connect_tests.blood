@@ -1,0 +1,377 @@
+namespace bloodchat.p2p;
+
+priv const CONNECT_TIMEOUT_NS: u64 = 5_000_000_000
+
+priv const KEM_GENERATE: u8 = 1
+priv const KEM_ENCAP: u8 = 2
+priv const KEM_DECAP: u8 = 3
+
+/// One ML-KEM call from a peer thread. `side` picks the reply channel.
+priv struct KemRequest {
+    side: u8,
+    op: u8,
+    first: Vec<u8>,
+    second: Vec<u8>,
+}
+
+priv struct KemReply {
+    rc: i32,
+    first: Vec<u8>,
+    second: Vec<u8>,
+}
+
+/// The native ML-KEM binding cannot be used from worker threads, while
+/// `connect` and `accept` each block a thread. This layer forwards their calls
+/// to the test's main thread, which runs the real ML-KEM-768 code.
+priv layer ForwardedKem(
+    side: u8,
+    requests: std.sync.Shared<std.sync.Channel<KemRequest>>,
+    replies: std.sync.Shared<std.sync.Channel<KemReply>>,
+): bloodchat.crypto.KemBackend {
+    fn generate(mut pk: [u8], mut sk: [u8], coins: [u8]) -> i32 {
+        let empty: Vec<u8> = []
+        let reply = forward_kem(requests, replies, KemRequest { side, op: KEM_GENERATE, first: coins.to_vec(), second: empty })
+        copy_kem_reply(reply, mut pk, mut sk)
+    }
+
+    fn encap(mut ct: [u8], mut ss: [u8], pk: [u8], coins: [u8]) -> i32 {
+        let reply = forward_kem(requests, replies, KemRequest { side, op: KEM_ENCAP, first: pk.to_vec(), second: coins.to_vec() })
+        copy_kem_reply(reply, mut ct, mut ss)
+    }
+
+    fn decap(mut ss: [u8], ct: [u8], sk: [u8]) -> i32 {
+        let reply = forward_kem(requests, replies, KemRequest { side, op: KEM_DECAP, first: ct.to_vec(), second: sk.to_vec() })
+        let none: Vec<u8> = []
+        copy_kem_reply(reply, mut ss, mut none)
+    }
+}
+
+priv fn release_channel<T: std.Portable>(move shared: std.sync.Shared<std.sync.Channel<T>>) {
+    std.sync.Shared.release_with(move shared) { move ch => std.sync.Channel.release(move ch) }
+}
+
+priv fn forward_kem(
+    requests: std.sync.Shared<std.sync.Channel<KemRequest>>,
+    replies: std.sync.Shared<std.sync.Channel<KemReply>>,
+    request: KemRequest,
+) -> KemReply {
+    let sent = requests.with(|ch| ch.send(request.clone()) is .Ok(_))
+    let got: Option<KemReply> = if sent {
+        replies.with(|ch| match ch.recv_timeout(CONNECT_TIMEOUT_NS) {
+            .Ok(reply) => .Some(reply),
+            .Err(_) => .None,
+        })
+    } else {
+        .None
+    }
+    got ?? KemReply { rc: -1, first: [], second: [] }
+}
+
+priv fn copy_kem_reply(reply: KemReply, mut first: [u8], mut second: [u8]) -> i32 {
+    if reply.rc != 0 { return reply.rc }
+    if reply.first.len() != first.len() || reply.second.len() != second.len() { return -1 }
+    for i in 0..first.len() { first[i] = reply.first[i] }
+    for i in 0..second.len() { second[i] = reply.second[i] }
+    0
+}
+
+priv fn run_native_kem(request: KemRequest) -> KemReply needs { bloodchat.crypto.NativeKem } {
+    let (first_len, second_len) = if request.op == KEM_GENERATE {
+        (1184u64, 2400u64)
+    } else if request.op == KEM_ENCAP {
+        (1088u64, 32u64)
+    } else {
+        (32u64, 0u64)
+    }
+    let first = Vec.filled<u8>(first_len, 0u8)
+    let second = Vec.filled<u8>(second_len, 0u8)
+    let rc = if request.op == KEM_GENERATE {
+        bloodchat.crypto.NativeKem.generate(mut first, mut second, request.first)
+    } else if request.op == KEM_ENCAP {
+        bloodchat.crypto.NativeKem.encap(mut first, mut second, request.first, request.second)
+    } else {
+        bloodchat.crypto.NativeKem.decap(mut first, request.first, request.second)
+    }
+    KemReply { rc, first, second }
+}
+
+priv struct ThreadRecorder {
+    protocol: str,
+    chunks: Vec<Vec<u8>> = [],
+    packets: Vec<Vec<u8>> = [],
+}
+
+impl bloodchat.core.Extension for ThreadRecorder {
+    fn protocol_id(ext: ThreadRecorder) -> str { ext.protocol.clone() }
+
+    fn on_peer_connected(mut _ext: ThreadRecorder, _peer: bloodchat.core.NodeId) {}
+
+    fn on_stream_open(mut _ext: ThreadRecorder, _peer: bloodchat.core.NodeId, _stream: bloodchat.core.StreamId) {}
+
+    fn on_stream_data(mut ext: ThreadRecorder, _peer: bloodchat.core.NodeId, _stream: bloodchat.core.StreamId, data: [u8]) {
+        ext.chunks.push(data.to_vec())
+    }
+
+    fn on_datagram(mut ext: ThreadRecorder, _peer: bloodchat.core.NodeId, data: [u8]) {
+        ext.packets.push(data.to_vec())
+    }
+
+    fn on_tick(mut _ext: ThreadRecorder, _now_ns: u64) {}
+}
+
+priv struct ThreadContext {
+    local: bloodchat.core.PeerIdentity,
+    expected: bloodchat.core.PeerIdentity,
+    registry: bloodchat.core.ExtensionRegistry<ThreadRecorder>,
+}
+
+priv fn thread_context(role: bloodchat.core.MuxRole) -> ThreadContext needs { bloodchat.crypto.Crypto } fails { P2pError } {
+    let alice = test_peer(1, 1, "a")?
+    let bob = test_peer(2, 2, "b")?
+    let peer = match role {
+        .Initiator => bob.node,
+        .Responder => alice.node,
+    }
+    let local = match role {
+        .Initiator => alice.clone(),
+        .Responder => bob.clone(),
+    }
+    let expected = match role {
+        .Initiator => bob.clone(),
+        .Responder => alice.clone(),
+    }
+    let registry = bloodchat.core.ExtensionRegistry.new<ThreadRecorder>(
+        peer,
+        role,
+        4,
+    )
+    registry.register(ThreadRecorder { protocol: "bc/dm/1" }) catch { e => fail .Mux(e) }
+    registry.register(ThreadRecorder { protocol: "bc/files/1" }) catch { e => fail .Mux(e) }
+    ThreadContext { local, expected, registry }
+}
+
+priv fn run_connect_server(
+    listener_raw: i32,
+    udp_raw: i32,
+    peer_udp: std.sys.SocketAddr,
+    timeout_ns: u64,
+) -> () needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, bloodchat.crypto.Crypto,
+} fails { P2pError } {
+    let context = thread_context(.Responder)?
+    let ThreadContext { local, expected, registry } = context
+    let dh_key = test_secret(4)
+    let signing_key = test_secret(2)
+    let listener = std.os.from_raw(listener_raw)
+    defer std.sys.Net.close_quiet(move listener)
+    let udp = std.os.from_raw(udp_raw)
+    let conn = PeerConn.accept(
+        listener,
+        move udp,
+        peer_udp,
+        local,
+        expected,
+        move dh_key,
+        move signing_key,
+        move registry,
+        timeout_ns,
+    )?
+    defer PeerConn.close(move conn)
+
+    let reply = conn.open_stream("bc/files/1", timeout_ns)?
+    assert reply.value == 0
+    conn.send_stream(reply, "server-stream", timeout_ns)?
+    conn.send_datagram("bc/files/1", "server-dgram", timeout_ns)?
+
+    let count = 0u64
+    while count < 3 {
+        match conn.recv_next(timeout_ns)? {
+            .StreamOpened { stream, protocol } => {
+                assert stream.value == 1 && protocol == "bc/dm/1"
+                count += 1
+            }
+            .StreamData { stream, protocol } => {
+                assert stream.value == 1 && protocol == "bc/dm/1"
+                count += 1
+            }
+            .Datagram { protocol } => {
+                assert protocol == "bc/dm/1"
+                count += 1
+            }
+            _ => assert false,
+        }
+    }
+
+    let chunks = conn.with_handler("bc/dm/1", |mut h| h.chunks.clone())?
+    let packets = conn.with_handler("bc/dm/1", |mut h| h.packets.clone())?
+    assert chunks.len() == 1 && std.bytes.eq(chunks[0], "client-stream")
+    assert packets.len() == 1 && std.bytes.eq(packets[0], "client-dgram")
+}
+
+priv fn run_connect_client(
+    tcp_addr: std.sys.SocketAddr,
+    udp_raw: i32,
+    peer_udp: std.sys.SocketAddr,
+    timeout_ns: u64,
+) -> () needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, bloodchat.crypto.Crypto,
+} fails { P2pError } {
+    let context = thread_context(.Initiator)?
+    let ThreadContext { local, expected, registry } = context
+    let dh_key = test_secret(3)
+    let signing_key = test_secret(1)
+    let conn = PeerConn.connect(
+        tcp_addr,
+        std.os.from_raw(udp_raw),
+        peer_udp,
+        local,
+        expected,
+        move dh_key,
+        move signing_key,
+        move registry,
+        timeout_ns,
+    )?
+    defer PeerConn.close(move conn)
+
+    let stream = conn.open_stream("bc/dm/1", timeout_ns)?
+    assert stream.value == 1
+    conn.send_stream(stream, "client-stream", timeout_ns)?
+    conn.send_datagram("bc/dm/1", "client-dgram", timeout_ns)?
+
+    let count = 0u64
+    while count < 3 {
+        match conn.recv_next(timeout_ns)? {
+            .StreamOpened { stream: got, protocol } => {
+                assert got.value == 0 && protocol == "bc/files/1"
+                count += 1
+            }
+            .StreamData { stream: got, protocol } => {
+                assert got.value == 0 && protocol == "bc/files/1"
+                count += 1
+            }
+            .Datagram { protocol } => {
+                assert protocol == "bc/files/1"
+                count += 1
+            }
+            _ => assert false,
+        }
+    }
+
+    let chunks = conn.with_handler("bc/files/1", |mut h| h.chunks.clone())?
+    let packets = conn.with_handler("bc/files/1", |mut h| h.packets.clone())?
+    assert chunks.len() == 1 && std.bytes.eq(chunks[0], "server-stream")
+    assert packets.len() == 1 && std.bytes.eq(packets[0], "server-dgram")
+}
+
+priv fn open_loopback_listener_raw(addr: std.sys.SocketAddr) -> (i32, u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true })?
+    errdefer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    (std.os.into_raw(move listener), port)
+}
+
+priv fn bind_loopback_udp_raw(addr: std.sys.SocketAddr) -> (i32, u16) needs { std.sys.Net } fails { P2pError, std.sys.IoError } {
+    let fd = bind_udp(addr)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    let port = std.sys.Net.local_port(fd)?
+    (std.os.into_raw(move fd), port)
+}
+
+test "live connect and accept run the real ML-KEM-768 handshake and a working session" {
+    provide {
+        std.sys.Env.Snapshot,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.tasks.PoolTasks,
+        bloodchat.crypto.NativeKem,
+    } {
+        let loopback = std.sys.SocketAddr.V4 {
+            ip: std.sys.Ipv4Addr.LOCALHOST,
+            port: 0,
+        }
+        let (raw_listener, tcp_port) = open_loopback_listener_raw(loopback)?
+        let (raw_server_udp, server_udp_port) = bind_loopback_udp_raw(loopback)?
+        let (raw_client_udp, client_udp_port) = bind_loopback_udp_raw(loopback)?
+        let tcp_addr = std.sys.SocketAddr.V4 {
+            ip: std.sys.Ipv4Addr.LOCALHOST,
+            port: tcp_port,
+        }
+        let server_udp_addr = std.sys.SocketAddr.V4 {
+            ip: std.sys.Ipv4Addr.LOCALHOST,
+            port: server_udp_port,
+        }
+        let client_udp_addr = std.sys.SocketAddr.V4 {
+            ip: std.sys.Ipv4Addr.LOCALHOST,
+            port: client_udp_port,
+        }
+
+        let requests = std.sync.Shared.new(std.sync.Channel.new<KemRequest>(4))
+        defer release_channel(move requests)
+        let server_replies = std.sync.Shared.new(std.sync.Channel.new<KemReply>(4))
+        defer release_channel(move server_replies)
+        let client_replies = std.sync.Shared.new(std.sync.Channel.new<KemReply>(4))
+        defer release_channel(move client_replies)
+
+        let served: Vec<u8> = []
+        scope {
+            let server_task = fork {
+                provide {
+                    bloodchat.crypto.Crypto.PureBlood,
+                    bloodchat.crypto.Crypto.WithKem,
+                    ForwardedKem(0, requests, server_replies),
+                } {
+                    run_connect_server(
+                        raw_listener,
+                        raw_server_udp,
+                        client_udp_addr,
+                        CONNECT_TIMEOUT_NS,
+                    )?
+                }
+            }
+            let client_task = fork {
+                provide {
+                    bloodchat.crypto.Crypto.PureBlood,
+                    bloodchat.crypto.Crypto.WithKem,
+                    ForwardedKem(1, requests, client_replies),
+                } {
+                    run_connect_client(
+                        tcp_addr,
+                        raw_client_udp,
+                        server_udp_addr,
+                        CONNECT_TIMEOUT_NS,
+                    )?
+                }
+            }
+            // Both peers time out on their own, so this loop always ends.
+            while !server_task.is_finished() || !client_task.is_finished() {
+                let next: Option<KemRequest> = requests.with(|ch| match ch.recv_timeout(5_000_000) {
+                    .Ok(request) => .Some(request),
+                    .Err(_) => .None,
+                })
+                match next {
+                    .Some(request) => {
+                        let reply = run_native_kem(request)
+                        assert reply.rc == 0
+                        served.push(request.op)
+                        let delivered = if request.side == 0 {
+                            server_replies.with(|ch| ch.send(reply.clone()) is .Ok(_))
+                        } else {
+                            client_replies.with(|ch| ch.send(reply.clone()) is .Ok(_))
+                        }
+                        assert delivered
+                    }
+                    .None => {}
+                }
+            }
+            let server_result = std.tasks.Task.join(move server_task)
+            let client_result = std.tasks.Task.join(move client_task)
+            server_result?
+            client_result?
+        }
+        // The handshake used exactly one native key generation, one
+        // encapsulation and one decapsulation.
+        assert std.bytes.eq(served, [KEM_GENERATE, KEM_ENCAP, KEM_DECAP])
+    }
+}
