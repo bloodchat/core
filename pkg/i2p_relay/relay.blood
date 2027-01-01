@@ -237,9 +237,9 @@ priv fn naming_lookup_until(fd: std.os.Fd, name: str, deadline: u64) -> str need
 }
 
 /// What `SamRelayBackendForSession` uses of a session, in a form that tasks can share. The session
-/// still owns and closes the two sockets. Its lock is held during each name lookup, because
-/// replies on the control socket don't say which lookup they answer. `SamSession.close` sets
-/// `closed`, so a later send can't reach another socket that got the same number.
+/// still owns and closes the two sockets. Its lock is held during each name lookup, so that tasks
+/// can't read each other's replies. `SamSession.close` sets `closed`, so a later send can't reach
+/// another socket that got the same number, nor a later stream use a newer session with the same ID.
 pub struct SamLink {
     priv closed: bool,
     priv control: i32,
@@ -729,6 +729,8 @@ pub layer SamRelayBackendForSession(
                 break
             }
         }
+        // If the lock is taken, a lookup is running and the session is still open.
+        if link.try_with_mutex(|mut l: SamLink| { l.closed }) is .Some(true) { fail .Closed }
         let stream = open_stream_on(route.endpoint, route.stream_sub_id, peer, dest_override) catch { e => fail sam_error_to_transport(e) }
         let SamStream { fd, peer: _ } = stream
         let raw_fd = std.os.into_raw(move fd)
