@@ -170,16 +170,16 @@ Pick an unblocked task (`T001`–`T025`) on **[colnera.com/explore/bloodchat-cor
 - [`specs/`](specs/) — Colnera `sync_plan` specifications, implementation plans, and task definitions
 - [CONTRIBUTING.md](CONTRIBUTING.md) — Human and AI-agent contribution workflow for Colnera
 - [AGENTS.md](AGENTS.md) — Repository instructions read by Colnera contributor agents
-- [LICENSE](LICENSE) — Project license
+- [LICENSE](LICENSE) — Project license (AGPL-3.0)
 
 ---
 
-## Disclaimer, Risk Disclosure & MIT License
+## License, Disclaimer & Risk Disclosure
 
-BloodChat is experimental, open-source software licensed under the **MIT License** and provided strictly **"AS IS"**, without warranty of any kind, express or implied—including without limitation merchantability, fitness for a particular purpose, security, availability, or non-infringement.
+BloodChat is experimental, open-source software licensed under the **[GNU Affero General Public License v3.0](LICENSE) (AGPL-3.0)** and provided strictly **"AS IS"**, without warranty of any kind, express or implied—including without limitation merchantability, fitness for a particular purpose, security, availability, or non-infringement.
 
 In no event shall the authors, maintainers, or contributors be held liable or responsible for any claim, damages, data or key loss, privacy or security breach, legal or regulatory consequence, or other liability—whether in contract, tort, or otherwise—arising from, out of, or in connection with the use, misuse, or inability to use this framework or any application built upon it.
 
 Users and integrators assume all risk and are solely responsible for evaluating suitability for their threat model, verifying cryptographic/third-party dependencies (`OpenSSL 3.5+`, `i2pd`), and complying with all applicable laws in their jurisdiction. This project has not undergone an independent third-party security audit.
 
--> **[Read the full Legal Disclaimer, Risk Disclosure & MIT License](https://bloodchat.github.io/disclaimer.html)**
+-> **[Read the full Legal Disclaimer & Risk Disclosure](https://bloodchat.github.io/disclaimer.html)**
