@@ -1211,6 +1211,182 @@ test "every relay backend closes its open streams once when it goes out of scope
     }
 }
 
+// Streams that reached `echo_router`, and those whose client then hung up.
+@derive(Copy)
+priv struct EchoLog { opened: u64, ended: u64 }
+
+// A router on real sockets for any number of open streams. It sends stream data back, except that
+// it stops reading a stream for good once it gets data starting with '!'. It gives up after ten
+// seconds and closes everything, so that a client that waits for ever fails its test.
+priv fn echo_router(tcp: std.os.Fd, stop: std.sync.WaitFlag, log: std.sync.Shared<std.sync.Mutex<EchoLog>>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let conns = std.BTreeMap.new<u64, std.os.Fd>()
+    defer close_conns(move conns)
+    let streams: Vec<bool> = []
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    let readable = std.sys.Interest.of(.Readable)
+    std.sys.Poll.register_fd(mut poller, tcp.borrow(), std.sys.Token { raw: 0 }, readable)?
+    let events: Vec<std.sys.PollEvent> = []
+    let give_up = std.sys.Clock.now() + 10000000000
+    while !stop.is_set() && std.sys.Clock.now() < give_up {
+        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(10000000))?
+        for ev in events {
+            if ev.token.raw == 0 {
+                let conn = std.sys.Net.accept(tcp)?
+                let added = try std.sys.Poll.register_fd(mut poller, conn.borrow(), std.sys.Token { raw: streams.len() + 1 }, readable)
+                keep_conn(mut conns, streams.len(), move conn)
+                streams.push(false)
+                added?
+                continue
+            }
+            let at = ev.token.raw - 1
+            let .Some(fd) = conns.remove(at) else { continue }
+            // The client waits for each reply, so this is one whole command.
+            let got = std.bytes.Bytes.new()
+            if (std.sys.Net.recv_upto(fd, mut got, 65536) ?? 0) == 0 {
+                if streams[at] { log.with_mutex(|mut e: EchoLog| { e.ended += 1 }) }
+                std.sys.Net.close_quiet(move fd)
+                continue
+            }
+            let text = got.to_str() ?? ""
+            let reply = if streams[at] { text } else { echo_reply(text) }
+            if !streams[at] && text.starts_with("STREAM CONNECT") {
+                streams[at] = true
+                log.with_mutex(|mut e: EchoLog| { e.opened += 1 })
+            }
+            if text.starts_with("!") {
+                let _ = try std.sys.Poll.deregister_fd(mut poller, fd.borrow())
+            } else {
+                let _ = try std.sys.Net.send(fd, reply)
+            }
+            keep_conn(mut conns, at, move fd)
+        }
+    }
+}
+
+priv fn echo_reply(command: str) -> str {
+    if command.starts_with("HELLO") { return "HELLO REPLY RESULT=OK VERSION=3.3\n" }
+    if command.starts_with("SESSION") { return "SESSION STATUS RESULT=OK DESTINATION=${router_key(0, true)}\n" }
+    if command.starts_with("NAMING") { return "NAMING REPLY RESULT=OK NAME=x VALUE=${router_key(0, false)}\n" }
+    "STREAM STATUS RESULT=OK\n"
+}
+
+// Waits up to five seconds for the clients of `count` streams to hang up.
+priv fn streams_ended(log: std.sync.Shared<std.sync.Mutex<EchoLog>>, count: u64) -> bool needs { std.sys.Clock } {
+    let give_up = std.sys.Clock.now() + 5000000000
+    while std.sys.Clock.now() < give_up {
+        if log.with_mutex(|mut e: EchoLog| { e.opened == count && e.ended == count }) { return true }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    false
+}
+
+test "the router sees every stream end when its backend does" {
+    let peer = peer_addr_from_i2p_destination(router_key(0, false))?
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        for case in 0..3 {
+            for broken in [false, true] {
+                let log = std.sync.Shared.new_mutex(EchoLog { opened: 0, ended: 0 })
+                defer std.sync.Shared.release_mutex(move log)
+                let stop = std.sync.WaitFlag.new()
+                defer std.sync.WaitFlag.close(move stop)
+                let (endpoint, tcp, udp) = open_router()?
+                defer std.sys.Net.close_quiet(move tcp)
+                defer std.sys.Net.close_quiet(move udp)
+                scope {
+                    let router = fork { echo_router(tcp, stop, log)? }
+                    defer { let _ = std.tasks.Task.join(move router) }
+                    defer stop.notify_all()
+                    let done: Option<bool> = match case {
+                        0 => {
+                            let session = SamSession.connect(endpoint, "bc", "TRANSIENT")?
+                            defer SamSession.close(move session)
+                            let got: Option<bool> = try { provide { SamRelayBackendForSession(session.link, []) } { leave_streams_open(peer, broken)? }; true }
+                            // The streams end with the backend, and the caller's session goes on.
+                            assert streams_ended(log, 3)
+                            assert session.naming_lookup("ME")? == router_key(0, false)
+                            got
+                        }
+                        1 => try { provide { SamRelayBackendWithOptions(endpoint, "bc", "TRANSIENT", [], []) } { leave_streams_open(peer, broken)? }; true }
+                        _ => try { provide { SamRelayBackend(endpoint, "bc", "TRANSIENT") } { leave_streams_open(peer, broken)? }; true }
+                    }
+                    assert (done is .None) == broken
+                    assert streams_ended(log, 3)
+                }
+            }
+        }
+    }
+}
+
+// Leaves one stream waiting in a send or a receive, uses the backend for other things, then closes
+// the waiting stream.
+priv fn work_beside_slow_stream(peer: bloodchat.core.PeerAddr, log: std.sync.Shared<std.sync.Mutex<NetAudit>>, sending: bool) needs { RelayBackend, std.sys.Clock, std.tasks.Tasks } fails { bloodchat.core.TransportError } {
+    let slow = RelayBackend.open_stream(peer)?
+    let other = RelayBackend.open_stream(peer)?
+    // More than the sockets can buffer.
+    let much: Vec<u8> = std.Vec.filled(if sending { 67108864 } else { 0 }, '!')
+    scope {
+        let waiting = fork {
+            if sending { RelayBackend.send_stream(peer, slow, much)?; "sent" } else {
+                let got = RelayBackend.recv_stream(peer, slow, 64)?
+                if got.is_empty() { "ended" } else { "data" }
+            }
+        }
+        let give_up = std.sys.Clock.now() + 5000000000
+        while log.with_mutex(|mut a: NetAudit| { a.busy }) == 0 && std.sys.Clock.now() < give_up { std.sys.Clock.sleep(std.time.millis(1)) }
+
+        let worked = try {
+            RelayBackend.send_stream(peer, other, "hello")?
+            if !std.bytes.eq(RelayBackend.recv_stream(peer, other, 64)?, "hello") { fail bloodchat.core.TransportError.Closed }
+            RelayBackend.close_stream(peer, RelayBackend.open_stream(peer)?)?
+            RelayBackend.send_datagram(peer, "voice")?
+        }
+        let still_waiting = !std.tasks.Task.is_finished(waiting) && log.with_mutex(|mut a: NetAudit| { a.busy }) == 1
+
+        let start = std.sys.Clock.now()
+        let closed = try RelayBackend.close_stream(peer, slow)
+        let ended = std.tasks.Task.join(move waiting)
+        let took = std.sys.Clock.now() - start
+        assert worked is .Ok(_)
+        assert still_waiting
+        assert closed is .Ok(_)
+        if sending { assert ended is .Err(.Unreachable) } else { assert ended is .Ok(how) && how == "ended" }
+        assert took < 3000000000
+        assert (try RelayBackend.send_stream(peer, slow, "x")) is .Err(.Closed)
+        assert (try RelayBackend.recv_stream(peer, slow, 1)) is .Err(.Closed)
+    }
+}
+
+// Only this backend can be shared by tasks. The other two keep their streams in the same way.
+test "a stream that waits holds up nothing else, and closing it ends the wait" {
+    let peer = peer_addr_from_i2p_destination(router_key(0, false))?
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        for sending in [false, true] {
+            let seen = std.sync.Shared.new_mutex(EchoLog { opened: 0, ended: 0 })
+            defer std.sync.Shared.release_mutex(move seen)
+            let log = new_audit()
+            defer std.sync.Shared.release_mutex(move log)
+            let stop = std.sync.WaitFlag.new()
+            defer std.sync.WaitFlag.close(move stop)
+            let (endpoint, tcp, udp) = open_router()?
+            defer std.sys.Net.close_quiet(move tcp)
+            defer std.sys.Net.close_quiet(move udp)
+            scope {
+                let router = fork { echo_router(tcp, stop, seen)? }
+                defer { let _ = std.tasks.Task.join(move router) }
+                defer stop.notify_all()
+                provide { AuditNet(log) } {
+                    let session = SamSession.connect(endpoint, "bc", "TRANSIENT")?
+                    defer SamSession.close(move session)
+                    provide { SamRelayBackendForSession(session.link, []) } { work_beside_slow_stream(peer, log, sending)? }
+                }
+            }
+            // Each socket was closed once, the slow stream's too.
+            check_closed(log)
+        }
+    }
+}
+
 // Answers one client's commands with `replies`, then stays silent until the client hangs up.
 // It waits before each reply, or with `drip` before each byte, for the time at the same place in `waits_ms`.
 priv fn slow_router(tcp: std.os.Fd, replies: Vec<Vec<u8>>, waits_ms: [i64; 5], drip: bool) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
