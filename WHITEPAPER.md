@@ -4,7 +4,7 @@
 
 **Version:** 0.6 (Modular P2P + I2P Blind Relay)  
 **Date:** December 2026  
-**Target Language:** [Blood](https://github.com/anomalyco/blood) (`v0.0.29+`)
+**Target Language:** [Blood](https://github.com/anomalyco/blood) (`v0.0.30+`)
 
 ---
 
@@ -84,7 +84,7 @@ pub trait Extension {
 
 ## 5. `service Crypto` Boundary, C-ABI & Verification
 
-Blood (`v0.0.29`) is pre-alpha and its pure-Blood cryptography (`std.crypto`) is **unaudited**:
+Blood (`v0.0.30`) is pre-alpha and its pure-Blood cryptography (`std.crypto`) is **unaudited**:
 - **`Crypto.PureBlood`:** Zero-dependency development and deterministic tests.
 - **`Crypto.Audited`:** Production builds bind audited native libraries (**OpenSSL 3.5+** with native `X25519`, `ML-KEM-768`, `ML-DSA-65`, `ChaCha20-Poly1305`, or `libsodium + liboqs`) via Blood FFI.
 
