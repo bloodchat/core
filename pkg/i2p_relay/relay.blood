@@ -35,7 +35,7 @@ priv const UNKNOWN_NS: u64 = 30000000000
 // takes longer.
 priv const SEND_NS: u64 = 2000000000
 
-// How often a lookup that waits for its turn tries again (5 ms).
+// How often a task that waits for the control connection tries again (5 ms).
 priv const TURN_NS: u64 = 5000000
 
 // The longest PING text that is answered. Java I2P sends a number.
@@ -539,9 +539,26 @@ priv fn loss_reason(e: SamError) -> Option<str> {
 }
 
 priv fn lose_session(mut c: SamControl, link: std.sync.Shared<std.sync.Mutex<SamLink>>, reason: str) needs { std.sys.Net } {
+    // First the state: once the socket closes, the router ends the streams too, and their tasks ask why.
+    end_link(link, .Lost { reason: reason.clone() })
     let fd = Option.take(mut c.fd)
     if move fd is .Some(open) { std.sys.Net.close_quiet(move open) }
-    end_link(link, .Lost { reason: reason.clone() })
+}
+
+// The error to report when a stream failed with `e`. A session that ends takes its streams with it, and
+// is then the reason.
+priv fn stream_error(link: std.sync.Shared<std.sync.Mutex<SamLink>>, e: SamError) -> SamError needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let control = link.with_mutex(|mut l: SamLink| { l.control.share() })
+    let give_up = deadline_in(2 * TEND_NS)
+    while (try check_link(link)) is .Ok(_) {
+        // If the lock is taken, another task is reading and may be about to learn it.
+        if control.try_with_mutex(|mut c: SamControl| { read_waiting(mut c, link) }) is .Some(_) { break }
+        if std.tasks.scope_cancelled() || std.sys.Clock.now() >= give_up { break }
+        std.sys.Clock.sleep(std.time.nanos(TURN_NS))
+    }
+    release_control(move control)
+    if (try check_link(link)) is .Err(ended) { return ended.clone() }
+    e.clone()
 }
 
 priv fn end_link(link: std.sync.Shared<std.sync.Mutex<SamLink>>, state: LinkState) needs { std.sys.Net } {
@@ -943,7 +960,7 @@ priv fn open_link_stream(
     dest_override: str,
 ) -> SamStream needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { SamError } {
     tend(link)?
-    let stream = open_stream_on(endpoint, stream_sub_id, peer, dest_override)?
+    let stream = open_stream_on(endpoint, stream_sub_id, peer, dest_override) catch { e => fail stream_error(link, e) }
     let open = try check_link(link)
     if open is .Err(e) {
         SamStream.close(move stream)
@@ -1030,17 +1047,11 @@ pub fn SamSession.accept_stream(
     session: SamSession,
 ) -> SamStream needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { SamError } {
     tend(session.link)?
-    let pending = prepare_accept_stream(session.endpoint, session.stream_sub_id)?
+    let pending = prepare_accept_stream(session.endpoint, session.stream_sub_id) catch { e => fail stream_error(session.link, e) }
     wait_readable(pending.fd, session.link, deadline_in(DEFAULT_SAM_ACCEPT_TIMEOUT_NS)) catch {
         e => { SamAcceptPending.cancel(move pending); fail e }
     }
-    finish_accept_stream(move pending) catch {
-        e => {
-            // A session that ends takes its waiting streams with it, and is then the reason.
-            look(session.link, session.link.with_mutex(|mut l: SamLink| { try control_of(l) })?)?
-            fail e
-        }
-    }
+    finish_accept_stream(move pending) catch { e => fail stream_error(session.link, e) }
 }
 
 /// Sends an opaque PQ-encrypted datagram via the SAMv3.3 UDP bridge on loopback. If the router can't

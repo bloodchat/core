@@ -18,6 +18,8 @@ priv struct Habits {
     mute: str,
     hold_connect: bool,
     hang_up: bool,
+    // Ends the session at the first command that starts with this.
+    end_at: str,
     // Reads nothing from connections any more.
     deaf: bool,
     // A stream from peer 1 reaches the last STREAM ACCEPT.
@@ -28,6 +30,8 @@ priv struct Habits {
     pings: u64,
     gave_up: bool,
     connects: u64,
+    accepts: u64,
+    ended: bool,
     streams_ended: u64,
     packets: Vec<Vec<u8>>,
     client_udp: u16,
@@ -35,8 +39,8 @@ priv struct Habits {
 
 priv fn habits(dialect: Dialect) -> std.sync.Shared<std.sync.Mutex<Habits>> {
     std.sync.Shared.new_mutex(Habits {
-        dialect, idle_ns: std.u64.MAX, before_reply: [], push: [], mute: "", hold_connect: false, hang_up: false, deaf: false, arrive: false,
-        lookups: [], pongs: [], pings: 0, gave_up: false, connects: 0, streams_ended: 0, packets: [], client_udp: 0,
+        dialect, idle_ns: std.u64.MAX, before_reply: [], push: [], mute: "", hold_connect: false, hang_up: false, end_at: "", deaf: false, arrive: false,
+        lookups: [], pongs: [], pings: 0, gave_up: false, connects: 0, accepts: 0, ended: false, streams_ended: 0, packets: [], client_udp: 0,
     })
 }
 
@@ -78,7 +82,7 @@ priv fn habit_reply(mut h: Habits, line: str) -> Reply {
             })
         }
         "STREAM CONNECT" => { h.connects += 1; answer("STREAM STATUS RESULT=OK\n") }
-        "STREAM ACCEPT" => answer("STREAM STATUS RESULT=OK\n")
+        "STREAM ACCEPT" => { h.accepts += 1; answer("STREAM STATUS RESULT=OK\n") }
         _ => {
             if cmd.verb == "PONG" {
                 let text = cmd.get("PAYLOAD") ?? ""
@@ -143,6 +147,13 @@ priv fn run_habits(tcp: std.os.Fd, udp: std.os.Fd, stop: std.sync.WaitFlag, st: 
                 continue
             }
             if line.starts_with("SESSION CREATE") { control = .Some(at) }
+            let fatal = st.with_mutex(|mut h: Habits| { !h.end_at.is_empty() && line.starts_with(h.end_at) })
+            if fatal && control is .Some(session) {
+                send_text(conns, session, "SESSION STATUS RESULT=I2P_ERROR MESSAGE=\"shutting down\"\n")
+                std.sys.Net.close_quiet(move fd)
+                end = true
+                continue
+            }
             if control == .Some(at) { heard = std.sys.Clock.now() }
             let reply = st.with_mutex(|mut h: Habits| { habit_reply(mut h, line) })
             if line.starts_with("PONG") { asked = false }
@@ -181,6 +192,7 @@ priv fn run_habits(tcp: std.os.Fd, udp: std.os.Fd, stop: std.sync.WaitFlag, st: 
         if end {
             control = .None
             std.Vec.drain_with(std.BTreeMap.into_values(std.mem.replace(mut conns, std.BTreeMap.new()))) { move fd => std.sys.Net.close_quiet(move fd) }
+            st.with_mutex(|mut h: Habits| { h.ended = true })
         }
     }
 }
@@ -572,6 +584,97 @@ test "a lost session ends every wait with a clear error and carries nothing more
     }
 }
 
+test "a stream that fails because the session ended says so" {
+    let peer = peer_addr_from_i2p_destination(router_key(1, false))?
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        // The session ends while a stream is being set up.
+        for command in ["STREAM CONNECT", "STREAM ACCEPT"] {
+            let st = habits(.Java)
+            defer std.sync.Shared.release_mutex(move st)
+            st.with_mutex(|mut h: Habits| { h.end_at = command.clone() })
+            with_router(st) { endpoint =>
+                let session = SamSession.connect(endpoint, "bc", "TRANSIENT")?
+                defer SamSession.close(move session)
+                let got = try { let s = if command == "STREAM CONNECT" { session.open_stream(peer)? } else { session.accept_stream()? }; SamStream.close(move s) }
+                assert got == .Err(.SessionLost { reason: "shutting down" })
+            }?
+        }
+
+        // It ends while an accept waits and another task is reading the control connection.
+        let st = habits(.Java)
+        defer std.sync.Shared.release_mutex(move st)
+        with_router(st) { endpoint =>
+            let session = SamSession.connect(endpoint, "bc", "TRANSIENT")?
+            defer SamSession.close(move session)
+            let link = session.link.share()
+            defer SamLink.release(move link)
+            scope {
+                let other = fork {
+                    let ready = seen(st) { h => h.accepts == 1 }
+                    let control = link.with_mutex(|mut l: SamLink| { l.control.share() })
+                    control.with_mutex(|mut c: SamControl| {
+                        st.with_mutex(|mut h: Habits| { h.hang_up = true })
+                        let _ = seen(st) { h => h.ended }
+                        // The accept has failed and wants to know why.
+                        let _ = all_asking(link, 2)
+                        read_waiting(mut c, link)
+                    })
+                    release_control(move control)
+                    ready
+                }
+                let got = try { let s = session.accept_stream()?; SamStream.close(move s) }
+                assert std.tasks.Task.join(move other) == .Ok(true)
+                assert got == .Err(.SessionLost { reason: "the router closed the connection" })
+            }
+        }?
+    }
+}
+
+test "a session counts as lost before its socket is closed" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let st = habits(.Java)
+        defer std.sync.Shared.release_mutex(move st)
+        let log = new_audit()
+        defer std.sync.Shared.release_mutex(move log)
+        with_router(st) { endpoint =>
+            provide { AuditNet(log) } {
+                let session = SamSession.connect(endpoint, "bc", "TRANSIENT")?
+                defer SamSession.close(move session)
+                let link = session.link.share()
+                defer SamLink.release(move link)
+                let held = std.sync.WaitFlag.new()
+                defer std.sync.WaitFlag.close(move held)
+                scope {
+                    let holder = fork { lost_while_held(log, link, held) }
+                    until_set(held)
+                    lose(link)
+                    assert std.tasks.Task.join(move holder) == .Ok(true)
+                }
+            }
+        }?
+    }
+}
+
+// Whether the session gets lost while this holds the log. Meanwhile no socket can be closed.
+priv fn lost_while_held(log: std.sync.Shared<std.sync.Mutex<NetAudit>>, link: std.sync.Shared<std.sync.Mutex<SamLink>>, held: std.sync.WaitFlag) -> bool needs { std.sys.Clock } {
+    log.with_mutex(|mut _a: NetAudit| {
+        held.notify_all()
+        let give_up = std.sys.Clock.now() + 5000000000
+        while (try check_link(link)) is .Ok(_) && std.sys.Clock.now() < give_up { std.sys.Clock.sleep(std.time.millis(1)) }
+        (try check_link(link)) is .Err(.SessionLost { .. })
+    })
+}
+
+priv fn until_set(flag: std.sync.WaitFlag) needs { std.sys.Clock } {
+    while !flag.is_set() { std.sys.Clock.sleep(std.time.millis(1)) }
+}
+
+priv fn lose(link: std.sync.Shared<std.sync.Mutex<SamLink>>) needs { std.sys.Net } {
+    let control = link.with_mutex(|mut l: SamLink| { l.control.share() })
+    control.with_mutex(|mut c: SamControl| { lose_session(mut c, link, "gone") })
+    release_control(move control)
+}
+
 test "keep_alive returns when the session is closed" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
         let st = habits(.Java)
@@ -671,7 +774,7 @@ test "a peer that the router can't resolve is looked up only now and then" {
     }
 }
 
-// Waits until `n` lookups run or wait for their turn.
+// Waits until `n` tasks use the control connection or wait for it.
 priv fn all_asking(link: std.sync.Shared<std.sync.Mutex<SamLink>>, n: u64) -> bool needs { std.sys.Clock } {
     let give_up = std.sys.Clock.now() + 5000000000
     while std.sys.Clock.now() < give_up {
