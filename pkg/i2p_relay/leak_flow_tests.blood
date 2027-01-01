@@ -137,7 +137,7 @@ test "onboarding, DM, room, file and voice flows in I2pRelayOnly reach only the 
                         for i in 0..3 {
                             let sealed_frame = a_call.seal("voice", "audio/opus")?
                             bloodchat.ext_media.send_media_datagram(.I2pRelayVoice, b_addr, bloodchat.ext_media.MediaPacket { kind: .Audio, seq: i.to_u32(), timestamp_ms: 20 * i.to_u32(), sframe_payload: sealed_frame })?
-                            let pkt = bloodchat.ext_media.decode_media_packet(bob.recv_datagram(4096)?.payload)?
+                            let pkt = bloodchat.ext_media.decode_media_packet(bob.recv_datagram(4096, 5000000000)?.payload)?
                             let (_, voice) = b_call.open_from_peer(1, call, a_call.local_session_salt, pkt.sframe_payload, "audio/opus")?
                             assert std.bytes.eq(voice, "voice")
                         }

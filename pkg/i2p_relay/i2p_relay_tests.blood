@@ -15,7 +15,7 @@ test "SAMv3.3 command encoding supports TRANSIENT SIGNATURE_TYPE=7 and Base64 de
         destination: "TRANSIENT",
         options: [SamKv { key: "i2cp.leaseSetEncType", value: "4,0" }],
     })?
-    assert std.bytes.eq(prim, "SESSION CREATE STYLE=PRIMARY ID=bc0 DESTINATION=TRANSIENT i2cp.leaseSetEncType=4,0 SIGNATURE_TYPE=7\n")
+    assert std.bytes.eq(prim, "SESSION CREATE STYLE=MASTER ID=bc0 DESTINATION=TRANSIENT i2cp.leaseSetEncType=4,0 SIGNATURE_TYPE=7\n")
 
     // Persistent Base64 private destination ending in == is accepted.
     let saved_priv = "QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQQ=="
@@ -24,7 +24,7 @@ test "SAMv3.3 command encoding supports TRANSIENT SIGNATURE_TYPE=7 and Base64 de
         destination: saved_priv.clone(),
         options: [],
     })?
-    assert std.bytes.eq(prim_saved, "SESSION CREATE STYLE=PRIMARY ID=bc1 DESTINATION=${saved_priv}\n")
+    assert std.bytes.eq(prim_saved, "SESSION CREATE STYLE=MASTER ID=bc1 DESTINATION=${saved_priv}\n")
 
     let dgram = encode_command(.SessionAddDatagram {
         id: "bc0-dgram",
@@ -158,6 +158,7 @@ priv layer CollidingRelayBackend(st: std.sync.Shared<std.sync.Mutex<RouteCounter
     fn send_datagram(_peer: bloodchat.core.PeerAddr, _data: [u8]) fails { bloodchat.core.TransportError } {
         st.with_mutex(|mut c: RouteCounters| { c.relay_sends += 10 })
     }
+    fn keep_alive() fails { bloodchat.core.TransportError } {}
 }
 
 test "ComposedTransport isolates colliding direct and relayed stream IDs and enforces routing policies" {
@@ -231,6 +232,12 @@ priv fn virtual_id(fd: std.os.Fd) -> u32 fails { std.sys.IoError } {
     id
 }
 
+// The value of a field in a client's command.
+priv fn sam_field(command: str, key: str) -> str {
+    let .Ok(cmd) = try parse_reply_line(std.bytes.of_str(command)) else { return "" }
+    cmd.get(key) ?? ""
+}
+
 priv struct MockSamState {
     next_fd: u32,
     replies: Map<u32, Vec<u8>>,
@@ -285,12 +292,12 @@ priv layer MockSamNet(state: std.sync.Shared<std.sync.Mutex<MockSamState>>): std
             s.sent_tcp.push(text.clone())
             let reply = if text.starts_with("HELLO VERSION") {
                 "HELLO REPLY RESULT=OK VERSION=3.3\n"
-            } else if text.starts_with("SESSION CREATE STYLE=PRIMARY") {
+            } else if text.starts_with("SESSION CREATE STYLE=MASTER") {
                 "SESSION STATUS RESULT=OK DESTINATION=PRIVATE_SECRET_KEY==\n"
             } else if text.starts_with("NAMING LOOKUP NAME=ME") {
                 "NAMING REPLY RESULT=OK NAME=ME VALUE=QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQQ==\n"
             } else if text.starts_with("NAMING LOOKUP") {
-                "NAMING REPLY RESULT=OK NAME=peer VALUE=QkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQg==\n"
+                "NAMING REPLY RESULT=OK NAME=${sam_field(text, "NAME")} VALUE=QkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQg==\n"
             } else if text.starts_with("SESSION ADD") {
                 "SESSION STATUS RESULT=OK\n"
             } else if text.starts_with("STREAM CONNECT") {
@@ -392,7 +399,7 @@ test "SamSession opens PRIMARY, STREAM, DATAGRAM, accepts streams, hides private
 
         // send_datagram resolves .b32.i2p via NAMING LOOKUP before sending.
         session.send_datagram(peer, "pq-dgram")?
-        let got = session.recv_datagram(4096)?
+        let got = session.recv_datagram(4096, 5000000000)?
         assert got.destination == sender_b64
         assert got.from_port == 777
         assert got.to_port == 888
@@ -509,7 +516,7 @@ test "SAM 3.1 stream-only router reports DatagramsUnavailable while SAM 3.3 enab
         defer SamSession.close(move s31)
         assert !s31.has_datagram_subsession
         assert (try s31.send_datagram(peer, "dgram")) is .Err(.DatagramsUnavailable)
-        assert (try s31.recv_datagram(1024)) is .Err(.DatagramsUnavailable)
+        assert (try s31.recv_datagram(1024, 0)) is .Err(.DatagramsUnavailable)
     }
 }
 

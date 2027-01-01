@@ -102,7 +102,7 @@ priv layer LoopbackSamRouterNet(st: std.sync.Shared<std.sync.Mutex<LoopbackSamRo
                 } else {
                     "DEST REPLY PUB=QkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQg== PRIV=UFJJVjI=\n"
                 }
-            } else if text.starts_with("SESSION CREATE STYLE=PRIMARY") {
+            } else if text.starts_with("SESSION CREATE STYLE=MASTER") {
                 "SESSION STATUS RESULT=OK DESTINATION=PRIVATE_SECRET==\n"
             } else if text.starts_with("NAMING LOOKUP") {
                 "NAMING REPLY RESULT=OK NAME=ME VALUE=QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQQ==\n"

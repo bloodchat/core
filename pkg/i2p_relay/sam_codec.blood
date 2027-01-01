@@ -11,12 +11,18 @@ pub enum SamError {
     InvalidLine,
     TooLarge,
     InvalidParam,
+    /// A session option's value has a space, a quote or a backslash, or is empty. i2pd and Java I2P
+    /// read these differently, so no form of such a value means the same to both.
+    InvalidOption { key: str },
     ProtocolError,
     ResultError { code: str, message: str },
     NonLoopbackAddress,
     DatagramsUnavailable,
     TimedOut,
     Closed,
+    /// The router ended the session or closed its control connection. Connect again to go on.
+    /// `reason` is at most 200 characters of printable ASCII, and may be the router's own text.
+    SessionLost { reason: str },
     IoError,
 }
 
@@ -37,6 +43,7 @@ pub struct SamReply {
 pub enum SamCommand {
     Hello { min: str, max: str },
     DestGenerate { signature_type: u32 },
+    /// Sent as `STYLE=MASTER`, the older name of `PRIMARY`. i2pd knows only that one, and Java I2P takes both.
     SessionCreatePrimary { id: str, destination: str, options: Vec<SamKv> },
     SessionCreateStream { id: str, destination: str, options: Vec<SamKv> },
     SessionAddStream { id: str, options: Vec<SamKv> },
@@ -64,6 +71,13 @@ pub fn SamReply.get(reply: SamReply, key: str) -> Option<str> {
     .None
 }
 
+// Wipes the value of a field that holds a private key.
+priv fn wipe_field(mut reply: SamReply, key: str) {
+    for i in 0..reply.params.len() {
+        if reply.params[i].key == key { std.text.zeroize(mut reply.params[i].value) }
+    }
+}
+
 pub fn SamReply.is_ok(reply: SamReply) -> bool {
     if reply.result is .Some(r) { r == "OK" } else { false }
 }
@@ -75,31 +89,31 @@ pub fn SamReply.require_ok(reply: SamReply) fails { SamError } {
     fail .ResultError { code, message: msg }
 }
 
-/// Validates a strict SAM token (keys, IDs, versions): no whitespace, control chars, `"`, or `=`.
+/// Validates a strict SAM token (keys, IDs, versions): no whitespace, control chars, `"`, `=`, or
+/// `\`, with which Java I2P would join the next field to this one.
 priv fn validate_token(s: str) fails { SamError } {
     if s.is_empty() { fail .InvalidParam }
     for i in 0..s.len() {
         let b = s.byte(i)
-        if b <= 32u8 || b == 127u8 || b == '"' || b == '=' {
+        if b <= 32u8 || b == 127u8 || b == '"' || b == '=' || b == '\\' {
             fail .InvalidParam
         }
     }
 }
 
 /// Validates a SAM destination or Base64 private key token: allows `=` Base64 padding,
-/// while still rejecting empty strings, whitespace, control characters, and `"`.
+/// while still rejecting empty strings, whitespace, control characters, `"`, and `\`.
 priv fn validate_destination(s: str) fails { SamError } {
     if s.is_empty() { fail .InvalidParam }
     for i in 0..s.len() {
         let b = s.byte(i)
-        if b <= 32u8 || b == 127u8 || b == '"' {
+        if b <= 32u8 || b == 127u8 || b == '"' || b == '\\' {
             fail .InvalidParam
         }
     }
 }
 
-/// Validates an option value or `PING` payload: spaces and `"` are fine, control characters are
-/// not, because a router may take a tab for a separator.
+/// Refuses control characters, because a router may take a tab for a separator.
 priv fn validate_value(s: str) fails { SamError } {
     for i in 0..s.len() {
         let b = s.byte(i)
@@ -115,19 +129,16 @@ priv fn push_kv(mut out: std.bytes.Bytes, key: str, value: str) fails { SamError
     out.push_byte(' ')
     out.push_str(key)
     out.push_byte('=')
-    let needs_quotes = value.is_empty() || value.contains(" ") || value.contains("\"")
-    if needs_quotes {
-        out.push_byte('"')
-        for i in 0..value.len() {
-            let b = value.byte(i)
-            if b == '"' || b == '\\' {
-                out.push_byte('\\')
-            }
-            out.push_byte(b)
+    out.push_str(value)
+}
+
+// Options come from the caller, so a value that can't be sent gets an error that names it.
+priv fn push_options(mut out: std.bytes.Bytes, options: Vec<SamKv>) fails { SamError } {
+    for opt in options {
+        if opt.value.is_empty() || opt.value.contains(" ") || opt.value.contains("\"") || opt.value.contains("\\") {
+            fail .InvalidOption { key: opt.key.clone() }
         }
-        out.push_byte('"')
-    } else {
-        out.push_str(value)
+        push_kv(mut out, opt.key, opt.value)?
     }
 }
 
@@ -148,14 +159,12 @@ pub fn encode_command(cmd: SamCommand) -> Vec<u8> fails { SamError } {
         .SessionCreatePrimary { id, destination, options } => {
             validate_token(id)?
             validate_destination(destination)?
-            out.push_str("SESSION CREATE STYLE=PRIMARY")
+            out.push_str("SESSION CREATE STYLE=MASTER")
             push_kv(mut out, "ID", id)?
             push_kv(mut out, "DESTINATION", destination)?
             let has_sig_type = false
-            for opt in options {
-                if opt.key == "SIGNATURE_TYPE" { has_sig_type = true }
-                push_kv(mut out, opt.key, opt.value)?
-            }
+            for opt in options { if opt.key == "SIGNATURE_TYPE" { has_sig_type = true } }
+            push_options(mut out, options)?
             if destination == "TRANSIENT" && !has_sig_type {
                 out.push_str(" SIGNATURE_TYPE=7")
             }
@@ -167,10 +176,8 @@ pub fn encode_command(cmd: SamCommand) -> Vec<u8> fails { SamError } {
             push_kv(mut out, "ID", id)?
             push_kv(mut out, "DESTINATION", destination)?
             let has_sig_type = false
-            for opt in options {
-                if opt.key == "SIGNATURE_TYPE" { has_sig_type = true }
-                push_kv(mut out, opt.key, opt.value)?
-            }
+            for opt in options { if opt.key == "SIGNATURE_TYPE" { has_sig_type = true } }
+            push_options(mut out, options)?
             if destination == "TRANSIENT" && !has_sig_type {
                 out.push_str(" SIGNATURE_TYPE=7")
             }
@@ -179,9 +186,7 @@ pub fn encode_command(cmd: SamCommand) -> Vec<u8> fails { SamError } {
             validate_token(id)?
             out.push_str("SESSION ADD STYLE=STREAM")
             push_kv(mut out, "ID", id)?
-            for opt in options {
-                push_kv(mut out, opt.key, opt.value)?
-            }
+            push_options(mut out, options)?
         }
         .SessionAddDatagram { id, host, port, options } => {
             validate_token(id)?
@@ -191,9 +196,7 @@ pub fn encode_command(cmd: SamCommand) -> Vec<u8> fails { SamError } {
             push_kv(mut out, "HOST", host)?
             out.push_str(" PORT=")
             out.push_u64(port.to_u64())
-            for opt in options {
-                push_kv(mut out, opt.key, opt.value)?
-            }
+            push_options(mut out, options)?
         }
         .StreamConnect { id, destination, silent } => {
             validate_token(id)?
