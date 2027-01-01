@@ -96,11 +96,21 @@ priv fn room_with(tags: [u8], mut used: UsedInvites) -> GroupCipher needs { bloo
     creator
 }
 
-/// Builds a room key message, valid or not, with the same members in every epoch.
+/// Builds a message with a new room key, valid or not.
 priv fn raw_keys(room_id: str, creator: [u8; 32], epochs: [(u32, u8)], members: Vec<[u8; 32]>) -> Vec<u8> {
+    raw_message(KIND_ROOM_KEYS, 0, room_id, creator, epochs, members)
+}
+
+/// Builds an answer to a key request, valid or not, with the same members in every epoch.
+priv fn raw_answer(have: u32, room_id: str, creator: [u8; 32], epochs: [(u32, u8)], members: Vec<[u8; 32]>) -> Vec<u8> {
+    raw_message(KIND_KEY_ANSWER, have, room_id, creator, epochs, members)
+}
+
+priv fn raw_message(kind: u8, have: u32, room_id: str, creator: [u8; 32], epochs: [(u32, u8)], members: Vec<[u8; 32]>) -> Vec<u8> {
     let out = std.bytes.Bytes.new()
-    push_head(mut out, KIND_ROOM_KEYS, room_id)
+    push_head(mut out, kind, room_id)
     out.push_bytes(creator)
+    if kind == KIND_KEY_ANSWER { push_u32_be(mut out, have) }
     out.push_byte(epochs.len.to_u8())
     for entry in epochs {
         push_u32_be(mut out, entry.0)
@@ -116,7 +126,7 @@ test "people join by invite, receive keys and read each other's messages" {
         let alice = person(1)?
         let bob = person(2)?
         let carol = person(3)?
-        let used = UsedInvites.new()
+        let used = UsedInvites.new(ROOM)
         let a = create_room(ROOM, alice.ed25519_pub)?
         defer GroupCipher.wipe(move a)
         assert a.epoch == 1 && a.active_members.len() == 1
@@ -151,7 +161,7 @@ test "people join by invite, receive keys and read each other's messages" {
         assert reads(mut a, from_c, "hi from carol") && reads(mut b, from_c, "hi from carol")
 
         // Carol is removed: the new key isn't for her, and she can't use it.
-        let after = a.revoke(carol.ed25519_pub)?
+        let after = a.revoke(mut used, carol.ed25519_pub)?
         defer KeyDelivery.wipe(move after)
         assert after.recipients.len() == 1 && after.recipients[0] == bob.ed25519_pub
         assert (try c.install_keys(alice, after.message)) is .Err(.UnknownSender)
@@ -166,7 +176,7 @@ test "people join by invite, receive keys and read each other's messages" {
 test "invites that are forged, foreign, expired or used admit nobody" {
     provide { std.sys.Random.Live, bloodchat.crypto.Crypto.PureBlood } {
         let bob = person(2)?
-        let used = UsedInvites.new()
+        let used = UsedInvites.new(ROOM)
         let a = room_with([2], mut used)?
         defer GroupCipher.wipe(move a)
         let dave = person(4)?
@@ -201,6 +211,14 @@ test "invites that are forged, foreign, expired or used admit nobody" {
             }
         }
 
+        // A list that belongs to another room is refused, for joins and removals.
+        let foreign = UsedInvites.new("other-room")
+        assert (try a.check_join_hello(foreign, encode_join_hello(good, dave)?, NOW_NS)) is .Err(.InvalidInvite)
+        match try a.revoke(mut foreign, bob.ed25519_pub) {
+            .Ok(sent) => { KeyDelivery.wipe(move sent); assert false }
+            .Err(e) => assert e == .InvalidInvite,
+        }
+
         // A good invite still needs a real, new person and the room's creator.
         let liar = person(4)?
         liar.x25519_pub[0] = liar.x25519_pub[0] ^ 1
@@ -225,7 +243,7 @@ test "invites that are forged, foreign, expired or used admit nobody" {
 
 test "only the creator can admit, remove or answer" {
     provide { std.sys.Random.Live, bloodchat.crypto.Crypto.PureBlood } {
-        let used = UsedInvites.new()
+        let used = UsedInvites.new(ROOM)
         let a = create_room(ROOM, person(1)?.ed25519_pub)?
         defer GroupCipher.wipe(move a)
         let (invite, message) = admit_person(mut a, mut used, 2)?
@@ -238,7 +256,7 @@ test "only the creator can admit, remove or answer" {
             .Ok(sent) => { KeyDelivery.wipe(move sent); assert false }
             .Err(e) => assert e == .NotCreator,
         }
-        match try b.revoke(person(1)?.ed25519_pub) {
+        match try b.revoke(mut used, person(1)?.ed25519_pub) {
             .Ok(sent) => { KeyDelivery.wipe(move sent); assert false }
             .Err(e) => assert e == .NotCreator,
         }
@@ -249,7 +267,7 @@ test "only the creator can admit, remove or answer" {
         }
         // The creator can't remove itself or a stranger.
         for member in [person(1)?.ed25519_pub, person(3)?.ed25519_pub] {
-            match try a.revoke(member) {
+            match try a.revoke(mut used, member) {
                 .Ok(sent) => { KeyDelivery.wipe(move sent); assert false }
                 .Err(e) => assert e == .UnknownSender,
             }
@@ -262,7 +280,7 @@ test "wrong room keys are refused and change nothing" {
     provide { std.sys.Random.Live, bloodchat.crypto.Crypto.PureBlood } {
         let alice = person(1)?
         let bob = person(2)?
-        let used = UsedInvites.new()
+        let used = UsedInvites.new(ROOM)
         let a = create_room(ROOM, alice.ed25519_pub)?
         defer GroupCipher.wipe(move a)
         let (invite, first) = admit_person(mut a, mut used, 2)?
@@ -292,8 +310,8 @@ test "wrong room keys are refused and change nothing" {
         }
         // Epoch order: zero, repeated or falling.
         assert (try b.install_keys(person(1)?, raw_keys(ROOM, host, [(0, 50)], ab))) is .Err(.InvalidPayload)
-        assert (try b.install_keys(person(1)?, raw_keys(ROOM, host, [(3, 50), (3, 51)], ab))) is .Err(.InvalidPayload)
-        assert (try b.install_keys(person(1)?, raw_keys(ROOM, host, [(4, 50), (3, 51)], ab))) is .Err(.InvalidPayload)
+        assert (try b.install_keys(person(1)?, raw_answer(2, ROOM, host, [(3, 50), (3, 51)], ab))) is .Err(.InvalidPayload)
+        assert (try b.install_keys(person(1)?, raw_answer(2, ROOM, host, [(4, 50), (3, 51)], ab))) is .Err(.InvalidPayload)
         // The same message again, an older epoch, and another key for a known epoch.
         assert (try b.install_keys(alice, first)) is .Err(.ReplayDetected)
         assert (try b.install_keys(person(1)?, raw_keys(ROOM, host, [(1, 50)], ab))) is .Err(.EpochMismatch)
@@ -301,20 +319,20 @@ test "wrong room keys are refused and change nothing" {
         // The same key with another member list, for the current epoch.
         let resent = first.clone()
         let fake = decode_room_keys(first)?
-        let longer = start_keys(ROOM, host, 1, 3)
+        let longer = start_keys(ROOM, host, .None, 1, 3)
         let abc: Vec<[u8; 32]> = [host, bob.ed25519_pub, person(3)?.ed25519_pub]
         push_epoch(mut longer, 2, resent[fake.epochs[0].secret_at..fake.epochs[0].secret_at + 32], abc)
         assert (try b.install_keys(alice, longer.view_of())) is .Err(.EpochMismatch)
         // A good new epoch doesn't save a message with a conflicting one.
-        assert (try b.install_keys(person(1)?, raw_keys(ROOM, host, [(2, 50), (3, 51)], ab))) is .Err(.EpochMismatch)
+        assert (try b.install_keys(person(1)?, raw_answer(1, ROOM, host, [(2, 50), (3, 51)], ab))) is .Err(.EpochMismatch)
         assert std.bytes.eq(state_of(b), before)
 
         b.install_keys(alice, valid)?
         assert b.epoch == 3
         // Archived epochs are protected the same way.
         let later = state_of(b)
-        assert (try b.install_keys(person(1)?, raw_keys(ROOM, host, [(2, 50), (4, 51)], ab))) is .Err(.EpochMismatch)
-        let mixed = start_keys(ROOM, host, 2, 6)
+        assert (try b.install_keys(person(1)?, raw_answer(1, ROOM, host, [(2, 50), (4, 51)], ab))) is .Err(.EpochMismatch)
+        let mixed = start_keys(ROOM, host, .Some(1), 2, 6)
         push_epoch(mut mixed, 2, resent[fake.epochs[0].secret_at..fake.epochs[0].secret_at + 32], abc)
         push_epoch(mut mixed, 4, make_seed(51), abc)
         assert (try b.install_keys(alice, mixed.view_of())) is .Err(.EpochMismatch)
@@ -345,7 +363,7 @@ priv fn ask(creator: GroupCipher, tag: u8, have: u32) -> Option<Vec<u8>> needs {
 test "a member that was offline catches up, and gets only epochs it was part of" {
     provide { std.sys.Random.Live, bloodchat.crypto.Crypto.PureBlood } {
         let alice = person(1)?
-        let used = UsedInvites.new()
+        let used = UsedInvites.new(ROOM)
         let a = create_room(ROOM, alice.ed25519_pub)?
         defer GroupCipher.wipe(move a)
         let (invite, first) = admit_person(mut a, mut used, 2)?
@@ -356,7 +374,7 @@ test "a member that was offline catches up, and gets only epochs it was part of"
         // Bob misses epochs 3, 4 and 5. Carol joins in 3, leaves in 4, returns in 5.
         let _ = admit_person(mut a, mut used, 3)?
         let in_three = post(mut a, 1, "three")?
-        KeyDelivery.wipe(a.revoke(person(3)?.ed25519_pub)?)
+        KeyDelivery.wipe(a.revoke(mut used, person(3)?.ed25519_pub)?)
         let in_four = post(mut a, 1, "four")?
         let (again, for_carol) = admit_person(mut a, mut used, 3)?
         let in_five = post(mut a, 1, "five")?
@@ -377,7 +395,7 @@ test "a member that was offline catches up, and gets only epochs it was part of"
         // Strangers, removed members and impossible epochs get nothing.
         assert (try ask(a, 4, 0)) is .Err(.UnknownSender)
         assert (try ask(a, 2, 6)) is .Err(.EpochMismatch)
-        KeyDelivery.wipe(a.revoke(person(3)?.ed25519_pub)?)
+        KeyDelivery.wipe(a.revoke(mut used, person(3)?.ed25519_pub)?)
         assert (try ask(a, 3, 0)) is .Err(.UnknownSender)
 
         // After a long absence Bob gets every epoch that is still kept.
@@ -390,9 +408,201 @@ test "a member that was offline catches up, and gets only epochs it was part of"
     }
 }
 
+test "a key message that skips an epoch is refused, and asking brings every key" {
+    provide { std.sys.Random.Live, bloodchat.crypto.Crypto.PureBlood } {
+        let alice = person(1)?
+        let used = UsedInvites.new(ROOM)
+        let a = create_room(ROOM, alice.ed25519_pub)?
+        defer GroupCipher.wipe(move a)
+        let (invite, first) = admit_person(mut a, mut used, 2)?
+        let b = join_room(invite, person(2)?.ed25519_pub, alice, first)?
+        defer GroupCipher.wipe(move b)
+
+        // Two keys in reverse order: the second one still works once the first is there.
+        let (_, three) = admit_person(mut a, mut used, 3)?
+        let in_three = post(mut a, 1, "three")?
+        let (_, four) = admit_person(mut a, mut used, 4)?
+        let before = state_of(b)
+        assert (try b.install_keys(alice, four)) is .Err(.MissingKeys)
+        assert std.bytes.eq(state_of(b), before)
+        b.install_keys(alice, three)?
+        b.install_keys(alice, four)?
+        assert b.epoch == 4 && reads(mut b, in_three, "three")
+
+        // A key that never arrives: asking brings it together with the refused one.
+        KeyDelivery.wipe(a.revoke(mut used, person(3)?.ed25519_pub)?)
+        let in_five = post(mut a, 1, "five")?
+        let (_, six) = admit_person(mut a, mut used, 5)?
+        assert (try b.install_keys(alice, six)) is .Err(.MissingKeys)
+        let answer = ask(a, 2, b.epoch)? ?? Vec.new<u8>()
+        // An answer to a later request would hide the gap.
+        let late = ask(a, 2, 5)? ?? Vec.new<u8>()
+        assert (try b.install_keys(alice, late)) is .Err(.MissingKeys)
+        b.install_keys(alice, answer)?
+        assert b.epoch == 6 && reads(mut b, in_five, "five")
+        assert (try b.install_keys(alice, answer)) is .Err(.ReplayDetected)
+
+        // A new key that overtakes the answer doesn't spoil it.
+        let (_, seven) = admit_person(mut a, mut used, 6)?
+        let (_, _) = admit_person(mut a, mut used, 7)?
+        let both = ask(a, 2, 6)? ?? Vec.new<u8>()
+        b.install_keys(alice, seven)?
+        b.install_keys(alice, both)?
+        assert b.epoch == 8
+
+        // Someone who missed being removed and let back in asks the same way.
+        KeyDelivery.wipe(a.revoke(mut used, person(2)?.ed25519_pub)?)
+        let (_, back) = admit_person(mut a, mut used, 2)?
+        assert (try b.install_keys(alice, back)) is .Err(.MissingKeys)
+        b.install_keys(alice, ask(a, 2, 8)? ?? Vec.new<u8>())?
+        assert b.epoch == 10 && reads(mut b, post(mut a, 1, "ten")?, "ten")
+
+        // Joining with an answer that leaves epochs out is refused.
+        let part = ask(a, 2, 8)? ?? Vec.new<u8>()
+        match try join_room(invite, person(2)?.ed25519_pub, alice, part) {
+            .Ok(joined) => { GroupCipher.wipe(move joined); assert false }
+            .Err(e) => assert e == .MissingKeys,
+        }
+    }
+}
+
+test "invites made before a removal stop working, also after a restart" {
+    provide { std.sys.Random.Live, bloodchat.crypto.Crypto.PureBlood } {
+        let used = UsedInvites.new(ROOM)
+        let a = room_with([2, 3], mut used)?
+        defer GroupCipher.wipe(move a)
+        let spare = invite_by(1, ROOM, a.epoch, NOW_NS + DAY_NS)?
+        let bob = person(2)?
+        KeyDelivery.wipe(a.revoke(mut used, bob.ed25519_pub)?)
+        assert used.entries.is_empty()
+        let restored = UsedInvites.decode(used.encode())?
+        assert (try a.check_join_hello(used, encode_join_hello(spare, bob)?, NOW_NS)) is .Err(.InviteExpired)
+        assert (try a.check_join_hello(restored, encode_join_hello(spare, bob)?, NOW_NS)) is .Err(.InviteExpired)
+        let before = state_of(a)
+        match try a.admit(mut used, bob, encode_join_request(spare)?, NOW_NS) {
+            .Ok(sent) => { KeyDelivery.wipe(move sent); assert false }
+            .Err(e) => assert e == .InviteExpired,
+        }
+        assert std.bytes.eq(state_of(a), before)
+        // A new invite lets the same person back in.
+        let _ = admit_person(mut a, mut used, 2)?
+        assert a.is_active(bob.ed25519_pub)
+    }
+}
+
+/// Lets `left` random calls through, then fails.
+priv layer RandomFails(left: std.sync.Shared<std.sync.Mutex<u64>>): bloodchat.crypto.Crypto needs { bloodchat.crypto.Crypto } {
+    fn random_bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        let ok = left.with_mutex(|mut l: u64| {
+            let some = l > 0
+            if some { l -= 1 }
+            some
+        })
+        if !ok { fail std.os.Errno { code: std.os.EAGAIN } }
+        bloodchat.crypto.Crypto.random_bytes(n)?
+    }
+    ..
+}
+
+test "a failed random call changes nothing and doesn't use up the invite" {
+    provide { std.sys.Random.Live, bloodchat.crypto.Crypto.PureBlood } {
+        let used = UsedInvites.new(ROOM)
+        let a = room_with([2], mut used)?
+        defer GroupCipher.wipe(move a)
+        let request = encode_join_request(invite_by(1, ROOM, a.epoch, NOW_NS + DAY_NS)?)?
+        let carol = person(3)?
+        let bob = person(2)?.ed25519_pub
+        let before = state_of(a)
+        let saved = used.encode()
+        for allowed in 0..2 {
+            let left = std.sync.Shared.new_mutex(allowed)
+            defer std.sync.Shared.release_mutex(move left)
+            provide { RandomFails(left) } {
+                match try a.admit(mut used, carol, request, NOW_NS) {
+                    .Ok(sent) => { KeyDelivery.wipe(move sent); assert false }
+                    .Err(e) => assert e == .CryptoFailed,
+                }
+                left.with_mutex(|mut l: u64| { l = allowed })
+                match try a.revoke(mut used, bob) {
+                    .Ok(sent) => { KeyDelivery.wipe(move sent); assert false }
+                    .Err(e) => assert e == .CryptoFailed,
+                }
+            }
+            assert std.bytes.eq(state_of(a), before) && std.bytes.eq(used.encode(), saved)
+        }
+        KeyDelivery.wipe(a.admit(mut used, carol, request, NOW_NS)?)
+    }
+}
+
+test "every room, join and removal gets a new secret" {
+    provide { std.sys.Random.Live, bloodchat.crypto.Crypto.PureBlood } {
+        let used = UsedInvites.new(ROOM)
+        let other = create_room(ROOM, person(1)?.ed25519_pub)?
+        defer GroupCipher.wipe(move other)
+        let a = create_room(ROOM, person(1)?.ed25519_pub)?
+        defer GroupCipher.wipe(move a)
+        let seen: Vec<Vec<u8>> = [other.epoch_secret.clone(), a.epoch_secret.clone()]
+        let _ = admit_person(mut a, mut used, 2)?
+        seen.push(a.epoch_secret.clone())
+        KeyDelivery.wipe(a.revoke(mut used, person(2)?.ed25519_pub)?)
+        seen.push(a.epoch_secret.clone())
+        for i in 0..seen.len() {
+            assert seen[i].len() == 32
+            for j in 0..i { assert !std.bytes.eq(seen[i], seen[j]) }
+        }
+    }
+}
+
+test "every epoch's member list is compared in full" {
+    provide { std.sys.Random.Live, bloodchat.crypto.Crypto.PureBlood } {
+        let alice = person(1)?
+        let bob = person(2)?.ed25519_pub
+        let host = alice.ed25519_pub
+        let used = UsedInvites.new(ROOM)
+        let a = room_with([3], mut used)?
+        defer GroupCipher.wipe(move a)
+        let (invite, first) = admit_person(mut a, mut used, 2)?
+        let b = join_room(invite, bob, alice, first)?
+        defer GroupCipher.wipe(move b)
+        let secret = b.epoch_secret.clone()
+        let before = state_of(b)
+        // The known key with as many members, but one of them is someone else.
+        let swapped: Vec<[u8; 32]> = [host, bob, person(4)?.ed25519_pub]
+        let fake = start_keys(ROOM, host, .None, 1, 3)
+        push_epoch(mut fake, 3, secret, swapped)
+        assert (try b.install_keys(alice, fake.view_of())) is .Err(.EpochMismatch)
+        // Bob is missing from the first epoch of an answer, then from the last.
+        let without: Vec<[u8; 32]> = [host, person(3)?.ed25519_pub]
+        for bad in [4u32, 5u32] {
+            let partly = start_keys(ROOM, host, .Some(3), 2, 6)
+            for epoch in [4u32, 5u32] {
+                if epoch == bad { push_epoch(mut partly, epoch, make_seed(60), without) } else { push_epoch(mut partly, epoch, make_seed(60), swapped) }
+            }
+            assert (try b.install_keys(alice, partly.view_of())) is .Err(.UnknownSender)
+        }
+        assert std.bytes.eq(state_of(b), before)
+    }
+}
+
+test "rooms with a creator refuse a key chosen by the caller" {
+    provide { std.sys.Random.Live, bloodchat.crypto.Crypto.PureBlood } {
+        for join in [true, false] {
+            let secret = make_seed(9)
+            let member = person(2)?.ed25519_pub
+            let a = create_room(ROOM, person(1)?.ed25519_pub)?
+            let got = if join { try GroupCipher.rotate_on_join(move a, member, mut secret) } else { try GroupCipher.rotate_on_revoke(move a, member, mut secret) }
+            match got {
+                .Ok(next) => { GroupCipher.wipe(move next); assert false }
+                .Err(e) => assert e == .NotCreator,
+            }
+            assert secret == [0u8; 32]
+        }
+    }
+}
+
 test "someone whose first key message was lost can still join" {
     provide { std.sys.Random.Live, bloodchat.crypto.Crypto.PureBlood } {
-        let used = UsedInvites.new()
+        let used = UsedInvites.new(ROOM)
         let a = create_room(ROOM, person(1)?.ed25519_pub)?
         defer GroupCipher.wipe(move a)
         let (invite, _) = admit_person(mut a, mut used, 2)?
@@ -409,7 +619,7 @@ test "someone whose first key message was lost can still join" {
 
 test "a full room refuses joins and its keys fit one message" {
     provide { std.sys.Random.Live, bloodchat.crypto.Crypto.PureBlood } {
-        let used = UsedInvites.new()
+        let used = UsedInvites.new(ROOM)
         let a = room_with([2], mut used)?
         defer GroupCipher.wipe(move a)
         for i in 2..255 {
@@ -418,7 +628,7 @@ test "a full room refuses joins and its keys fit one message" {
             a.active_members.push(member)
         }
         for tag in [3u8, 4u8, 5u8, 6u8, 7u8] {
-            if tag > 3 { KeyDelivery.wipe(a.revoke(person(tag - 1)?.ed25519_pub)?) }
+            if tag > 3 { KeyDelivery.wipe(a.revoke(mut used, person(tag - 1)?.ed25519_pub)?) }
             let _ = admit_person(mut a, mut used, tag)?
         }
         assert a.active_members.len() == MAX_ROOM_MEMBERS
@@ -431,7 +641,7 @@ test "a full room refuses joins and its keys fit one message" {
 
 test "used invites survive a restart and stay bounded" {
     provide { std.sys.Random.Live, bloodchat.crypto.Crypto.PureBlood } {
-        let used = UsedInvites.new()
+        let used = UsedInvites.new(ROOM)
         let a = create_room(ROOM, person(1)?.ed25519_pub)?
         defer GroupCipher.wipe(move a)
         let (invite, _) = admit_person(mut a, mut used, 2)?
@@ -464,7 +674,7 @@ test "used invites survive a restart and stay bounded" {
 
 test "voice and video get their own secret" {
     provide { std.sys.Random.Live, bloodchat.crypto.Crypto.PureBlood } {
-        let used = UsedInvites.new()
+        let used = UsedInvites.new(ROOM)
         let a = create_room(ROOM, person(1)?.ed25519_pub)?
         defer GroupCipher.wipe(move a)
         let first = a.media_secret()
@@ -482,9 +692,34 @@ test "voice and video get their own secret" {
     }
 }
 
+test "the media secret has a fixed value" {
+    provide { std.sys.Random.Live, bloodchat.crypto.Crypto.PureBlood } {
+        let secret = make_seed(50)
+        let a = GroupCipher.init(ROOM, [1u8; 32], 7, mut secret, [[1u8; 32]])?
+        defer GroupCipher.wipe(move a)
+        // BLAKE2s-256 of the label, room length, room, epoch and secret, computed with OpenSSL.
+        assert a.media_secret() == [0xeeu8, 0xc7, 0xa6, 0x2b, 0xeb, 0x0a, 0xeb, 0xf4, 0x2f, 0xdd, 0x2c, 0xe4, 0x79, 0x40, 0xe4, 0x5f, 0xac, 0x22, 0x76, 0xe6, 0xd5, 0x8e, 0x77, 0x6e, 0x53, 0x35, 0x21, 0x97, 0xfa, 0xe3, 0xab, 0x07]
+    }
+}
+
+test "a join hello without an ML-KEM key must leave its field empty" {
+    provide { std.sys.Random.Live, bloodchat.crypto.Crypto.PureBlood } {
+        let joiner = person(3)?
+        joiner.mlkem768_pub[5] = 1
+        let hello = encode_join_hello(invite_by(1, ROOM, 1, NOW_NS + DAY_NS)?, joiner)?
+        assert (try decode_join_hello(hello)) is .Ok(_)
+        let field = head_len(ROOM) + INVITE_TAIL_LEN + 65
+        for at in [field, field + 1183] {
+            let altered = hello.clone()
+            altered[at] = 1
+            assert (try decode_join_hello(altered)) is .Err(.InvalidPayload)
+        }
+    }
+}
+
 test "truncated, extended and altered messages are refused" {
     provide { std.sys.Random.Live, bloodchat.crypto.Crypto.PureBlood } {
-        let used = UsedInvites.new()
+        let used = UsedInvites.new(ROOM)
         let a = create_room(ROOM, person(1)?.ed25519_pub)?
         defer GroupCipher.wipe(move a)
         let (_, keys) = admit_person(mut a, mut used, 2)?
@@ -492,9 +727,10 @@ test "truncated, extended and altered messages are refused" {
         let hello = encode_join_hello(invite, person(3)?)?
         let request = encode_join_request(invite)?
         let ask_keys = encode_key_request(ROOM, 0)?
+        let answer = ask(a, 2, 0)? ?? Vec.new<u8>()
         let bob = person(2)?
         let before = state_of(a)
-        for message in [hello.clone(), request.clone(), keys, ask_keys.clone()] {
+        for message in [hello.clone(), request.clone(), keys, ask_keys.clone(), answer] {
             let longer = message.clone()
             longer.push(0)
             let samples: Vec<Vec<u8>> = [longer]
@@ -548,11 +784,16 @@ priv fn decode_any(raw: [u8]) -> RoomKeys fails { RoomError } {
 
 test "room key messages over the epoch or member limit are refused" {
     let one: Vec<[u8; 32]> = [[7u8; 32]]
-    assert (try decode_any(raw_keys(ROOM, [7u8; 32], [], one))) is .Err(.InvalidPayload)
+    // A new key is one epoch, and an answer starts after the epoch the member had.
+    assert (try decode_any(raw_keys(ROOM, [7u8; 32], [(1, 1)], one))) is .Ok(_)
+    assert (try decode_any(raw_keys(ROOM, [7u8; 32], [(1, 1), (2, 1)], one))) is .Err(.InvalidPayload)
+    assert (try decode_any(raw_answer(3, ROOM, [7u8; 32], [(4, 1)], one))) is .Ok(_)
+    assert (try decode_any(raw_answer(3, ROOM, [7u8; 32], [(3, 1)], one))) is .Err(.InvalidPayload)
+    assert (try decode_any(raw_answer(0, ROOM, [7u8; 32], [], one))) is .Err(.InvalidPayload)
     let five = [(1u32, 1u8), (2u32, 1u8), (3u32, 1u8), (4u32, 1u8), (5u32, 1u8)]
-    assert (try decode_any(raw_keys(ROOM, [7u8; 32], five, one))) is .Ok(_)
+    assert (try decode_any(raw_answer(0, ROOM, [7u8; 32], five, one))) is .Ok(_)
     let six = [(1u32, 1u8), (2u32, 1u8), (3u32, 1u8), (4u32, 1u8), (5u32, 1u8), (6u32, 1u8)]
-    assert (try decode_any(raw_keys(ROOM, [7u8; 32], six, one))) is .Err(.InvalidPayload)
+    assert (try decode_any(raw_answer(0, ROOM, [7u8; 32], six, one))) is .Err(.InvalidPayload)
 
     let members: Vec<[u8; 32]> = []
     for i in 0..MAX_ROOM_MEMBERS {
@@ -567,7 +808,7 @@ test "room key messages over the epoch or member limit are refused" {
 }
 
 test "room key messages that claim more than they hold are refused" {
-    let head = raw_keys(ROOM, [7u8; 32], [], [])
+    let head = raw_answer(0, ROOM, [7u8; 32], [], [])
     let count_at = head.len() - 1
     for count in [1u8, 5u8, 6u8, 255u8] {
         head[count_at] = count
@@ -586,13 +827,13 @@ test "key message decoders accept only canonical input" (seed: u64, mut t: std.T
     // Start near valid input so the later checks are reached too.
     let members: Vec<[u8; 32]> = []
     for i in 0..1 + t.pick(3) { members.push([i.to_u8() + 1; 32]) }
-    let raw = raw_keys(ROOM, [1u8; 32], [(1 + t.pick(3).to_u32(), 1), (4, 2)], members)
+    let raw = raw_answer(0, ROOM, [1u8; 32], [(1 + t.pick(3).to_u32(), 1), (4, 2)], members)
     for _ in 0..t.pick(4) { raw[t.pick(raw.len())] = t.draw<u8>() }
     if t.pick(2) == 0 { raw = raw[..t.pick(raw.len())].to_vec() }
     match try decode_any(raw) {
         .Ok(keys) => {
             assert keys.epochs.len() == 2
-            let out = start_keys(keys.room_id, keys.creator, 2, 2 * MAX_ROOM_MEMBERS)
+            let out = start_keys(keys.room_id, keys.creator, keys.answers, 2, 2 * MAX_ROOM_MEMBERS)
             for entry in keys.epochs {
                 push_epoch(mut out, entry.epoch, raw[entry.secret_at..entry.secret_at + 32], entry.members)
             }
