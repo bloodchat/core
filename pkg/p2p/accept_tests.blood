@@ -221,13 +221,196 @@ test "a connection that is gone before it is accepted does not end or block acce
 
         let sockets = Vec.new_linear<std.os.Fd>()
         defer close_sockets(move sockets)
-        for code in [std.os.ECONNABORTED, std.os.EPROTO, std.os.EHOSTUNREACH] {
+        let codes: Vec<i32> = [std.os.ECONNABORTED, std.os.EPROTO, std.os.EHOSTUNREACH]
+        // ENETDOWN, EHOSTDOWN and ENONET have no name in `std.os`.
+        if std.os.target() is .Linux {
+            for code in [100i32, 112, 64, std.os.ENOPROTOOPT, std.os.EOPNOTSUPP] { codes.push(code) }
+        }
+        for code in codes {
             add_stranger(port, .Silent, mut sockets)?
             let seen = std.sync.Shared.new_mutex(Resources { accept_error: code, accept_errors: 3 })
             defer std.sync.Shared.release_mutex(move seen)
             let error = provide { CountNet(seen) } { refused_accept(listener, 50_000_000, .None)? }
             assert error is .Timeout && seen.with_mutex(|mut r: Resources| r.accept_errors) == 0
         }
+    }
+}
+
+/// Live sockets on which every TCP read fails.
+priv layer BrokenCaller(code: i32): std.sys.Net needs { std.sys.Net } {
+    fn recv_upto(_fd: std.os.Fd, mut _into: std.bytes.Bytes, _max: u64) -> u64 fails { std.sys.IoError } {
+        fail std.sys.io_of(code, "")
+    }
+    ..
+}
+
+test "an error on a caller's socket ends accept only when it is clearly local" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        bloodchat.crypto.NativeKem,
+        bloodchat.crypto.Crypto.PureBlood,
+        bloodchat.crypto.Crypto.Hybrid,
+    } {
+        let (listener, port) = open_loopback_listener(loopback(0))?
+        defer std.sys.Net.close_quiet(move listener)
+        let sockets = Vec.new_linear<std.os.Fd>()
+        defer close_sockets(move sockets)
+        for code in [std.os.ENOMEM, std.os.ENOBUFS, std.os.EBADF, std.os.ECANCELED] {
+            add_stranger(port, .Junk, mut sockets)?
+            provide { BrokenCaller(code) } { assert refused_accept(listener, 60_000_000_000, .None)? is .Io }
+        }
+        for code in [std.os.EIO, std.os.EACCES, std.os.ENOPROTOOPT, std.os.ETIMEDOUT, std.os.ECONNRESET] {
+            add_stranger(port, .Junk, mut sockets)?
+            provide { BrokenCaller(code) } { assert refused_accept(listener, 50_000_000, .None)? is .Timeout }
+        }
+    }
+}
+
+test "cancelling the task scope ends accept and releases everything" {
+    provide {
+        std.sys.Env.Snapshot,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.tasks.PoolTasks,
+        bloodchat.crypto.NativeKem,
+        bloodchat.crypto.Crypto.PureBlood,
+        bloodchat.crypto.Crypto.Hybrid,
+    } {
+        let (listener, port) = open_loopback_listener(loopback(0))?
+        defer std.sys.Net.close_quiet(move listener)
+        let sockets = Vec.new_linear<std.os.Fd>()
+        defer close_sockets(move sockets)
+        for kind in [Stranger.Silent, Stranger.HelloOnly] { add_stranger(port, kind, mut sockets)? }
+        let seen = std.sync.Shared.new_mutex(Resources {})
+        defer std.sync.Shared.release_mutex(move seen)
+        let started = std.sys.Clock.now()
+        scope {
+            let token = std.tasks.scope_token()
+            scope {
+                let canceller = fork {
+                    short_rest()
+                    token.cancel()
+                }
+                let got = provide { CountNet(seen), CountPoll(seen) } { try refused_accept(listener, std.u64.MAX, .None) }
+                let _ = std.tasks.Task.join(move canceller)
+                assert got is .Ok(.Io)
+            }
+        }
+        let took = std.sys.Clock.now() - started
+        assert took >= 150_000_000 && took < 5_000_000_000
+        assert_released(seen, 2)
+        // One poll per event or slice, so cancelling causes no busy loop.
+        assert seen.with_mutex(|mut r: Resources| r.polls_opened) < 15
+    }
+}
+
+/// Presents an all-zero X25519 key as the static key of `hidden`.
+priv layer LowOrderStatic(hidden: [u8; 32]): bloodchat.crypto.Crypto needs { bloodchat.crypto.Crypto } {
+    fn x_public(key: bloodchat.crypto.SecretKey) -> [u8; 32] {
+        let real = bloodchat.crypto.Crypto.x_public(key)
+        if std.bytes.eq(real, hidden) { [0u8; 32] } else { real }
+    }
+    ..
+}
+
+/// Answers one ML-KEM call that a peer thread forwarded.
+priv fn serve_kem(
+    requests: std.sync.Shared<std.sync.Channel<KemRequest>>,
+    replies: std.sync.Shared<std.sync.Channel<KemReply>>,
+) needs { bloodchat.crypto.NativeKem } fails { P2pError } {
+    let next: Option<KemRequest> = requests.with(|ch| match ch.recv_timeout(CONNECT_TIMEOUT_NS) {
+        .Ok(request) => .Some(request),
+        .Err(_) => .None,
+    })
+    let .Some(request) = next else { fail .Timeout }
+    let reply = run_native_kem(request)
+    assert replies.with(|ch| ch.send(reply.clone()) is .Ok(_))
+}
+
+/// Plays the initiator up to the finish. The caller provides `LowOrderStatic`, so
+/// the finish is encrypted correctly but carries an unusable static key.
+priv fn send_low_order_finish(
+    fd: std.os.Fd,
+    requests: std.sync.Shared<std.sync.Channel<KemRequest>>,
+    replies: std.sync.Shared<std.sync.Channel<KemReply>>,
+) needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, bloodchat.crypto.Crypto, bloodchat.crypto.NativeKem,
+} fails { P2pError } {
+    let deadline = deadline_after(CONNECT_TIMEOUT_NS)
+    let dh_key = test_secret(8)
+    defer bloodchat.crypto.SecretKey.wipe(move dh_key)
+    let signing_key = test_secret(9)
+    defer bloodchat.crypto.SecretKey.wipe(move signing_key)
+    let mallory = test_peer(9, 1, "a")?
+    let bob = test_peer(2, 2, "b")?
+    let pending = bloodchat.core.Initiator.start() catch { e => fail .Handshake(e) }
+    let reply = match try {
+        send_frame_wait(fd, encode_tcp_frame(pending.hello)?, deadline)?
+        serve_kem(requests, replies)?
+        recv_frame_wait(fd, deadline)?
+    } {
+        .Ok(reply) => reply,
+        .Err(e) => {
+            bloodchat.core.Initiator.cancel(move pending)
+            fail e
+        }
+    }
+    let done = bloodchat.core.Initiator.complete(move pending, reply, bob, mallory, dh_key, signing_key) catch { e => fail .Handshake(e) }
+    defer bloodchat.core.Completion.wipe(move done)
+    send_frame_wait(fd, encode_tcp_frame(done.finish)?, deadline)?
+}
+
+test "a caller's unusable static key is not reported as a fault of our own key" {
+    provide {
+        std.sys.Env.Snapshot,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.tasks.PoolTasks,
+        bloodchat.crypto.NativeKem,
+    } {
+        let (listener, port) = open_loopback_listener(loopback(0))?
+        defer std.sys.Net.close_quiet(move listener)
+        let requests = std.sync.Shared.new(std.sync.Channel.new<KemRequest>(4))
+        defer release_channel(move requests)
+        let replies = std.sync.Shared.new(std.sync.Channel.new<KemReply>(4))
+        defer release_channel(move replies)
+        let stranger = std.sys.Net.connect(loopback(port), .None)?
+        defer std.sys.Net.close_quiet(move stranger)
+        scope {
+            let server = fork {
+                provide {
+                    bloodchat.crypto.Crypto.PureBlood,
+                    bloodchat.crypto.Crypto.WithKem,
+                    ForwardedKem(0, requests, replies),
+                } {
+                    refused_accept(listener, 1_000_000_000, .None)?
+                }
+            }
+            let sent = provide { bloodchat.crypto.Crypto.PureBlood, bloodchat.crypto.Crypto.Hybrid } {
+                let hidden = {
+                    let key = test_secret(8)
+                    defer bloodchat.crypto.SecretKey.wipe(move key)
+                    bloodchat.crypto.Crypto.x_public(key)
+                }
+                provide { LowOrderStatic(hidden) } { try send_low_order_finish(stranger, requests, replies) }
+            }
+            assert sent is .Ok(_)
+            assert std.tasks.Task.join(move server) is .Ok(.Handshake(.Authentication))
+        }
+    }
+}
+
+test "every refusal of a caller is either a hang-up or a failed authentication" {
+    assert refusal_of(.Disconnected) is .Disconnected
+    for e in [P2pError.Io, .Malformed, .WrongSuite, .Handshake(.BadKey), .Handshake(.BadLength), .Handshake(.Authentication)] {
+        assert refusal_of(e) is .Handshake(.Authentication)
     }
 }
 

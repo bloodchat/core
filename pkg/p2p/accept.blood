@@ -56,9 +56,38 @@ priv fn take_caller_socket(move caller: Caller) -> std.os.Fd {
     tcp
 }
 
+/// An error on a caller's own socket concerns that caller, unless it can only
+/// come from this side.
 priv fn socket_setback(e: std.sys.IoError) -> Setback {
-    if is_disconnect(e) { return .Theirs(.Disconnected) }
-    if is_network_fault(e) { .Theirs(.Io) } else { .Ours(.Io) }
+    match e.kind {
+        .Other { code } if code == std.os.ENOMEM || code == std.os.ENOBUFS || code == std.os.EBADF => .Ours(.Io),
+        // The task scope was cancelled.
+        .Other { code } if code == std.os.ECANCELED => .Ours(.Io),
+        _ => if is_disconnect(e) { .Theirs(.Disconnected) } else { .Theirs(.Io) },
+    }
+}
+
+/// What `accept` reports for a caller that was dropped after a valid hello. A
+/// caller must not be able to produce an error that stands for a local fault,
+/// such as the `BadKey` of an invalid static key.
+priv fn refusal_of(e: P2pError) -> P2pError {
+    if e is .Disconnected { e } else { .Handshake(.Authentication) }
+}
+
+/// The connection failed, not the listener. Linux reports errors that are already
+/// pending on the new connection this way; see accept(2). `std.os` has no name for
+/// ENETDOWN, EHOSTDOWN and ENONET. Windows turns the first two into other codes
+/// that `is_network_fault` knows.
+priv fn is_failed_arrival(e: std.sys.IoError) -> bool {
+    let code = match e.kind {
+        .Other { code } => code,
+        _ => return is_network_fault(e),
+    }
+    match std.os.target() {
+        .Linux => code == 100 || code == 112 || code == 64 || code == std.os.ENOPROTOOPT || code == std.os.EOPNOTSUPP || is_network_fault(e),
+        .MacOs => code == 50 || code == 64 || is_network_fault(e),
+        _ => is_network_fault(e),
+    }
 }
 
 priv fn handshake_setback(e: bloodchat.core.HandshakeError) -> Setback {
@@ -137,7 +166,7 @@ priv fn advance_caller(
     }
 }
 
-/// Waits until the listener or a caller is ready, or until `until`.
+/// Waits until the listener or a caller is ready, or for one slice until `until`.
 priv fn wait_callers(
     listener: std.os.Fd,
     listening: bool,
@@ -158,8 +187,7 @@ priv fn wait_callers(
         }
         std.sys.Poll.register_fd(mut poller, callers[i].tcp.borrow(), std.sys.Token { raw: i + 1 }, interest) catch { _ => fail .Io }
     }
-    let now = std.sys.Clock.now()
-    let remaining = if now >= until { 0 } else { until - now }
+    let remaining = wait_slice(until)
     let events: Vec<std.sys.PollEvent> = []
     let _ = std.sys.Poll.wait(mut poller, mut events, .Some(remaining)) catch { _ => fail .Io }
     let ready = ReadyCallers { listener: false, callers: Vec.filled<bool>(count, false) }
@@ -209,7 +237,7 @@ priv fn admit_caller(listener: std.os.Fd, mut callers: Vec<Caller>) needs { std.
         .Err(e) => {
             // A connection can end before it is accepted.
             if e.kind is std.sys.IoKind.WouldBlock { return }
-            if !is_network_fault(e) { fail .Io }
+            if !is_failed_arrival(e) { fail .Io }
         }
     }
 }
@@ -221,7 +249,8 @@ priv fn admit_caller(listener: std.os.Fd, mut callers: Vec<Caller>) needs { std.
 /// waiting, and it has had `patience` nanoseconds.
 ///
 /// At the deadline this fails with the reason why the last caller that sent a
-/// valid hello was dropped, or `Timeout` when there was none.
+/// valid hello was dropped, or `Timeout` when there was none. Cancelling the task
+/// scope ends it with `Io`.
 priv fn await_peer(
     listener: std.os.Fd,
     local: bloodchat.core.PeerIdentity,
@@ -257,7 +286,7 @@ priv fn await_peer(
                 .Ok(.None) => kept.push_linear(move caller),
                 .Err(.Theirs(e)) => {
                     // `output` holds the answer to a valid hello.
-                    if !caller.output.is_empty() { refusal = e }
+                    if !caller.output.is_empty() { refusal = refusal_of(e) }
                     release_caller(move caller)
                 }
                 .Err(.Ours(e)) => {
@@ -268,6 +297,7 @@ priv fn await_peer(
         }
         std.mem.swap(mut callers, mut kept)
         if ready.listener { admit_caller(listener, mut callers)? }
+        if std.tasks.scope_cancelled() { fail .Io }
         if std.sys.Clock.now() >= deadline { fail refusal }
     }
 }

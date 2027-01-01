@@ -7,10 +7,12 @@ priv const UDP_TOKEN_RAW: u64 = 2
 priv const MAX_TCP_BACKLOG: u64 = 1_048_576
 priv const MAX_CLOSING_STREAMS: u64 = 256
 priv const MAX_CLOSE_DRAIN: u64 = 1_048_576
-/// Room beyond `MAX_TCP_BACKLOG` for closes that refuse a peer's stream.
-priv const REFUSAL_RESERVE: u64 = 65_536
-/// Longest wait before a refusal that did not fit in the socket is sent again.
-priv const REFUSAL_RETRY_NS: u64 = 50_000_000
+/// Closes that refuse a peer's stream and are not sent yet. They may exceed
+/// `MAX_TCP_BACKLOG`, by 30 bytes each.
+priv const MAX_UNSENT_REFUSALS: u64 = 2048
+/// Longest single poll. Between polls a cancelled task scope is noticed, and
+/// refusals that did not fit in the socket are sent again.
+priv const WAIT_SLICE_NS: u64 = 250_000_000
 /// Failed UDP receives in a row before the socket is left alone for a while.
 priv const UDP_ERROR_BURST: u64 = 8
 priv const UDP_PAUSE_NS: u64 = 20_000_000
@@ -40,7 +42,9 @@ pub linear struct PeerConn<E: Discard> {
     priv last_remote_stream: Option<u64>,
     priv failed: bool,
     priv send_failed: bool,
-    priv refusal_unsent: bool,
+    priv tcp_sent: u64,
+    /// Where each unsent refusal ends, counted like `tcp_sent` from the start.
+    priv refusal_ends: std.VecDeque<u64>,
     priv datagram_next: bool,
     priv udp_errors: u64,
     priv udp_paused_until: Option<u64>,
@@ -80,7 +84,14 @@ priv fn deadline_after(timeout_ns: u64) -> u64 needs { std.sys.Clock } {
     std.u64.saturating_add(std.sys.Clock.now(), timeout_ns)
 }
 
-/// One-shot poll wait used while dialing and while a send buffer is full.
+/// The time until `deadline`, cut to one slice.
+priv fn wait_slice(deadline: u64) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now >= deadline { 0 } else { std.num.min(deadline - now, WAIT_SLICE_NS) }
+}
+
+/// One-shot poll wait used while dialing and while a send buffer is full. Fails
+/// with `Io` when the task scope is cancelled.
 priv fn wait_fd(
     fd: std.os.Fd,
     token_raw: u64,
@@ -93,10 +104,9 @@ priv fn wait_fd(
     std.sys.Poll.register_fd(mut poller, fd.borrow(), token, interest) catch { _ => fail .Io }
     let events: Vec<std.sys.PollEvent> = []
     loop {
-        let now = std.sys.Clock.now()
-        let remaining = if now >= deadline { 0 } else { deadline - now }
-        let ready = std.sys.Poll.wait(mut poller, mut events, .Some(remaining)) catch { _ => fail .Io }
+        let ready = std.sys.Poll.wait(mut poller, mut events, .Some(wait_slice(deadline))) catch { _ => fail .Io }
         if ready > 0 { return }
+        if std.tasks.scope_cancelled() { fail .Io }
         if std.sys.Clock.now() >= deadline { fail .Timeout }
     }
 }
@@ -339,7 +349,8 @@ priv fn make_conn<E: bloodchat.core.Extension>(
         last_remote_stream: .None,
         failed: false,
         send_failed: false,
-        refusal_unsent: false,
+        tcp_sent: 0,
+        refusal_ends: std.VecDeque.new<u64>(),
         datagram_next: false,
         udp_errors: 0,
         udp_paused_until: .None,
@@ -483,7 +494,8 @@ pub fn PeerConn.close<E>(move conn: PeerConn<E>) needs { std.sys.Net, std.sys.Po
         last_remote_stream: _,
         failed: _,
         send_failed: _,
-        refusal_unsent: _,
+        tcp_sent: _,
+        refusal_ends: _,
         datagram_next: _,
         udp_errors: _,
         udp_paused_until: _,
@@ -532,6 +544,7 @@ priv fn push_tcp<E>(mut conn: PeerConn<E>) -> bool needs { std.sys.Net } fails {
                     fail .Io
                 }
                 conn.tcp_out_start += n
+                conn.tcp_sent += n
                 discard_sent(mut conn)
             }
             .Err(e) => {
@@ -700,6 +713,12 @@ priv fn was_opened<E>(conn: PeerConn<E>, stream: u64) -> bool {
     }
 }
 
+priv fn forget_sent_refusals<E>(mut conn: PeerConn<E>) {
+    while conn.refusal_ends.front() is .Some(end) && end <= conn.tcp_sent {
+        let _ = conn.refusal_ends.pop_front()
+    }
+}
+
 /// Refuses one stream of the peer with an ordinary close. Both sides count
 /// against one limit, so opens that cross on the wire can exceed it without
 /// either side doing anything wrong. The id counts as used, so what the peer
@@ -707,14 +726,14 @@ priv fn was_opened<E>(conn: PeerConn<E>, stream: u64) -> bool {
 priv fn refuse_stream<E>(mut conn: PeerConn<E>, stream: bloodchat.core.StreamId) -> () needs { bloodchat.crypto.Crypto } fails { P2pError } {
     conn.last_remote_stream = .Some(stream.value)
     if conn.send_failed { return }
-    let plain = encode_close(stream)
-    if pending_tcp(conn) + bloodchat.wire.STREAM_HEADER + AEAD_TAG + plain.len() > MAX_TCP_BACKLOG + REFUSAL_RESERVE {
+    forget_sent_refusals(mut conn)
+    if conn.refusal_ends.len() >= MAX_UNSENT_REFUSALS {
         // The peer keeps opening streams without reading the refusals.
         conn.failed = true
         fail .Mux(bloodchat.core.MuxError.StreamLimit)
     }
-    match try queue_record(mut conn, plain) {
-        .Ok(_) => conn.refusal_unsent = true,
+    match try queue_record(mut conn, encode_close(stream)) {
+        .Ok(_) => conn.refusal_ends.push_back(conn.tcp_sent + pending_tcp(conn)),
         // Sending is over; what has arrived is still delivered.
         .Err(_) => {}
     }
@@ -722,9 +741,11 @@ priv fn refuse_stream<E>(mut conn: PeerConn<E>, stream: bloodchat.core.StreamId)
 
 /// Sends queued refusals as far as the socket allows, without waiting.
 priv fn send_refusals<E>(mut conn: PeerConn<E>) needs { std.sys.Net } {
-    if !conn.refusal_unsent || conn.send_failed { return }
+    forget_sent_refusals(mut conn)
+    if conn.refusal_ends.is_empty() || conn.send_failed { return }
+    // A failure sets `send_failed`, which `recv_next` handles.
     match try push_tcp(mut conn) {
-        .Ok(done) => conn.refusal_unsent = !done,
+        .Ok(_) => {}
         .Err(_) => {}
     }
 }
@@ -887,6 +908,15 @@ priv fn recv_tcp_event<E: bloodchat.core.Extension>(mut conn: PeerConn<E>, endin
     }
 }
 
+/// Whether the network may have caused a UDP error. On Windows `std` reports every
+/// code it doesn't know as EIO, among them WSAENETRESET for an expired packet.
+priv fn may_be_network(e: std.sys.IoError, os: std.os.Os) -> bool {
+    match e.kind {
+        .Other { code } if code == std.os.EIO && os is .Windows => true,
+        _ => is_network_fault(e),
+    }
+}
+
 /// Counts a failed UDP receive. One may be an old packet that was refused:
 /// Windows reports an ICMP "port unreachable" that way. But a socket that keeps
 /// failing also stays ready, so after a burst it is not polled for a while.
@@ -897,7 +927,7 @@ priv fn note_udp_error<E>(mut conn: PeerConn<E>, e: std.sys.IoError) -> () needs
     }
     conn.udp_errors += 1
     if conn.udp_errors % UDP_ERROR_BURST != 0 { return }
-    if conn.udp_errors >= UDP_ERROR_LIMIT && !is_network_fault(e) { conn.udp_broken = true }
+    if conn.udp_errors >= UDP_ERROR_LIMIT && !may_be_network(e, std.os.target()) { conn.udp_broken = true }
     std.sys.Poll.deregister_fd(mut conn.poller, conn.udp.borrow()) catch {
         _ => {
             conn.failed = true
@@ -974,8 +1004,7 @@ priv fn poll_time<E>(conn: PeerConn<E>, deadline: u64) -> u64 needs { std.sys.Cl
     let now = std.sys.Clock.now()
     // The session is over as soon as what has arrived was read.
     if conn.send_failed || conn.udp_broken || now >= deadline { return 0 }
-    let wait = deadline - now
-    if conn.refusal_unsent { wait = std.num.min(wait, REFUSAL_RETRY_NS) }
+    let wait = wait_slice(deadline)
     if conn.udp_paused_until is .Some(until) {
         wait = std.num.min(wait, if now >= until { 0 } else { until - now })
     }
@@ -989,7 +1018,8 @@ priv fn poll_time<E>(conn: PeerConn<E>, deadline: u64) -> u64 needs { std.sys.Cl
 /// packets, UDP receive errors and late data for closed streams are dropped and
 /// do not extend the timeout; a UDP socket that only fails for about a second is
 /// reported as `Io`. Data that arrived before the peer went away, or before a send
-/// failed, is delivered before `Disconnected`.
+/// failed, is delivered before `Disconnected`. When the task scope is cancelled,
+/// this fails with `Io` unless an event is ready; the session stays usable.
 pub fn PeerConn.recv_next<E: bloodchat.core.Extension>(mut conn: PeerConn<E>, timeout_ns: u64) -> P2pEvent needs { std.sys.Net, std.sys.Poll, std.sys.Clock, bloodchat.crypto.Crypto } fails { P2pError } {
     if conn.failed { fail .Failed }
     let deadline = deadline_after(timeout_ns)
@@ -1051,6 +1081,7 @@ pub fn PeerConn.recv_next<E: bloodchat.core.Extension>(mut conn: PeerConn<E>, ti
             conn.failed = true
             fail .Io
         }
+        if std.tasks.scope_cancelled() { fail .Io }
         // Dropped packets and ignored frames can keep a socket ready, so the
         // deadline is checked after every pass.
         if std.sys.Clock.now() >= deadline { return .Timeout }
