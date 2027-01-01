@@ -18,8 +18,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
-      BLOOD_VERSION: '0.0.29'
-      BLOOD_SHA256: 9b79537d6096747979ea1d63d92a14aacd4a041ab8e1b4c6e8e74329ab421083
+      BLOOD_VERSION: '0.0.30'
+      BLOOD_SHA256: 634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab
       BLOOD_CC: /usr/bin/clang-18
       OPENSSL_VERSION: '3.5.10'
       OPENSSL_SHA256: 809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03

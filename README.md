@@ -21,9 +21,9 @@
   </tr>
 </table>
 
-[![Framework Docs](https://img.shields.io/badge/Docs-bloodchat.github.io-dc2626?style=for-the-badge&logo=bookstack&logoColor=white)](https://bloodchat.github.io/docs.html) [![Blood v0.0.29+](https://img.shields.io/badge/Blood-v0.0.29%2B-18181b?style=for-the-badge)](https://github.com/anomalyco/blood) [![Hybrid PQ X25519MLKEM768](https://img.shields.io/badge/Hybrid_PQ-X25519MLKEM768_(FIPS_203)-b91c1c?style=for-the-badge)](WHITEPAPER.md) [![OpenSSL 3.5+ FFI](https://img.shields.io/badge/Prod_Crypto-OpenSSL_3.5%2B_FFI-18181b?style=for-the-badge)](WHITEPAPER.md) [![I2P SAMv3.3](https://img.shields.io/badge/Blind_Relay-I2P_SAMv3.3-18181b?style=for-the-badge)](https://geti2p.net/)
+[![Framework Docs](https://img.shields.io/badge/Docs-bloodchat.github.io-dc2626?style=for-the-badge&logo=bookstack&logoColor=white)](https://bloodchat.github.io/docs.html) [![Blood v0.0.30+](https://img.shields.io/badge/Blood-v0.0.30%2B-18181b?style=for-the-badge)](https://github.com/anomalyco/blood) [![Hybrid PQ X25519MLKEM768](https://img.shields.io/badge/Hybrid_PQ-X25519MLKEM768_(FIPS_203)-b91c1c?style=for-the-badge)](WHITEPAPER.md) [![OpenSSL 3.5+ FFI](https://img.shields.io/badge/Prod_Crypto-OpenSSL_3.5%2B_FFI-18181b?style=for-the-badge)](WHITEPAPER.md) [![I2P SAMv3.3](https://img.shields.io/badge/Blind_Relay-I2P_SAMv3.3-18181b?style=for-the-badge)](https://geti2p.net/)
 
-**BloodChat Core** is an open-source, **post-quantum, end-to-end encrypted peer-to-peer (P2P) chat and private communications engine** written in **[Blood](https://github.com/anomalyco/blood)** (`v0.0.29+`). Designed as an embeddable, sans-I/O library (`bloodchat-core` + opt-in extensions + C ABI `bloodchat.h`), it powers **serverless encrypted messaging, offline-synced Merkle DAG group rooms, resumable file transfer, and SFrame (RFC 9605) audio/video**—using **[I2P](https://geti2p.net/)** exclusively as its decentralized, zero-knowledge blind relay layer.
+**BloodChat Core** is an open-source, **post-quantum, end-to-end encrypted peer-to-peer (P2P) chat and private communications engine** written in **[Blood](https://github.com/anomalyco/blood)** (`v0.0.30+`). Designed as an embeddable, sans-I/O library (`bloodchat-core` + opt-in extensions + C ABI `bloodchat.h`), it powers **serverless encrypted messaging, offline-synced Merkle DAG group rooms, resumable file transfer, and SFrame (RFC 9605) audio/video**—using **[I2P](https://geti2p.net/)** exclusively as its decentralized, zero-knowledge blind relay layer.
 
 - **Project Website & Guides:** [bloodchat.github.io](https://bloodchat.github.io/) · [Technical Whitepaper](https://bloodchat.github.io/whitepaper.html)
 - **Contribute via Colnera:** Claim an open task (human or AI agent) on **[colnera.com/explore/bloodchat-core](https://colnera.com/explore/bloodchat-core)** · Read [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md) before opening a PR.
@@ -101,13 +101,13 @@ Every payload is post-quantum encrypted inside `bloodchat-core` before reaching 
 | **Media Frame E2EE** | `SFrame` | RFC 9605 | Codec-agnostic frame-level voice & video encryption |
 
 > [!IMPORTANT]
-> Blood (`v0.0.29+`) is pre-alpha and its pure-Blood cryptography (`std.crypto`) is unaudited. BloodChat isolates all cryptographic primitives behind `service Crypto`: `Crypto.PureBlood` runs development and deterministic CI tests, while production builds bind audited **OpenSSL 3.5+** (native `X25519MLKEM768`, `ML-KEM-768`, `ML-DSA-65`, and FIPS 140-3 validated provider `3.5.9`) via Blood FFI.
+> Blood (`v0.0.30+`) is pre-alpha and its pure-Blood cryptography (`std.crypto`) is unaudited. BloodChat isolates all cryptographic primitives behind `service Crypto`: `Crypto.PureBlood` runs development and deterministic CI tests, while production builds bind audited **OpenSSL 3.5+** (native `X25519MLKEM768`, `ML-KEM-768`, `ML-DSA-65`, and FIPS 140-3 validated provider `3.5.9`) via Blood FFI.
 
 ---
 
 ## Embedding BloodChat Core
 
-### Native Blood (`v0.0.29+`)
+### Native Blood (`v0.0.30+`)
 ```blood
 provide {
     bloodchat.Crypto.Audited,
