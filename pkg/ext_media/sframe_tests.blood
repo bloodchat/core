@@ -143,21 +143,21 @@ test "SFrame derives unique per-session keys/nonces, accepts out-of-order frames
             e => { SFrameSession.wipe(move alice); SFrameSession.wipe(move bob); fail e }
         }
         defer bloodchat.ext_rooms.GroupCipher.wipe(move gc_b2)
-        let alice2 = SFrameSession.rotate_from_group_cipher(move alice, gc_a2, epoch2_secret) catch {
+        let alice2 = SFrameSession.rotate_from_group_cipher(move alice, gc_a2) catch {
             e => { SFrameSession.wipe(move bob); fail e }
         }
         defer SFrameSession.wipe(move alice2)
-        let bob2 = SFrameSession.rotate_from_group_cipher(move bob, gc_b2, epoch2_secret)?
+        let bob2 = SFrameSession.rotate_from_group_cipher(move bob, gc_b2)?
         defer SFrameSession.wipe(move bob2)
         let alice_salt2 = alice2.local_session_salt
         let .Some(slot_a2) = member_slot_in_group(gc_a2, pub_a) else { assert false; return }
 
         // Old epoch-1 frame is rejected as RevokedEpoch!
-        assert (try bob2.open_from_peer(slot_a2, epoch2_secret, alice_salt1, f0, "audio/opus")) is .Err(.RevokedEpoch)
+        assert (try bob2.open_from_peer(slot_a2, gc_b2.media_secret(), alice_salt1, f0, "audio/opus")) is .Err(.RevokedEpoch)
 
         // Epoch-2 frame decrypts cleanly for active Bob
         let f_e2 = alice2.seal("opus-epoch-2", "audio/opus")?
-        let (hdr_e2, plain_e2) = bob2.open_from_peer(slot_a2, epoch2_secret, alice_salt2, f_e2, "audio/opus")?
+        let (hdr_e2, plain_e2) = bob2.open_from_peer(slot_a2, gc_b2.media_secret(), alice_salt2, f_e2, "audio/opus")?
         assert kid_epoch(hdr_e2.kid) == 2
         assert std.bytes.eq(plain_e2, "opus-epoch-2")
 
