@@ -933,3 +933,442 @@ test "p2p open_stream returns a usable id when the socket is full" {
         }
     }
 }
+
+priv fn expect_stream_event(mut conn: PeerConn<Recorder>, stream: bloodchat.core.StreamId) -> P2pEvent needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, bloodchat.crypto.Crypto,
+} fails { P2pError } {
+    let event = conn.recv_next(LIVE_TIMEOUT_NS)?
+    match event {
+        .StreamOpened { stream: got, .. } => assert got.value == stream.value,
+        .StreamData { stream: got, .. } => assert got.value == stream.value,
+        .StreamClosed { stream: got, .. } => assert got.value == stream.value,
+        _ => assert false,
+    }
+    event
+}
+
+/// Opens a stream from `conn`, lets the peer see it, and closes it again.
+priv fn open_and_close(mut conn: PeerConn<Recorder>, mut peer: PeerConn<Recorder>) needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, bloodchat.crypto.Crypto,
+} fails { P2pError } {
+    let stream = conn.open_stream("bc/dm/1", LIVE_TIMEOUT_NS)?
+    conn.close_stream(stream, LIVE_TIMEOUT_NS)?
+    assert expect_stream_event(mut peer, stream)? is .StreamOpened { .. }
+    assert expect_stream_event(mut peer, stream)? is .StreamClosed { .. }
+}
+
+test "p2p late data and closes stay harmless after hundreds of closed streams" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        bloodchat.crypto.NativeKem,
+        bloodchat.crypto.Crypto.PureBlood,
+        bloodchat.crypto.Crypto.Hybrid,
+    } {
+        let (client, server) = make_pair()?
+        defer PeerConn.close(move client)
+        defer PeerConn.close(move server)
+        let timeout = LIVE_TIMEOUT_NS
+        for _ in 0..257 { open_and_close(mut client, mut server)? }
+
+        // The peer uses stream `a` while this side closes it and hundreds more.
+        let a = client.open_stream("bc/dm/1", timeout)?
+        assert expect_stream_event(mut server, a)? is .StreamOpened { .. }
+        server.send_stream(a, "late", timeout)?
+        client.close_stream(a, timeout)?
+        server.close_stream(a, timeout)?
+        for _ in 0..300 {
+            let next = client.open_stream("bc/dm/1", timeout)?
+            client.close_stream(next, timeout)?
+        }
+
+        // The late data and close are ignored, and the session still works.
+        let b = server.open_stream("bc/files/1", timeout)?
+        assert expect_stream_event(mut client, b)? is .StreamOpened { .. }
+        assert client.with_handler("bc/dm/1", |mut h| h.chunks.is_empty())?
+    }
+}
+
+test "p2p remembers the newest closed streams so their closure is still reported" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        bloodchat.crypto.NativeKem,
+        bloodchat.crypto.Crypto.PureBlood,
+        bloodchat.crypto.Crypto.Hybrid,
+    } {
+        let (client, server) = make_pair()?
+        defer PeerConn.close(move client)
+        defer PeerConn.close(move server)
+        let timeout = LIVE_TIMEOUT_NS
+        for _ in 0..257 { open_and_close(mut client, mut server)? }
+        let a = client.open_stream("bc/dm/1", timeout)?
+        assert expect_stream_event(mut server, a)? is .StreamOpened { .. }
+        server.close_stream(a, timeout)?
+        client.close_stream(a, timeout)?
+        for _ in 0..2 {
+            let next = client.open_stream("bc/dm/1", timeout)?
+            client.close_stream(next, timeout)?
+        }
+        assert expect_stream_event(mut client, a)? is .StreamClosed { .. }
+    }
+}
+
+priv fn expect_mux_failure(mut conn: PeerConn<Recorder>, wanted: bloodchat.core.MuxError) needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, bloodchat.crypto.Crypto,
+} {
+    match try conn.recv_next(LIVE_TIMEOUT_NS) {
+        .Err(.Mux(e)) => assert e == wanted,
+        _ => assert false,
+    }
+    assert (try conn.recv_next(0)) is .Err(.Failed)
+}
+
+test "p2p data for a stream nobody opened still ends the session" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        bloodchat.crypto.NativeKem,
+        bloodchat.crypto.Crypto.PureBlood,
+        bloodchat.crypto.Crypto.Hybrid,
+    } {
+        // 1 belongs to the client and 0 to the server; neither was opened.
+        for id in [0u64, 1u64] {
+            for close in [false, true] {
+                let (client, server) = make_pair()?
+                defer PeerConn.close(move client)
+                defer PeerConn.close(move server)
+                let stream = bloodchat.core.StreamId { value: id }
+                let plain = if close { encode_close(stream) } else { encode_data(stream, "x")? }
+                send_record(mut client, plain, deadline_after(LIVE_TIMEOUT_NS))?
+                expect_mux_failure(mut server, .UnknownStream)
+            }
+        }
+    }
+}
+
+test "p2p a used stream id cannot be opened again" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        bloodchat.crypto.NativeKem,
+        bloodchat.crypto.Crypto.PureBlood,
+        bloodchat.crypto.Crypto.Hybrid,
+    } {
+        let (client, server) = make_pair()?
+        defer PeerConn.close(move client)
+        defer PeerConn.close(move server)
+        open_and_close(mut client, mut server)?
+        let again = encode_open(bloodchat.core.StreamId { value: 1 }, "bc/dm/1")?
+        send_record(mut client, again, deadline_after(LIVE_TIMEOUT_NS))?
+        expect_mux_failure(mut server, .StreamInUse)
+    }
+}
+
+/// A socket that takes only `budget` more bytes and keeps what it took.
+priv struct SlowSocket {
+    budget: u64,
+    taken: std.bytes.Bytes,
+}
+
+priv layer SlowNet(socket: std.sync.Shared<std.sync.Mutex<SlowSocket>>): std.sys.Net needs { std.sys.Net } {
+    fn send_from(_fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        let sent = socket.with_mutex(|mut s: SlowSocket| {
+            let left = tx.len() - from
+            let n = if left < s.budget { left } else { s.budget }
+            s.taken.push_bytes(tx.view_of()[from..from + n])
+            s.budget -= n
+            n
+        })
+        if sent == 0 { fail std.sys.io_of(std.os.EAGAIN, "") }
+        sent
+    }
+    ..
+}
+
+/// Nothing ever becomes ready, as with a full socket.
+priv layer NeverReady: std.sys.Poll needs { std.sys.Poll } {
+    fn wait(mut _poller: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, _timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+        events.clear()
+        0
+    }
+    ..
+}
+
+test "p2p the send buffer stays bounded while a slow peer keeps it busy" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        bloodchat.crypto.NativeKem,
+        bloodchat.crypto.Crypto.PureBlood,
+        bloodchat.crypto.Crypto.Hybrid,
+    } {
+        let (client, server) = make_pair()?
+        defer PeerConn.close(move client)
+        defer PeerConn.close(move server)
+        let socket = std.sync.Shared.new_mutex(SlowSocket { budget: 0, taken: std.bytes.Bytes.new() })
+        defer std.sync.Shared.release_mutex(move socket)
+        let stream = client.open_stream("bc/dm/1", LIVE_TIMEOUT_NS)?
+        assert expect_stream_event(mut server, stream)? is .StreamOpened { .. }
+
+        let blocks = 100u64
+        let queued = 0u64
+        let refused = 0u64
+        let largest = 0u64
+        provide { SlowNet(socket), NeverReady } {
+            while queued < blocks {
+                // The first byte numbers the block, so lost or moved bytes show.
+                match try client.send_stream(stream, Vec.filled<u8>(LARGE_STREAM_BYTES, queued.to_u8()), 0) {
+                    .Err(.Timeout) => queued += 1,
+                    .Err(.Backpressure) => {
+                        refused += 1
+                        socket.with_mutex(|mut s: SlowSocket| { s.budget = 100_000 })
+                        assert (try client.flush(0)) is .Err(.Timeout)
+                    }
+                    _ => assert false,
+                }
+                if client.tcp_out.len() > largest { largest = client.tcp_out.len() }
+            }
+            socket.with_mutex(|mut s: SlowSocket| { s.budget = 2 * MAX_TCP_BACKLOG })
+            client.flush(0)?
+        }
+        // Sent bytes are dropped once they outweigh the unsent ones.
+        assert refused > 0 && largest <= 2 * MAX_TCP_BACKLOG
+        assert !client.has_pending()
+
+        let taken = socket.with_mutex(|mut s: SlowSocket| s.taken.clone())
+        for number in 0..blocks {
+            let size = frame_length(taken.view_of())?
+            let record = bloodchat.wire.decode_stream(taken.view_of(), SUITE) catch { _ => fail P2pError.Malformed }
+            match decode_inner(server.channel.open_tcp(record)?)? {
+                .StreamData { data, .. } => assert data.len() == LARGE_STREAM_BYTES && data[0] == number.to_u8(),
+                _ => assert false,
+            }
+            taken.consume(size)
+        }
+        assert taken.is_empty()
+    }
+}
+
+test "p2p discarded stream data cannot hold recv_next past its deadline" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        bloodchat.crypto.NativeKem,
+        bloodchat.crypto.Crypto.PureBlood,
+        bloodchat.crypto.Crypto.Hybrid,
+    } {
+        let (client, server) = make_pair()?
+        defer PeerConn.close(move client)
+        defer PeerConn.close(move server)
+        let timeout = LIVE_TIMEOUT_NS
+        let stream = client.open_stream("bc/dm/1", timeout)?
+        assert expect_stream_event(mut server, stream)? is .StreamOpened { .. }
+        for _ in 0..20 { server.send_stream(stream, "late", timeout)? }
+        client.close_stream(stream, timeout)?
+        let marker = server.open_stream("bc/files/1", timeout)?
+
+        let calls = 0u64
+        let limit = deadline_after(timeout)
+        let found = false
+        while !found && std.sys.Clock.now() < limit {
+            match client.recv_next(0)? {
+                .Timeout => calls += 1,
+                .StreamOpened { stream: got, .. } => {
+                    assert got.value == marker.value
+                    found = true
+                }
+                _ => assert false,
+            }
+        }
+        assert found && calls >= 20
+    }
+}
+
+/// Queues two messages to the client while one of the client's is unread.
+priv fn leave_unread(mut client: PeerConn<Recorder>, mut server: PeerConn<Recorder>) -> bloodchat.core.StreamId needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, bloodchat.crypto.Crypto,
+} fails { P2pError } {
+    let stream = client.open_stream("bc/dm/1", LIVE_TIMEOUT_NS)?
+    assert expect_stream_event(mut server, stream)? is .StreamOpened { .. }
+    client.send_stream(stream, "never read", LIVE_TIMEOUT_NS)?
+    wait_fd(server.tcp, TCP_TOKEN_RAW, std.sys.Interest.of(.Readable), deadline_after(LIVE_TIMEOUT_NS))?
+    server.send_stream(stream, "first", LIVE_TIMEOUT_NS)?
+    server.send_stream(stream, "second", LIVE_TIMEOUT_NS)?
+    stream
+}
+
+/// Reads until the session ends and returns how many messages came first.
+priv fn messages_before_disconnect(mut conn: PeerConn<Recorder>) -> u64 needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, bloodchat.crypto.Crypto,
+} {
+    let messages = 0u64
+    loop {
+        match try conn.recv_next(LIVE_TIMEOUT_NS) {
+            .Ok(.StreamData { .. }) => messages += 1,
+            .Err(.Disconnected) => return messages,
+            .Ok(_) => assert false,
+            .Err(_) => assert false,
+        }
+    }
+}
+
+test "p2p messages that arrived before the peer closed are still delivered" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        bloodchat.crypto.NativeKem,
+        bloodchat.crypto.Crypto.PureBlood,
+        bloodchat.crypto.Crypto.Hybrid,
+    } {
+        let (client, server) = make_pair()?
+        defer PeerConn.close(move client)
+        {
+            defer PeerConn.close(move server)
+            let _ = leave_unread(mut client, mut server)?
+        }
+        assert messages_before_disconnect(mut client) == 2
+    }
+}
+
+/// Ends a session as a crashed peer would: unread input resets the connection.
+priv fn abandon(move conn: PeerConn<Recorder>) needs { std.sys.Net, std.sys.Poll } {
+    let PeerConn { tcp, udp, poller, channel, .. } = conn
+    close_poller_quiet(mut poller)
+    std.sys.Net.close_quiet(move tcp)
+    std.sys.Net.close_quiet(move udp)
+    SecureChannel.wipe(move channel)
+}
+
+test "p2p a reset connection reports a disconnect" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        bloodchat.crypto.NativeKem,
+        bloodchat.crypto.Crypto.PureBlood,
+        bloodchat.crypto.Crypto.Hybrid,
+    } {
+        let (client, server) = make_pair()?
+        defer PeerConn.close(move client)
+        {
+            defer abandon(move server)
+            let _ = leave_unread(mut client, mut server)?
+        }
+        let messages = messages_before_disconnect(mut client)
+        // Linux keeps data that arrived before a reset; Windows discards it.
+        if std.os.ECONNRESET == 104 { assert messages == 2 }
+    }
+}
+
+test "p2p a UDP packet to a closed port does not end the session" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        bloodchat.crypto.NativeKem,
+        bloodchat.crypto.Crypto.PureBlood,
+        bloodchat.crypto.Crypto.Hybrid,
+    } {
+        let (client, server) = make_pair()?
+        defer PeerConn.close(move client)
+        defer PeerConn.close(move server)
+        let peer = client.peer_udp
+        let closed = {
+            let unused = bind_udp(std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0 })?
+            defer std.sys.Net.close_quiet(move unused)
+            std.sys.Net.local_port(unused)?
+        }
+        client.peer_udp = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: closed }
+        for _ in 0..3 { client.send_datagram("bc/dm/1", "nobody", LIVE_TIMEOUT_NS)? }
+        client.peer_udp = peer
+        assert client.recv_next(100_000_000)? is .Timeout
+        server.send_datagram("bc/dm/1", "hello", LIVE_TIMEOUT_NS)?
+        assert client.recv_next(LIVE_TIMEOUT_NS)? is .Datagram { .. }
+    }
+}
+
+/// Live sockets, but UDP receives can be made to fail as Windows does after an
+/// ICMP "port unreachable".
+priv layer UnreachableUdp(failures: std.sync.Shared<std.sync.Mutex<u64>>): std.sys.Net needs { std.sys.Net } {
+    fn recv_from(fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } {
+        let broken = failures.with_mutex(|mut left: u64| {
+            let now = left > 0
+            if now { left -= 1 }
+            now
+        })
+        if broken { fail std.sys.io_of(std.os.ECONNRESET, "") }
+        std.sys.Net.recv_from(fd, mut into, max)?
+    }
+
+    ..
+}
+
+test "p2p UDP receive errors are dropped and respect the deadline" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        bloodchat.crypto.NativeKem,
+        bloodchat.crypto.Crypto.PureBlood,
+        bloodchat.crypto.Crypto.Hybrid,
+    } {
+        let failures = std.sync.Shared.new_mutex(3u64)
+        defer std.sync.Shared.release_mutex(move failures)
+        let (client, server) = make_pair()?
+        defer PeerConn.close(move client)
+        defer PeerConn.close(move server)
+        client.send_datagram("bc/dm/1", "after errors", LIVE_TIMEOUT_NS)?
+        wait_fd(server.udp, UDP_TOKEN_RAW, std.sys.Interest.of(.Readable), deadline_after(LIVE_TIMEOUT_NS))?
+        provide { UnreachableUdp(failures) } {
+            // The packet stays readable, so each failing read ends one call.
+            for _ in 0..3 { assert server.recv_next(0)? is .Timeout }
+            assert server.recv_next(LIVE_TIMEOUT_NS)? is .Datagram { .. }
+        }
+    }
+}
+
+test "p2p ignores an authentic UDP packet from another address" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        bloodchat.crypto.NativeKem,
+        bloodchat.crypto.Crypto.PureBlood,
+        bloodchat.crypto.Crypto.Hybrid,
+    } {
+        let (client, server) = make_pair()?
+        defer PeerConn.close(move client)
+        defer PeerConn.close(move server)
+        let stranger = bind_udp(std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0 })?
+        defer std.sys.Net.close_quiet(move stranger)
+        let sealed = client.channel.seal_udp(encode_datagram("bc/dm/1", "genuine")?)?
+        let packet = encode_udp_frame(sealed.seq, sealed.ciphertext)?
+
+        let _ = std.sys.Net.send_to(stranger, client.peer_udp, packet)?
+        wait_fd(server.udp, UDP_TOKEN_RAW, std.sys.Interest.of(.Readable), deadline_after(LIVE_TIMEOUT_NS))?
+        assert server.recv_next(50_000_000)? is .Timeout
+
+        // The same bytes from the peer's address are accepted.
+        send_raw_udp(client, packet)?
+        assert server.recv_next(LIVE_TIMEOUT_NS)? is .Datagram { .. }
+    }
+}

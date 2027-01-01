@@ -6,6 +6,7 @@ priv const TCP_TOKEN_RAW: u64 = 1
 priv const UDP_TOKEN_RAW: u64 = 2
 priv const MAX_TCP_BACKLOG: u64 = 1_048_576
 priv const MAX_CLOSING_STREAMS: u64 = 256
+priv const MAX_CLOSE_DRAIN: u64 = 1_048_576
 
 pub enum P2pEvent {
     Timeout,
@@ -27,6 +28,7 @@ pub linear struct PeerConn<E: Discard> {
     priv closing: Map<u64, str>,
     priv next_local_stream: u64,
     priv stream_ids_done: bool,
+    priv last_remote_stream: Option<u64>,
     priv failed: bool,
     priv tcp_in: std.bytes.Bytes,
     priv tcp_out: std.bytes.Bytes,
@@ -37,6 +39,15 @@ priv fn close_poller_quiet(mut poller: std.sys.Poller) needs { std.sys.Poll } {
     match try std.sys.Poll.close(mut poller) {
         .Ok(_) => {}
         .Err(_) => {}
+    }
+}
+
+/// The peer is gone: it closed, reset or aborted the connection.
+priv fn is_disconnect(e: std.sys.IoError) -> bool {
+    match e.kind {
+        .BrokenPipe => true,
+        .Other { code } => code == std.os.ECONNRESET || code == std.os.ECONNABORTED,
+        _ => false,
     }
 }
 
@@ -147,7 +158,7 @@ priv fn recv_exact_wait(fd: std.os.Fd, mut into: std.bytes.Bytes, target: u64, d
             .Err(e) => {
                 if e.kind is std.sys.IoKind.WouldBlock {
                     wait_fd(fd, TCP_TOKEN_RAW, std.sys.Interest.of(.Readable), deadline)?
-                } else if e.kind is std.sys.IoKind.BrokenPipe {
+                } else if is_disconnect(e) {
                     fail .Disconnected
                 } else {
                     fail .Io
@@ -177,7 +188,7 @@ priv fn send_all_wait(fd: std.os.Fd, tx: std.bytes.Bytes, deadline: u64) needs {
             .Err(e) => {
                 if e.kind is std.sys.IoKind.WouldBlock {
                     wait_fd(fd, TCP_TOKEN_RAW, std.sys.Interest.of(.Writable), deadline)?
-                } else if e.kind is std.sys.IoKind.BrokenPipe {
+                } else if is_disconnect(e) {
                     fail .Disconnected
                 } else {
                     fail .Io
@@ -351,6 +362,7 @@ priv fn make_conn<E: bloodchat.core.Extension>(
         closing: Map.new<u64, str>(),
         next_local_stream,
         stream_ids_done: false,
+        last_remote_stream: .None,
         failed: false,
         tcp_in: std.bytes.Bytes.new(),
         tcp_out: std.bytes.Bytes.new(),
@@ -433,6 +445,24 @@ pub fn PeerConn.accept<E: bloodchat.core.Extension>(
     )
 }
 
+/// Discards input that already arrived. Closing a socket with unread input
+/// resets the connection, and a reset can destroy data the peer has received
+/// but not read yet. Bounded, so a peer that keeps sending cannot delay a close.
+priv fn drain_unread(tcp: std.os.Fd) needs { std.sys.Net } {
+    let scratch = std.bytes.Bytes.new()
+    let drained = 0u64
+    while drained < MAX_CLOSE_DRAIN {
+        scratch.clear()
+        match try std.sys.Net.recv_upto(tcp, mut scratch, bloodchat.wire.MAX_FRAME) {
+            .Ok(n) => {
+                if n == 0 { return }
+                drained += n
+            }
+            .Err(_) => return,
+        }
+    }
+}
+
 /// Explicitly releases both sockets, the poller and the session keys.
 pub fn PeerConn.close<E>(move conn: PeerConn<E>) needs { std.sys.Net, std.sys.Poll } {
     let PeerConn {
@@ -447,12 +477,14 @@ pub fn PeerConn.close<E>(move conn: PeerConn<E>) needs { std.sys.Net, std.sys.Po
         closing: _,
         next_local_stream: _,
         stream_ids_done: _,
+        last_remote_stream: _,
         failed: _,
         tcp_in: _,
         tcp_out: _,
         tcp_out_start: _,
     } = conn
     close_poller_quiet(mut poller)
+    drain_unread(tcp)
     std.sys.Net.close_quiet(move tcp)
     std.sys.Net.close_quiet(move udp)
     SecureChannel.wipe(move channel)
@@ -467,6 +499,14 @@ priv fn tcp_queue_has_space<E>(conn: PeerConn<E>, plaintext_len: u64) -> bool {
     pending_tcp(conn) + frame_len <= MAX_TCP_BACKLOG
 }
 
+/// Drops sent bytes once they make up half the buffer. That keeps the buffer
+/// below twice the backlog limit, and each byte moves at most once on average.
+priv fn discard_sent<E>(mut conn: PeerConn<E>) {
+    if conn.tcp_out_start < pending_tcp(conn) { return }
+    conn.tcp_out.consume(conn.tcp_out_start)
+    conn.tcp_out_start = 0
+}
+
 priv fn flush_tcp<E>(mut conn: PeerConn<E>, deadline: u64) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { P2pError } {
     if conn.failed { fail .Failed }
     while conn.tcp_out_start < conn.tcp_out.len() {
@@ -477,11 +517,12 @@ priv fn flush_tcp<E>(mut conn: PeerConn<E>, deadline: u64) -> () needs { std.sys
                     fail .Io
                 }
                 conn.tcp_out_start += n
+                discard_sent(mut conn)
             }
             .Err(e) => {
                 if e.kind is std.sys.IoKind.WouldBlock {
                     wait_fd(conn.tcp, TCP_TOKEN_RAW, std.sys.Interest.of(.Writable), deadline)?
-                } else if e.kind is std.sys.IoKind.BrokenPipe {
+                } else if is_disconnect(e) {
                     conn.failed = true
                     fail .Disconnected
                 } else {
@@ -491,8 +532,6 @@ priv fn flush_tcp<E>(mut conn: PeerConn<E>, deadline: u64) -> () needs { std.sys
             }
         }
     }
-    conn.tcp_out.clear()
-    conn.tcp_out_start = 0
 }
 
 /// Reports whether stream bytes are queued that the socket has not accepted yet.
@@ -570,11 +609,8 @@ pub fn PeerConn.close_stream<E: bloodchat.core.Extension>(mut conn: PeerConn<E>,
     conn.registry.close_stream(stream) catch { e => fail .Mux(e) }
     let _ = conn.active.remove(stream.value)
     if conn.closing.len() >= MAX_CLOSING_STREAMS {
-        let keys = conn.closing.keys_view()
-        if keys.len() > 0 {
-            let oldest = keys[0]
-            let _ = conn.closing.remove(oldest)
-        }
+        let oldest = conn.closing.keys_view()[0]
+        let _ = conn.closing.shift_remove(oldest)
     }
     conn.closing.insert(stream.value, protocol)
     send_record(mut conn, plain, deadline)?
@@ -617,6 +653,18 @@ pub fn PeerConn.tick<E: bloodchat.core.Extension>(mut conn: PeerConn<E>, now_ns:
     conn.registry.tick(now_ns)
 }
 
+/// Reports whether a stream id was ever opened. Each side opens its ids in
+/// increasing order, so one number per side remembers every closed stream.
+priv fn was_opened<E>(conn: PeerConn<E>, stream: u64) -> bool {
+    if stream % 2 == conn.next_local_stream % 2 {
+        return conn.stream_ids_done || stream < conn.next_local_stream
+    }
+    match conn.last_remote_stream {
+        .Some(last) => stream <= last,
+        .None => false,
+    }
+}
+
 priv fn process_tcp_payload<E: bloodchat.core.Extension>(mut conn: PeerConn<E>, ciphertext: [u8]) -> Option<P2pEvent> needs { bloodchat.crypto.Crypto } fails { P2pError } {
     let plain = conn.channel.open_tcp(ciphertext) catch {
         e => {
@@ -632,7 +680,7 @@ priv fn process_tcp_payload<E: bloodchat.core.Extension>(mut conn: PeerConn<E>, 
     }
     match incoming {
         .StreamOpen { stream, protocol: id } => {
-            if conn.closing.contains(stream.value) {
+            if was_opened(conn, stream.value) {
                 conn.failed = true
                 fail .Mux(bloodchat.core.MuxError.StreamInUse)
             }
@@ -642,16 +690,16 @@ priv fn process_tcp_payload<E: bloodchat.core.Extension>(mut conn: PeerConn<E>, 
                     fail .Mux(e)
                 }
             }
+            conn.last_remote_stream = .Some(stream.value)
             conn.active.insert(stream.value, id.clone())
             .Some(.StreamOpened { stream, protocol: id })
         }
         .StreamData { stream, data } => {
-            if conn.closing.contains(stream.value) {
-                return .None
-            }
             let protocol = match conn.active.lookup(stream.value) {
                 .Some(id) => id.clone(),
                 .None => {
+                    // Sent before the peer saw this side's close.
+                    if was_opened(conn, stream.value) { return .None }
                     conn.failed = true
                     fail .Mux(bloodchat.core.MuxError.UnknownStream)
                 }
@@ -678,11 +726,13 @@ priv fn process_tcp_payload<E: bloodchat.core.Extension>(mut conn: PeerConn<E>, 
                 }
                 .Some(.StreamClosed { stream, protocol })
             } else if conn.closing.contains(stream.value) {
-                let protocol = match conn.closing.remove(stream.value) {
+                let protocol = match conn.closing.shift_remove(stream.value) {
                     .Some(id) => id,
                     .None => fail .Mux(bloodchat.core.MuxError.UnknownStream),
                 }
                 .Some(.StreamClosed { stream, protocol })
+            } else if was_opened(conn, stream.value) {
+                .None
             } else {
                 conn.failed = true
                 fail .Mux(bloodchat.core.MuxError.UnknownStream)
@@ -715,7 +765,8 @@ priv fn try_tcp_frame<E>(mut conn: PeerConn<E>) -> Option<Vec<u8>> fails { P2pEr
     .Some(owned)
 }
 
-priv fn read_tcp_once<E>(mut conn: PeerConn<E>) -> () needs { std.sys.Net } fails { P2pError } {
+/// Reads once and reports whether bytes arrived.
+priv fn read_tcp_once<E>(mut conn: PeerConn<E>) -> bool needs { std.sys.Net } fails { P2pError } {
     let needed = if conn.tcp_in.len() < bloodchat.wire.STREAM_HEADER {
         bloodchat.wire.STREAM_HEADER - conn.tcp_in.len()
     } else {
@@ -727,18 +778,19 @@ priv fn read_tcp_once<E>(mut conn: PeerConn<E>) -> () needs { std.sys.Net } fail
         }
         if conn.tcp_in.len() < size { size - conn.tcp_in.len() } else { 0 }
     }
-    if needed == 0 { return }
+    if needed == 0 { return false }
     match try std.sys.Net.recv_upto(conn.tcp, mut conn.tcp_in, needed) {
         .Ok(n) => {
             if n == 0 {
                 conn.failed = true
                 fail .Disconnected
             }
+            true
         }
         .Err(e) => {
-            if e.kind is std.sys.IoKind.WouldBlock { return }
+            if e.kind is std.sys.IoKind.WouldBlock { return false }
             conn.failed = true
-            if e.kind is std.sys.IoKind.BrokenPipe { fail .Disconnected }
+            if is_disconnect(e) { fail .Disconnected }
             fail .Io
         }
     }
@@ -752,11 +804,9 @@ priv fn recv_udp_event<E: bloodchat.core.Extension>(mut conn: PeerConn<E>) -> Op
     let raw = std.bytes.Bytes.with_capacity(bloodchat.wire.MAX_FRAME)
     let info = match try std.sys.Net.recv_from(conn.udp, mut raw, bloodchat.wire.MAX_FRAME) {
         .Ok(info) => info,
-        .Err(e) => {
-            if e.kind is std.sys.IoKind.WouldBlock { return .None }
-            conn.failed = true
-            fail .Io
-        }
+        // Nothing to read, or an earlier packet was refused: Windows reports
+        // an ICMP "port unreachable" here. Neither concerns this session.
+        .Err(_) => return .None,
     }
     if info.addr != conn.peer_udp { return .None }
     let nonce = 0u64
@@ -796,7 +846,9 @@ priv fn recv_udp_event<E: bloodchat.core.Extension>(mut conn: PeerConn<E>) -> Op
 /// Waits up to `timeout_ns` for one authenticated event. A non-blocking poll is
 /// `timeout_ns == 0`; no event becomes `P2pEvent.Timeout`. Malformed or
 /// unauthorized TCP traffic poisons the connection; the caller must still close
-/// it. Bad UDP packets are dropped and do not extend the timeout.
+/// it. Bad UDP packets, UDP receive errors and late data for closed streams are
+/// dropped and do not extend the timeout. Data that arrived before the peer went
+/// away is delivered before `Disconnected`.
 pub fn PeerConn.recv_next<E: bloodchat.core.Extension>(mut conn: PeerConn<E>, timeout_ns: u64) -> P2pEvent needs { std.sys.Net, std.sys.Poll, std.sys.Clock, bloodchat.crypto.Crypto } fails { P2pError } {
     if conn.failed { fail .Failed }
     let deadline = deadline_after(timeout_ns)
@@ -805,7 +857,11 @@ pub fn PeerConn.recv_next<E: bloodchat.core.Extension>(mut conn: PeerConn<E>, ti
         match try_tcp_frame(mut conn)? {
             .Some(payload) => match process_tcp_payload(mut conn, payload)? {
                 .Some(got) => return got,
-                .None => {}
+                // Ignored data counts against the timeout like any other wait.
+                .None => {
+                    if std.sys.Clock.now() >= deadline { return .Timeout }
+                    continue
+                }
             },
             .None => {}
         }
@@ -824,28 +880,18 @@ pub fn PeerConn.recv_next<E: bloodchat.core.Extension>(mut conn: PeerConn<E>, ti
         let tcp_progress = false
         for event in events {
             if event.token == (std.sys.Token { raw: TCP_TOKEN_RAW }) {
-                if event.error {
-                    conn.failed = true
-                    fail .Io
-                }
-                if event.hangup && !event.readable {
+                // Data that arrived before the peer closed or reset the
+                // connection comes first; the read reports the end itself.
+                if read_tcp_once(mut conn)? {
+                    tcp_progress = true
+                } else if event.error || event.hangup {
                     conn.failed = true
                     fail .Disconnected
                 }
-                if event.readable {
-                    read_tcp_once(mut conn)?
-                    tcp_progress = true
-                }
             } else if event.token == (std.sys.Token { raw: UDP_TOKEN_RAW }) {
-                if event.error {
-                    conn.failed = true
-                    fail .Io
-                }
-                if event.readable || event.hangup {
-                    match recv_udp_event(mut conn)? {
-                        .Some(got) => return got,
-                        .None => {}
-                    }
+                match recv_udp_event(mut conn)? {
+                    .Some(got) => return got,
+                    .None => {}
                 }
             }
         }

@@ -95,3 +95,30 @@ test "p2p replay window matches a model across randomized sequences" (seed: u64,
         assert ReplayWindow.is_replay(window, seq)
     }
 }
+
+test "p2p sequence counters stop at their limit instead of wrapping" {
+    provide { std.sys.Random.Fixed, bloodchat.crypto.NativeKem, bloodchat.crypto.Crypto.PureBlood, bloodchat.crypto.Crypto.Hybrid } {
+        let (client_keys, server_keys) = test_handshake_keys()?
+        let client = SecureChannel.new(move client_keys)
+        defer SecureChannel.wipe(move client)
+        let server = SecureChannel.new(move server_keys)
+        defer SecureChannel.wipe(move server)
+        let last = 0xffffffffffffffffu64
+        client.tcp_tx = last
+        client.udp_tx = last
+        server.tcp_rx = last
+
+        // The last sequence number still works, once.
+        let record = client.seal_tcp("last record")?
+        assert std.bytes.eq(server.open_tcp(record)?, "last record")
+        let datagram = client.seal_udp("last datagram")?
+        assert datagram.seq == last
+        assert std.bytes.eq(server.open_udp(datagram.seq, datagram.ciphertext)?, "last datagram")
+
+        for _ in 0..2 {
+            assert (try client.seal_tcp("more")) is .Err(.SequenceExhausted)
+            assert (try client.seal_udp("more")) is .Err(.SequenceExhausted)
+            assert (try server.open_tcp(record)) is .Err(.SequenceExhausted)
+        }
+    }
+}
