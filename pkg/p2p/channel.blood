@@ -1,0 +1,160 @@
+namespace bloodchat.p2p;
+
+pub const TCP_LANE: u32 = 1
+pub const UDP_LANE: u32 = 2
+pub const REPLAY_WINDOW: u64 = 64
+
+pub struct SealedDatagram {
+    pub seq: u64,
+    pub ciphertext: Vec<u8>,
+}
+
+/// A 64-sequence anti-replay window. Callers test before authentication and
+/// record only after authentication succeeds.
+@derive(Copy)
+pub struct ReplayWindow {
+    priv highest: u64,
+    priv window: u64,
+    priv has_highest: bool,
+}
+
+pub fn ReplayWindow.new() -> ReplayWindow {
+    ReplayWindow { highest: 0, window: 0, has_highest: false }
+}
+
+pub fn ReplayWindow.is_replay(window: ReplayWindow, seq: u64) -> bool {
+    if seq == 0 { return true }
+    if !window.has_highest || seq > window.highest { return false }
+    let diff = window.highest - seq
+    diff >= REPLAY_WINDOW || ((window.window >> diff) & 1) != 0
+}
+
+/// Marks a sequence accepted. Call only after `is_replay` returned false.
+pub fn ReplayWindow.record(mut window: ReplayWindow, seq: u64) {
+    if !window.has_highest {
+        window.highest = seq
+        window.window = 1
+        window.has_highest = true
+    } else if seq > window.highest {
+        let shift = seq - window.highest
+        if shift >= REPLAY_WINDOW {
+            window.window = 1
+        } else {
+            window.window = (window.window << shift) | 1
+        }
+        window.highest = seq
+    } else {
+        window.window = window.window | (1 << (window.highest - seq))
+    }
+}
+
+/// Encrypts records after `PQNoise_XX`. The two Noise keys stay directional,
+/// while lane-tagged nonces keep TCP and UDP from ever sharing a key/nonce pair.
+pub linear struct SecureChannel {
+    priv keys: bloodchat.core.SessionKeys,
+    priv tcp_tx: u64,
+    priv tcp_rx: u64,
+    priv udp_tx: u64,
+    priv udp_replay: ReplayWindow,
+}
+
+pub fn SecureChannel.new(move keys: bloodchat.core.SessionKeys) -> SecureChannel {
+    SecureChannel {
+        keys,
+        tcp_tx: 1,
+        tcp_rx: 1,
+        udp_tx: 1,
+        udp_replay: ReplayWindow.new(),
+    }
+}
+
+pub fn SecureChannel.wipe(move channel: SecureChannel) {
+    let SecureChannel {
+        keys,
+        tcp_tx: _,
+        tcp_rx: _,
+        udp_tx: _,
+        udp_replay: _,
+    } = channel
+    bloodchat.core.SessionKeys.wipe(move keys)
+}
+
+pub fn direct_nonce(lane: u32, seq: u64) -> [u8; 12] {
+    let nonce = [0u8; 12]
+    std.bytes.store_u32_be_slice(mut nonce, 0, lane)
+    std.bytes.store_u64_be_slice(mut nonce, 4, seq)
+    nonce
+}
+
+pub fn direct_aad(hash: [u8; 32], lane: u32, seq: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(52)
+    out.push_str("bc/p2p/1")
+    out.push_bytes(hash)
+    out.push_u32_be(lane)
+    out.push_u64_be(seq)
+    out.into_vec()
+}
+
+/// Seals one TCP record and consumes the next implicit sequence number.
+pub fn SecureChannel.seal_tcp(mut channel: SecureChannel, plaintext: [u8]) -> Vec<u8> needs { bloodchat.crypto.Crypto } fails { P2pError } {
+    if channel.tcp_tx == 0 { fail .SequenceExhausted }
+    let seq = channel.tcp_tx
+    let nonce = direct_nonce(TCP_LANE, seq)
+    let aad = direct_aad(channel.keys.handshake_hash, TCP_LANE, seq)
+    let ciphertext = bloodchat.crypto.Crypto.aead_seal(channel.keys.tx, nonce, aad, plaintext) catch {
+        _ => fail .Crypto
+    }
+    if seq == 0xffffffffffffffff {
+        channel.tcp_tx = 0
+    } else {
+        channel.tcp_tx = seq + 1
+    }
+    ciphertext
+}
+
+/// Opens the next implicit TCP sequence number. Any gap or replay fails AEAD.
+pub fn SecureChannel.open_tcp(mut channel: SecureChannel, ciphertext: [u8]) -> Vec<u8> needs { bloodchat.crypto.Crypto } fails { P2pError } {
+    if channel.tcp_rx == 0 { fail .SequenceExhausted }
+    let seq = channel.tcp_rx
+    let nonce = direct_nonce(TCP_LANE, seq)
+    let aad = direct_aad(channel.keys.handshake_hash, TCP_LANE, seq)
+    let plaintext = bloodchat.crypto.Crypto.aead_open(channel.keys.rx, nonce, aad, ciphertext) catch {
+        _ => fail .Authentication
+    }
+    if seq == 0xffffffffffffffff {
+        channel.tcp_rx = 0
+    } else {
+        channel.tcp_rx = seq + 1
+    }
+    plaintext
+}
+
+/// Seals one UDP record with the next explicit wire nonce.
+pub fn SecureChannel.seal_udp(mut channel: SecureChannel, plaintext: [u8]) -> SealedDatagram needs { bloodchat.crypto.Crypto } fails { P2pError } {
+    if channel.udp_tx == 0 { fail .SequenceExhausted }
+    let seq = channel.udp_tx
+    let nonce = direct_nonce(UDP_LANE, seq)
+    let aad = direct_aad(channel.keys.handshake_hash, UDP_LANE, seq)
+    let ciphertext = bloodchat.crypto.Crypto.aead_seal(channel.keys.tx, nonce, aad, plaintext) catch {
+        _ => fail .Crypto
+    }
+    if seq == 0xffffffffffffffff {
+        channel.udp_tx = 0
+    } else {
+        channel.udp_tx = seq + 1
+    }
+    SealedDatagram { seq, ciphertext }
+}
+
+/// Authenticates and replay-checks a UDP record. The 64-packet window moves
+/// only after authentication succeeds, so forged packets cannot poison it.
+pub fn SecureChannel.open_udp(mut channel: SecureChannel, seq: u64, ciphertext: [u8]) -> Vec<u8> needs { bloodchat.crypto.Crypto } fails { P2pError } {
+    if ReplayWindow.is_replay(channel.udp_replay, seq) { fail .Replay }
+    let nonce = direct_nonce(UDP_LANE, seq)
+    let aad = direct_aad(channel.keys.handshake_hash, UDP_LANE, seq)
+    let plaintext = bloodchat.crypto.Crypto.aead_open(channel.keys.rx, nonce, aad, ciphertext) catch {
+        _ => fail .Authentication
+    }
+    ReplayWindow.record(mut channel.udp_replay, seq)
+    plaintext
+}

@@ -1,0 +1,107 @@
+namespace bloodchat.p2p;
+
+test "p2p envelope round-trips offers, opens, data, closes and datagrams" {
+    let stream = bloodchat.core.StreamId { value: 7 }
+    let ids: Vec<str> = ["bc/dm/1", "bc/files/1"]
+    let offer = encode_offer(ids)?
+    match decode_inner(offer)? {
+        .Offer { ids: decoded } => {
+            assert decoded.len() == 2
+            assert decoded[0] == "bc/dm/1" && decoded[1] == "bc/files/1"
+        }
+        _ => assert false,
+    }
+
+    let open = encode_open(stream, "bc/dm/1")?
+    match decode_inner(open)? {
+        .StreamOpen { stream: got, protocol: id } => {
+            assert got.value == 7 && id == "bc/dm/1"
+        }
+        _ => assert false,
+    }
+
+    let data = encode_data(stream, "hello")?
+    match decode_inner(data)? {
+        .StreamData { stream: got, data: body } => {
+            assert got.value == 7 && std.bytes.eq(body, "hello")
+        }
+        _ => assert false,
+    }
+
+    let close = encode_close(stream)
+    match decode_inner(close)? {
+        .StreamClosed { stream: got } => assert got.value == 7,
+        _ => assert false,
+    }
+
+    let datagram = encode_datagram("bc/media/1", "frame")?
+    match decode_inner(datagram)? {
+        .Datagram { protocol: id, data: body } => {
+            assert id == "bc/media/1" && std.bytes.eq(body, "frame")
+        }
+        _ => assert false,
+    }
+}
+
+test "p2p envelope rejects wrong versions, bad lengths and invalid identifiers" {
+    assert (try decode_inner(b"")) is .Err(.Malformed)
+    assert (try decode_inner([1u8])) is .Err(.Malformed)
+
+    let stream = bloodchat.core.StreamId { value: 1 }
+    let wrong_version = encode_open(stream, "bc/dm/1")?
+    wrong_version[0] = 2
+    assert (try decode_inner(wrong_version)) is .Err(.WrongVersion)
+
+    let unknown = [1u8, 9]
+    assert (try decode_inner(unknown)) is .Err(.Malformed)
+
+    let open = encode_open(stream, "bc/dm/1")?
+    assert (try decode_inner(open[..open.len() - 1])) is .Err(.Malformed)
+    let trailing = open.clone()
+    trailing.push(0)
+    assert (try decode_inner(trailing)) is .Err(.Malformed)
+
+    assert (try encode_offer([""])) is .Err(.Malformed)
+    assert (try encode_open(stream, "")) is .Err(.Malformed)
+    let too_long = std.text.repeat("a", 256)
+    assert (try encode_open(stream, too_long)) is .Err(.TooLarge)
+
+    let oversized_count = [1u8, 1, 0, 65]
+    assert (try decode_inner(oversized_count)) is .Err(.TooLarge)
+
+    let zero_id = [1u8, 2, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0]
+    assert (try decode_inner(zero_id)) is .Err(.Malformed)
+
+    let bad_utf8 = [1u8, 2, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0xff]
+    assert (try decode_inner(bad_utf8)) is .Err(.Malformed)
+
+    let too_many = Vec.filled<str>(65, "bc/dm/1")
+    assert (try encode_offer(too_many)) is .Err(.TooLarge)
+
+    let huge_payload = Vec.filled<u8>(MAX_TCP_PLAINTEXT - 9, 0u8)
+    assert (try encode_data(stream, huge_payload)) is .Err(.TooLarge)
+    assert (try decode_inner(Vec.filled<u8>(MAX_TCP_PLAINTEXT + 1, 0u8))) is .Err(.TooLarge)
+}
+
+test "p2p envelope parser accepts arbitrary bytes without panicking" (seed: u64, mut t: std.Tape) {
+    let stream = bloodchat.core.StreamId { value: seed }
+    let body = t.bytes(128)
+    let encoded = encode_data(stream, body)?
+    match decode_inner(encoded.clone())? {
+        .StreamData { stream: got, data: decoded } => {
+            assert got.value == seed && std.bytes.eq(decoded, body)
+        }
+        _ => assert false,
+    }
+
+    let noisy = t.bytes(512)
+    let _ = try decode_inner(noisy)
+
+    let damaged = std.bytes.Bytes.from_vec(encoded)
+    if damaged.len() > 0 {
+        let at = t.pick(damaged.len())
+        damaged.set(at, t.pick(256).to_u8())
+    }
+    let _ = try decode_inner(damaged.view_of())
+    assert damaged.len() <= MAX_TCP_PLAINTEXT
+}

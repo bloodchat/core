@@ -1,4 +1,10 @@
 Package {
     name: "bloodchat.p2p"
     caps: []
+    test_caps: [.Net, .Random, .Clock, .Scheduler, .Env]
+    deps: [
+        Dep { name: "bloodchat.core", allow_ffi: true }
+        Dep { name: "bloodchat.crypto", allow_ffi: true }
+        Dep { name: "bloodchat.wire", allow_ffi: true }
+    ]
 }
