@@ -1182,14 +1182,15 @@ test "every relay backend closes its open streams once when it goes out of scope
 }
 
 // Answers one client's commands with `replies`, then stays silent until the client hangs up.
-// It waits before each reply, or with `drip` before each byte.
-priv fn slow_router(raw_tcp: i32, replies: Vec<Vec<u8>>, wait_ms: i64, drip: bool) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+// It waits before each reply, or with `drip` before each byte, for the time at the same place in `waits_ms`.
+priv fn slow_router(raw_tcp: i32, replies: Vec<Vec<u8>>, waits_ms: [i64; 5], drip: bool) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
     let tcp = std.os.from_raw(raw_tcp)
     defer std.sys.Net.close_quiet(move tcp)
     let conn = std.sys.Net.accept(tcp)?
     defer std.sys.Net.close_quiet(move conn)
     let got = std.bytes.Bytes.new()
-    for reply in replies {
+    for i in 0..replies.len() {
+        let reply = replies[i]
         got.clear()
         while !std.text.ends_with(got.to_str() ?? "", "\n") {
             if (std.sys.Net.recv_upto(conn, mut got, 1) ?? 0) == 0 { return }
@@ -1197,7 +1198,7 @@ priv fn slow_router(raw_tcp: i32, replies: Vec<Vec<u8>>, wait_ms: i64, drip: boo
         let step = if drip { 1 } else { reply.len() }
         let at: u64 = 0
         while at < reply.len() {
-            std.sys.Clock.sleep(std.time.millis(wait_ms))
+            std.sys.Clock.sleep(std.time.millis(waits_ms[i]))
             if (try std.sys.Net.send(conn, reply.view_of()[at..at + step])) is .Err(_) { return }
             at += step
         }
@@ -1208,16 +1209,18 @@ priv fn slow_router(raw_tcp: i32, replies: Vec<Vec<u8>>, wait_ms: i64, drip: boo
 test "one deadline covers the whole session setup, however the router stalls" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
         // 0 to 4: silent after that many replies. 5: each reply takes 100 ms. 6: each byte takes 5 ms.
-        for case in 0..7 {
+        // 7: a router without PRIMARY sessions never answers the lookup of our own name.
+        for case in 0..8 {
             let replies = router_script("", "x")
-            replies.truncate(std.num.min(case, 5))
-            let wait_ms: i64 = if case == 5 { 100 } else if case == 6 { 5 } else { 0 }
+            replies.truncate(if case == 7 { 2 } else { std.num.min(case, 5) })
+            if case == 7 { replies[0] = std.bytes.of_str("HELLO REPLY RESULT=OK VERSION=3.1\n") }
+            let wait: i64 = if case == 5 { 100 } else if case == 6 { 5 } else { 0 }
             let log = new_audit()
             defer std.sync.Shared.release_mutex(move log)
             let (endpoint, raw_tcp, raw_udp) = open_router()?
             std.sys.Net.close_quiet(std.os.from_raw(raw_udp))
             scope {
-                let router = fork { slow_router(raw_tcp, replies, wait_ms, case == 6)? }
+                let router = fork { slow_router(raw_tcp, replies, [wait, wait, wait, wait, wait], case == 6)? }
                 let start = std.sys.Clock.now()
                 let got = provide { AuditNet(log) } {
                     try { let s = SamSession.connect_with_timeout(endpoint, "bc", "TRANSIENT", [], 250000000)?; SamSession.close(move s) }
@@ -1240,6 +1243,45 @@ test "one deadline covers the whole session setup, however the router stalls" {
         }
         let dial = net.with_mutex(|mut r: Script| { r.dial })
         assert dial is .Some(d) && d.sec == sec && d.nsec == nsec
+    }
+
+    // No time at all is a timeout, whether the router answers the dial or not.
+    for down in [false, true] {
+        let net = script(router_script("", "x"), false, [])
+        defer std.sync.Shared.release_mutex(move net)
+        net.with_mutex(|mut r: Script| { r.down = down })
+        let got = provide { ScriptNet(net), std.sys.Poll.Live, std.sys.Clock.Live } {
+            try { let s = SamSession.connect_with_timeout(SamEndpoint.default_local(), "bc", "TRANSIENT", [], 0)?; SamSession.close(move s) }
+        }
+        assert got == .Err(.TimedOut)
+    }
+}
+
+test "time the router spends building tunnels is limited apart from the other steps" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        // Limits for the other steps and for SESSION CREATE, its reply's delay, replies, and the result.
+        // A limit as large as the clock allows means no limit.
+        let cases: Vec<(u64, u64, i64, u64, bool)> = [
+            (1000000000, 10000000000, 1300, 5, true),
+            (10000000000, 200000000, 0, 1, false),
+            (200000000, 10000000000, 300, 2, false),
+            (std.u64.MAX, std.u64.MAX, 0, 5, true),
+        ]
+        for (limit, create, delay_ms, count, works) in cases {
+            let replies = router_script("", "x")
+            replies.truncate(count)
+            let (endpoint, raw_tcp, raw_udp) = open_router()?
+            std.sys.Net.close_quiet(std.os.from_raw(raw_udp))
+            scope {
+                let router = fork { slow_router(raw_tcp, replies, [0, delay_ms, 0, 0, 0], false)? }
+                let start = std.sys.Clock.now()
+                let got = try { let s = connect_within(endpoint, "bc", "TRANSIENT", [], limit, .Some(create))?; SamSession.close(move s) }
+                let took = std.sys.Clock.now() - start
+                std.tasks.Task.join(move router)?
+                if works { assert got is .Ok(_) } else { assert got == .Err(.TimedOut) }
+                assert took < 5000000000
+            }
+        }
     }
 }
 
