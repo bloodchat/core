@@ -98,10 +98,12 @@ priv fn validate_destination(s: str) fails { SamError } {
     }
 }
 
+/// Validates an option value or `PING` payload: spaces and `"` are fine, control characters are
+/// not, because a router may take a tab for a separator.
 priv fn validate_value(s: str) fails { SamError } {
     for i in 0..s.len() {
         let b = s.byte(i)
-        if b == '\n' || b == '\r' || b == 0u8 {
+        if b < 32u8 || b == 127u8 {
             fail .InvalidParam
         }
     }

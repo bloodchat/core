@@ -1017,9 +1017,9 @@ test "no sequence of router replies causes a leak, a second command or an open s
 }
 
 // Mostly the characters that matter to a line protocol, so few cases are wasted.
-priv fn odd_text(mut t: std.Tape, tabs: bool) -> str {
+priv fn odd_text(mut t: std.Tape) -> str {
     let out = std.bytes.Bytes.new()
-    for _ in 0..t.pick(5) { out.push_byte("abcdefgh/~-==\\\" \n\r\t".byte(t.pick(if tabs { 19 } else { 18 }))) }
+    for _ in 0..t.pick(5) { out.push_byte("abcdefgh/~-==\\\" \n\r\t".byte(t.pick(19))) }
     out.to_str() ?? ""
 }
 
@@ -1033,14 +1033,12 @@ priv fn kv(key: str, value: str) -> SamKv { SamKv { key: key.clone(), value: val
 test "an accepted command is one line that carries exactly the given fields" (seed: u64, mut t: std.Tape) {
     let _ = seed
     for _ in 0..100 {
-        let id = odd_text(mut t, true)
-        let dest = odd_text(mut t, true)
-        // Not covered: a tab or another control character in an option value. The codec should
-        // refuse those but accepts them today, which is reported as a bug of its own.
-        let value = odd_text(mut t, false)
+        let id = odd_text(mut t)
+        let dest = odd_text(mut t)
+        let value = odd_text(mut t)
         let id_ok = !id.is_empty() && !has_any(id, " \t\n\r\"=")
         let dest_ok = !dest.is_empty() && !has_any(dest, " \t\n\r\"")
-        let value_ok = !has_any(value, "\n\r")
+        let value_ok = !has_any(value, "\t\n\r")
         let opt: Vec<SamKv> = [kv("opt", value)]
         let (cmd, valid, want): (SamCommand, bool, Vec<SamKv>) = match t.pick(6) {
             0 => (.StreamConnect { id: id.clone(), destination: dest.clone(), silent: false }, id_ok && dest_ok, [kv("ID", id), kv("DESTINATION", dest), kv("SILENT", "false")])
@@ -1064,8 +1062,8 @@ test "an accepted command is one line that carries exactly the given fields" (se
 test "datagram framing keeps the header to its fields and the payload intact" (seed: u64, mut t: std.Tape) {
     let _ = seed
     for _ in 0..100 {
-        let id = odd_text(mut t, true)
-        let dest = odd_text(mut t, true)
+        let id = odd_text(mut t)
+        let dest = odd_text(mut t)
         let payload = t.bytes(16)
         let valid = !id.is_empty() && !dest.is_empty() && !has_any(id, " \t\n\r\"=") && !has_any(dest, " \t\n\r\"")
         let want = std.bytes.Bytes.new()
@@ -1091,4 +1089,29 @@ test "datagram framing keeps the header to its fields and the payload intact" (s
             .Err(_) => { assert !sound }
         }
     }
+}
+
+test "an option value or a PING payload with a control character is refused" {
+    let refused_bytes: u64 = 0
+    for b in 0..128 {
+        let raw = std.bytes.Bytes.new()
+        raw.push_str("v")
+        raw.push_byte(b.to_u8())
+        raw.push_str("SILENT=true")
+        let text = raw.to_str()?
+        let commands: Vec<SamCommand> = [
+            .Ping { payload: text.clone() },
+            .Pong { payload: text.clone() },
+            .SessionCreatePrimary { id: "bc", destination: "TRANSIENT", options: [kv("k", text)] },
+            .SessionCreateStream { id: "bc", destination: "TRANSIENT", options: [kv("k", text)] },
+            .SessionAddStream { id: "bc", options: [kv("k", text)] },
+            .SessionAddDatagram { id: "bc", host: "127.0.0.1", port: 1, options: [kv("k", text)] },
+        ]
+        let control = b < 32 || b == 127
+        for cmd in commands { assert ((try encode_command(cmd)) is .Err(.InvalidParam)) == control }
+        if control { refused_bytes += 1 }
+    }
+    assert refused_bytes == 33
+    // Text outside ASCII is not a control character.
+    assert (try encode_command(.Ping { payload: "h\u{e9}llo" })) is .Ok(_)
 }
