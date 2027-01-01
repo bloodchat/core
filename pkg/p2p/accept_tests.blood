@@ -31,12 +31,18 @@ priv struct Resources {
     /// Errors that the next accepts fail with.
     accept_error: i32 = 0,
     accept_errors: u64 = 0,
+    /// Accepts that succeed before those errors.
+    good_accepts: u64 = 0,
 }
 
 priv layer CountNet(seen: std.sync.Shared<std.sync.Mutex<Resources>>): std.sys.Net needs { std.sys.Net } {
     fn accept_nonblocking(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
         let code = seen.with_mutex(|mut r: Resources| {
             if r.accept_errors == 0 { return 0 }
+            if r.good_accepts > 0 {
+                r.good_accepts -= 1
+                return 0
+            }
             r.accept_errors -= 1
             r.accept_error
         })
@@ -224,7 +230,7 @@ test "a connection that is gone before it is accepted does not end or block acce
         let codes: Vec<i32> = [std.os.ECONNABORTED, std.os.EPROTO, std.os.EHOSTUNREACH]
         // ENETDOWN, EHOSTDOWN and ENONET have no name in `std.os`.
         if std.os.target() is .Linux {
-            for code in [100i32, 112, 64, std.os.ENOPROTOOPT, std.os.EOPNOTSUPP] { codes.push(code) }
+            for code in [100i32, 112, 64, std.os.ENOPROTOOPT] { codes.push(code) }
         }
         for code in codes {
             add_stranger(port, .Silent, mut sockets)?
@@ -233,6 +239,42 @@ test "a connection that is gone before it is accepted does not end or block acce
             let error = provide { CountNet(seen) } { refused_accept(listener, 50_000_000, .None)? }
             assert error is .Timeout && seen.with_mutex(|mut r: Resources| r.accept_errors) == 0
         }
+    }
+}
+
+test "accept refuses a socket that does not listen and never spins on failing arrivals" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        bloodchat.crypto.NativeKem,
+        bloodchat.crypto.Crypto.PureBlood,
+        bloodchat.crypto.Crypto.Hybrid,
+    } {
+        // A UDP socket stays readable while a packet waits, and cannot accept.
+        let wrong = bind_udp(loopback(0))?
+        defer std.sys.Net.close_quiet(move wrong)
+        let packet: Vec<u8> = [1]
+        let _ = std.sys.Net.send_to(wrong, loopback(std.sys.Net.local_port(wrong)?), packet)?
+        wait_fd(wrong, UDP_TOKEN_RAW, std.sys.Interest.of(.Readable), deadline_after(CONNECT_TIMEOUT_NS))?
+        let started = std.sys.Clock.now()
+        assert refused_accept(wrong, 5_000_000_000, .None)? is .Io
+        assert std.sys.Clock.now() - started < 1_000_000_000
+
+        // The second connection stays in the backlog, because its accept fails
+        // every time. The first one is served meanwhile.
+        let (listener, port) = open_loopback_listener(loopback(0))?
+        defer std.sys.Net.close_quiet(move listener)
+        let sockets = Vec.new_linear<std.os.Fd>()
+        defer close_sockets(move sockets)
+        for kind in [Stranger.HelloThenHangsUp, .Silent] { add_stranger(port, kind, mut sockets)? }
+        let seen = std.sync.Shared.new_mutex(Resources { accept_error: std.os.ECONNABORTED, accept_errors: 1_000_000, good_accepts: 1 })
+        defer std.sync.Shared.release_mutex(move seen)
+        assert provide { CountNet(seen), CountPoll(seen) } { refused_accept(listener, 500_000_000, .None)? } is .Disconnected
+        // A pause and a retry take one poll each.
+        let polls = seen.with_mutex(|mut r: Resources| r.polls_opened)
+        assert polls > 10 && polls < 120
     }
 }
 
@@ -266,6 +308,134 @@ test "an error on a caller's socket ends accept only when it is clearly local" {
             add_stranger(port, .Junk, mut sockets)?
             provide { BrokenCaller(code) } { assert refused_accept(listener, 50_000_000, .None)? is .Timeout }
         }
+    }
+}
+
+/// Live sockets on which reading a handshake's finish fails.
+priv layer BrokenFinish(code: i32): std.sys.Net needs { std.sys.Net } {
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> u64 fails { std.sys.IoError } {
+        if max == FINISH_FRAME { fail std.sys.io_of(code, "") }
+        std.sys.Net.recv_upto(fd, mut into, max)?
+    }
+    ..
+}
+
+test "a connection that breaks after the hello is reported as a disconnect" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        bloodchat.crypto.NativeKem,
+        bloodchat.crypto.Crypto.PureBlood,
+        bloodchat.crypto.Crypto.Hybrid,
+    } {
+        let (listener, port) = open_loopback_listener(loopback(0))?
+        defer std.sys.Net.close_quiet(move listener)
+        for code in [std.os.ETIMEDOUT, std.os.EHOSTUNREACH, std.os.EIO, std.os.ECONNRESET] {
+            let sockets = Vec.new_linear<std.os.Fd>()
+            defer close_sockets(move sockets)
+            add_stranger(port, .HelloOnly, mut sockets)?
+            // Make the socket readable once the hello was answered.
+            std.sys.Net.send(sockets[0], [1u8])?
+            provide { BrokenFinish(code) } { assert refused_accept(listener, 200_000_000, .None)? is .Disconnected }
+        }
+    }
+}
+
+/// Announces the largest frame and then sends it byte by byte, for at most six
+/// seconds. Fails with `Disconnected` once the other side hangs up.
+priv fn drip(listener: std.os.Fd) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { P2pError } {
+    wait_fd(listener, TCP_TOKEN_RAW, std.sys.Interest.of(.Readable), deadline_after(CONNECT_TIMEOUT_NS))?
+    let fd = std.sys.Net.accept_nonblocking(listener) catch { _ => fail .Io }
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, [0xBCu8, 1, 255, 255]) catch { _ => fail .Io }
+    for _ in 0..2000 {
+        std.tasks.sleep(std.time.Duration { ns: 3_000_000 }) catch { _ => fail .Io }
+        std.sys.Net.send(fd, [0u8]) catch { _ => fail .Disconnected }
+    }
+}
+
+test "cancelling ends connect although the peer keeps sending byte by byte" {
+    provide {
+        std.sys.Env.Snapshot,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.tasks.PoolTasks,
+        bloodchat.crypto.NativeKem,
+        bloodchat.crypto.Crypto.PureBlood,
+        bloodchat.crypto.Crypto.Hybrid,
+    } {
+        let (listener, port) = open_loopback_listener(loopback(0))?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let ThreadContext { local, expected, registry } = thread_context(.Initiator, false)?
+        let udp = bind_udp(loopback(0))?
+        let got: Option<P2pError> = .None
+        let took = 0u64
+        let peer_end: Option<P2pError> = .None
+        // The peer is outside the scope that is cancelled.
+        scope {
+            let peer = fork { drip(listener)? }
+            scope {
+                let token = std.tasks.scope_token()
+                scope {
+                    let canceller = fork {
+                        short_rest()
+                        token.cancel()
+                    }
+                    let started = std.sys.Clock.now()
+                    match try PeerConn.connect(loopback(port), move udp, loopback(9), local, expected, test_secret(3), test_secret(1), move registry, CONNECT_TIMEOUT_NS) {
+                        .Ok(conn) => PeerConn.close(move conn),
+                        .Err(e) => got = .Some(e),
+                    }
+                    took = std.sys.Clock.now() - started
+                    let _ = std.tasks.Task.join(move canceller)
+                }
+            }
+            peer_end = error_of(std.tasks.Task.join(move peer))
+        }
+        assert got is .Some(.Io) && took >= 150_000_000 && took < 1_500_000_000
+        assert peer_end is .Some(.Disconnected)
+    }
+}
+
+test "a cancelled scope stops reading a frame that keeps arriving byte by byte" {
+    provide {
+        std.sys.Env.Snapshot,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+    } {
+        let (listener, port) = open_loopback_listener(loopback(0))?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let fd = std.sys.Net.connect(loopback(port), .None)?
+        errdefer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.set_nonblocking(fd, true)?
+        let got: Option<P2pError> = .None
+        let took = 0u64
+        scope {
+            let peer = fork { drip(listener)? }
+            let started = std.sys.Clock.now()
+            // Cancelled before the first wait, so no wait is interrupted: each one
+            // finds the next byte.
+            scope {
+                std.tasks.scope_token().cancel()
+                got = match try recv_frame_wait(fd, deadline_after(3_000_000_000)) {
+                    .Ok(_) => .None,
+                    .Err(e) => .Some(e),
+                }
+            }
+            took = std.sys.Clock.now() - started
+            // Hanging up ends the peer.
+            std.sys.Net.close_quiet(move fd)
+            let _ = std.tasks.Task.join(move peer)
+        }
+        assert got is .Some(.Io) && took < 1_000_000_000
     }
 }
 

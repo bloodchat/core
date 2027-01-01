@@ -1852,6 +1852,106 @@ test "p2p cancelling the task scope ends recv_next and a blocked send" {
     }
 }
 
+test "p2p an idle recv_next sleeps until its deadline" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        bloodchat.crypto.NativeKem,
+        bloodchat.crypto.Crypto.PureBlood,
+        bloodchat.crypto.Crypto.Hybrid,
+    } {
+        let (client, server) = make_pair()?
+        defer PeerConn.close(move client)
+        defer PeerConn.close(move server)
+        let polls = std.sync.Shared.new_mutex(0u64)
+        defer std.sync.Shared.release_mutex(move polls)
+        provide { CountWaits(polls) } { assert client.recv_next(1_000_000_000)? is .Timeout }
+        // Waking up every 250 ms would take at least four.
+        assert polls.with_mutex(|mut n: u64| n) <= 3
+    }
+}
+
+test "p2p a cancelled open_stream returns the id of the queued stream" {
+    provide {
+        std.sys.Env.Snapshot,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.tasks.PoolTasks,
+        bloodchat.crypto.NativeKem,
+        bloodchat.crypto.Crypto.PureBlood,
+        bloodchat.crypto.Crypto.Hybrid,
+    } {
+        let (client, server) = make_pair()?
+        defer PeerConn.close(move client)
+        defer PeerConn.close(move server)
+        let full = std.sync.Shared.new_mutex(SlowSocket { budget: 0, taken: std.bytes.Bytes.new() })
+        defer std.sync.Shared.release_mutex(move full)
+        let opened: Vec<bloodchat.core.StreamId> = []
+        let extra: Option<P2pError> = .None
+        scope {
+            std.tasks.scope_token().cancel()
+            provide { SlowNet(full) } {
+                for _ in 0..9 {
+                    match try client.open_stream("bc/dm/1", 1_000_000_000) {
+                        .Ok(stream) => opened.push(stream),
+                        .Err(e) => extra = .Some(e),
+                    }
+                }
+            }
+        }
+        // All places are taken, and every one of them can be given back.
+        assert opened.len() == 8 && extra is .Some(.Mux(.StreamLimit)) && client.has_pending()
+        client.flush(LIVE_TIMEOUT_NS)?
+        for stream in opened {
+            assert expect_stream_event(mut server, stream)? is .StreamOpened { .. }
+            client.close_stream(stream, LIVE_TIMEOUT_NS)?
+        }
+        let _ = client.open_stream("bc/dm/1", LIVE_TIMEOUT_NS)?
+    }
+}
+
+test "p2p a cancelled scope ends a flush to a slow peer, but not one in a defer" {
+    provide {
+        std.sys.Env.Snapshot,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.tasks.PoolTasks,
+        bloodchat.crypto.NativeKem,
+        bloodchat.crypto.Crypto.PureBlood,
+        bloodchat.crypto.Crypto.Hybrid,
+    } {
+        let (client, server) = make_pair()?
+        defer PeerConn.close(move client)
+        defer PeerConn.close(move server)
+        let full = std.sync.Shared.new_mutex(SlowSocket { budget: 0, taken: std.bytes.Bytes.new() })
+        defer std.sync.Shared.release_mutex(move full)
+        provide { SlowNet(full), NeverReady } { let _ = client.open_stream("bc/dm/1", 0)? }
+        // The poller calls the socket writable, but it only takes the fourth send.
+        let left = std.sync.Shared.new_mutex(3u64)
+        defer std.sync.Shared.release_mutex(move left)
+        let direct: Option<P2pError> = .None
+        let deferred: Option<P2pError> = .Some(.Failed)
+        provide { BusySend(left) } {
+            scope {
+                defer {
+                    left.with_mutex(|mut n: u64| { n = 3 })
+                    deferred = error_of(try client.flush(LIVE_TIMEOUT_NS))
+                }
+                std.tasks.scope_token().cancel()
+                direct = error_of(try client.flush(LIVE_TIMEOUT_NS))
+            }
+        }
+        assert direct is .Some(.Io) && deferred is .None && !client.has_pending()
+        assert server.recv_next(LIVE_TIMEOUT_NS)? is .StreamOpened { .. }
+    }
+}
+
 priv layer CountWaits(count: std.sync.Shared<std.sync.Mutex<u64>>): std.sys.Poll needs { std.sys.Poll } {
     fn wait(mut poller: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
         count.with_mutex(|mut n: u64| { n += 1 })
@@ -1957,7 +2057,7 @@ test "p2p a broken UDP socket is reported after the messages that arrived" {
         let (client, server) = make_pair()?
         defer PeerConn.close(move client)
         defer PeerConn.close(move server)
-        let fault = std.sync.Shared.new_mutex(UdpFault { code: std.os.EIO, failing: true })
+        let fault = std.sync.Shared.new_mutex(UdpFault { code: std.os.EBADF, failing: true })
         defer std.sync.Shared.release_mutex(move fault)
         let stream = client.open_stream("bc/dm/1", LIVE_TIMEOUT_NS)?
         assert expect_stream_event(mut server, stream)? is .StreamOpened { .. }

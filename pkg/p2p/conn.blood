@@ -10,9 +10,9 @@ priv const MAX_CLOSE_DRAIN: u64 = 1_048_576
 /// Closes that refuse a peer's stream and are not sent yet. They may exceed
 /// `MAX_TCP_BACKLOG`, by 30 bytes each.
 priv const MAX_UNSENT_REFUSALS: u64 = 2048
-/// Longest single poll. Between polls a cancelled task scope is noticed, and
-/// refusals that did not fit in the socket are sent again.
-priv const WAIT_SLICE_NS: u64 = 250_000_000
+/// How often a waiting `recv_next` tries to send refusals that did not fit in the
+/// socket. Without any it has no reason to wake up.
+priv const REFUSAL_RETRY_NS: u64 = 250_000_000
 /// Failed UDP receives in a row before the socket is left alone for a while.
 priv const UDP_ERROR_BURST: u64 = 8
 priv const UDP_PAUSE_NS: u64 = 20_000_000
@@ -84,14 +84,15 @@ priv fn deadline_after(timeout_ns: u64) -> u64 needs { std.sys.Clock } {
     std.u64.saturating_add(std.sys.Clock.now(), timeout_ns)
 }
 
-/// The time until `deadline`, cut to one slice.
-priv fn wait_slice(deadline: u64) -> u64 needs { std.sys.Clock } {
+priv fn time_left(deadline: u64) -> u64 needs { std.sys.Clock } {
     let now = std.sys.Clock.now()
-    if now >= deadline { 0 } else { std.num.min(deadline - now, WAIT_SLICE_NS) }
+    if now >= deadline { 0 } else { deadline - now }
 }
 
 /// One-shot poll wait used while dialing and while a send buffer is full. Fails
-/// with `Io` when the task scope is cancelled.
+/// with `Io` when the task scope is cancelled, which also wakes the poll. That
+/// comes before readiness, or a peer that sends byte by byte could keep a
+/// cancelled call going. In a `defer` the scope does not count as cancelled.
 priv fn wait_fd(
     fd: std.os.Fd,
     token_raw: u64,
@@ -104,9 +105,9 @@ priv fn wait_fd(
     std.sys.Poll.register_fd(mut poller, fd.borrow(), token, interest) catch { _ => fail .Io }
     let events: Vec<std.sys.PollEvent> = []
     loop {
-        let ready = std.sys.Poll.wait(mut poller, mut events, .Some(wait_slice(deadline))) catch { _ => fail .Io }
-        if ready > 0 { return }
+        let ready = std.sys.Poll.wait(mut poller, mut events, .Some(time_left(deadline))) catch { _ => fail .Io }
         if std.tasks.scope_cancelled() { fail .Io }
+        if ready > 0 { return }
         if std.sys.Clock.now() >= deadline { fail .Timeout }
     }
 }
@@ -600,9 +601,10 @@ priv fn send_record<E>(mut conn: PeerConn<E>, plaintext: [u8], deadline: u64) ->
 
 /// Reserves an odd stream id for the initiator or an even id for the responder,
 /// queues the encrypted open event and tries to send it until the timeout
-/// expires. Once queued the stream is open, so a slow socket still returns its
-/// id: `has_pending` reports the unsent bytes, and `flush` or the next stream
-/// send delivers them in order. If sending fails, the stream is not open.
+/// expires or the task scope is cancelled. Once queued the stream is open, so its
+/// id is returned even then: `has_pending` reports the unsent bytes, and `flush`
+/// or the next stream send delivers them in order. If sending fails, the stream
+/// is not open.
 pub fn PeerConn.open_stream<E: bloodchat.core.Extension>(mut conn: PeerConn<E>, id: str, timeout_ns: u64) -> bloodchat.core.StreamId needs { std.sys.Net, std.sys.Poll, std.sys.Clock, bloodchat.crypto.Crypto } fails { P2pError } {
     if cannot_send(conn) { fail .Failed }
     if conn.stream_ids_done { fail .StreamExhausted }
@@ -619,13 +621,12 @@ pub fn PeerConn.open_stream<E: bloodchat.core.Extension>(mut conn: PeerConn<E>, 
     }
     match try send_record(mut conn, plain, deadline) {
         .Ok(_) => {}
-        .Err(.Timeout) => {}
         .Err(e) => {
-            if conn.send_failed {
-                // It must not take the place of a stream the peer opened earlier.
-                let _ = conn.active.remove(stream.value)
-                conn.registry.close_stream(stream) catch { e => fail .Mux(e) }
-            }
+            // Only the wait ended, and the caller needs the id to close the stream.
+            if !conn.send_failed { return stream }
+            // It must not take the place of a stream the peer opened earlier.
+            let _ = conn.active.remove(stream.value)
+            conn.registry.close_stream(stream) catch { e => fail .Mux(e) }
             fail e
         }
     }
@@ -641,8 +642,9 @@ pub fn PeerConn.send_stream<E: bloodchat.core.Extension>(mut conn: PeerConn<E>, 
 }
 
 /// Closes a stream and ignores what the peer still sends on it. If sending the
-/// close fails, the stream stays open for data that has already arrived. A
-/// `Timeout` only means that the close is still queued.
+/// close fails, the stream stays open for data that has already arrived. After a
+/// `Timeout`, or `Io` in a cancelled task scope, the stream is closed and only the
+/// close is still queued.
 pub fn PeerConn.close_stream<E: bloodchat.core.Extension>(mut conn: PeerConn<E>, stream: bloodchat.core.StreamId, timeout_ns: u64) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock, bloodchat.crypto.Crypto } fails { P2pError } {
     if cannot_send(conn) { fail .Failed }
     let protocol = match conn.active.lookup(stream.value) {
@@ -1004,7 +1006,9 @@ priv fn poll_time<E>(conn: PeerConn<E>, deadline: u64) -> u64 needs { std.sys.Cl
     let now = std.sys.Clock.now()
     // The session is over as soon as what has arrived was read.
     if conn.send_failed || conn.udp_broken || now >= deadline { return 0 }
-    let wait = wait_slice(deadline)
+    let wait = deadline - now
+    // The poller does not watch for room in the socket.
+    if !conn.refusal_ends.is_empty() { wait = std.num.min(wait, REFUSAL_RETRY_NS) }
     if conn.udp_paused_until is .Some(until) {
         wait = std.num.min(wait, if now >= until { 0 } else { until - now })
     }
