@@ -59,15 +59,6 @@ test "onboarding, DM, room, file and voice flows in I2pRelayOnly reach only the 
 
                     provide { ClearnetDirect, SamRelayBackend(ep, "alice", a_id.relay_destination_private()?), ComposedTransport(.I2pRelayOnly) } {
                         // The handshake flights travel through the relay in both directions.
-                        // ext_dm.InitiatorFinish cannot be taken apart outside ext_dm, so the
-                        // initiator finishes with bloodchat.core.
-                        let a_peer = a_id.public.to_peer_identity()?
-                        let b_peer = b_id.public.to_peer_identity()?
-                        let dh = a_id.x25519_key()?
-                        defer bloodchat.crypto.SecretKey.wipe(move dh)
-                        let sign = a_id.ed25519_key()?
-                        defer bloodchat.crypto.SecretKey.wipe(move sign)
-                        let peer_b = bloodchat.core.PeerAddr.parse(b_addr.as_str())?
                         let init = bloodchat.ext_dm.dm_handshake_start()?
                         let hello = relay_frame(ep, bob.stream_sub_id, b_addr, init.hello) catch {
                             e => { bloodchat.core.Initiator.cancel(move init); fail e }
@@ -82,12 +73,10 @@ test "onboarding, DM, room, file and voice flows in I2pRelayOnly reach only the 
                                 fail e
                             }
                         }
-                        let done = bloodchat.core.Initiator.complete(move init, reply, b_peer, a_peer, dh, sign) catch {
+                        let done = bloodchat.ext_dm.dm_handshake_complete(move init, reply, a_id, b_id.public) catch {
                             e => { bloodchat.core.Responder.cancel(move resp); fail e }
                         }
-                        let finish_flight = done.finish.clone()
-                        let keys = bloodchat.core.Completion.take_keys(move done)
-                        let a_dm = bloodchat.ext_dm.DmSession.from_session_keys(a_id.public.node_id, b_id.public.node_id, move peer_b, move keys)
+                        let (finish_flight, a_dm) = bloodchat.ext_dm.InitiatorFinish.into_parts(move done)
                         defer bloodchat.ext_dm.DmSession.wipe(move a_dm)
                         let finish = relay_frame(ep, bob.stream_sub_id, b_addr, finish_flight) catch {
                             e => { bloodchat.core.Responder.cancel(move resp); fail e }
