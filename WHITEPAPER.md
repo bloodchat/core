@@ -29,7 +29,8 @@
 ### 2.2 I2P-Only Blind Relay Module (`pkg/i2p_relay`)
 Rather than operating or trusting centralized VPS relays, BloodChat uses **I2P solely as its blind relay**:
 - **Pure-Blood SAMv3.3 Client:** Talks only over loopback (`127.0.0.1:7656` TCP / `7655` UDP) to a local `i2pd` or Java I2P router.
-- **SAMv3.3 `PRIMARY` + Subsessions:** Opens `STYLE=STREAM` (for relayed chat/sync/files) and `STYLE=DATAGRAM` (for relayed presence / low-bitrate voice) under one persistent `.b32.i2p` destination (`DEST GENERATE SIGNATURE_TYPE=7`).
+- **SAMv3.3 `PRIMARY` + Subsessions:** Creates the session as `STYLE=MASTER`, the older name that both routers accept (i2pd refuses `PRIMARY`). Opens `STYLE=STREAM` (for relayed chat/sync/files) and `STYLE=DATAGRAM` (for relayed presence / low-bitrate voice) under one persistent `.b32.i2p` destination (`DEST GENERATE SIGNATURE_TYPE=7`).
+- **Long-Lived Sessions:** Java I2P sends a `PING` after three idle minutes and ends the session, with all its streams, if no `PONG` follows within three more. An app runs `RelayBackend.keep_alive()` (or `SamLink.keep_alive`) as a task while it uses the relay. Calls fail with a clear error once the router has ended the session.
 - **Strict Blindness:** Even though I2P already garlic-routes and encrypts tunnels (`NTCP2` / `SSU2`), `pkg/i2p_relay` only carries **already PQ-encrypted `bloodchat-core` envelopes**. I2P never sees plaintext, room IDs, or application payloads.
 - **Zero Clearnet Leak Policy (When Running Relay-Only Mode):** `pkg/i2p_relay` refuses non-loopback SAM endpoints and never calls `std.sys.Dns` or external sockets.
 - **Routing Policy (Configurable per App):**
