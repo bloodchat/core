@@ -282,15 +282,18 @@ priv layer ScriptNet(s: std.sync.Shared<std.sync.Mutex<Script>>): std.sys.Net {
     fn close(move fd: std.os.Fd) fails { std.sys.IoError } { let _ = std.os.into_raw(move fd) }
 }
 
-// A live router on real loopback sockets for two identities, 0 and 1. It relays streams and
+// A live router on real loopback sockets for three identities, 0 to 2. It relays streams and
 // datagrams between them. Only the client is audited, so the router uses the layer below.
 priv fn router_key(who: u64, secret: bool) -> str {
-    if secret { return if who == 0 { "UFJJVjA=" } else { "UFJJVjE=" } }
-    if who == 0 { "QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQQ==" } else { "QkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQg==" }
+    match who {
+        0 => if secret { "UFJJVjA=" } else { "QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQQ==" }
+        1 => if secret { "UFJJVjE=" } else { "QkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQg==" }
+        _ => if secret { "UFJJVjI=" } else { "Q0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQw==" }
+    }
 }
 
 priv fn router_who(name: str) -> Option<u64> {
-    for who in 0..2 {
+    for who in 0..3 {
         if name == router_key(who, true) || name == router_key(who, false) { return .Some(who) }
         if (try peer_addr_from_i2p_destination(router_key(who, false))) is .Ok(addr) {
             if name == addr.as_str() { return .Some(who) }
@@ -299,8 +302,9 @@ priv fn router_who(name: str) -> Option<u64> {
     .None
 }
 
+// `who` owns the connection's session, or receives its stream, which then comes from `from`.
 @derive(Copy)
-priv struct RouterConn { who: u64, sending: bool }
+priv struct RouterConn { who: u64, from: u64, sending: bool }
 
 priv struct Router {
     conns: Vec<RouterConn>,
@@ -317,7 +321,7 @@ priv fn router_reply(mut r: Router, at: u64, line: [u8]) -> str {
     match "${cmd.verb} ${cmd.subverb}" {
         "HELLO VERSION" => "HELLO REPLY RESULT=OK VERSION=3.3\n"
         "DEST GENERATE" => {
-            let n = r.generated % 2
+            let n = r.generated % 3
             r.generated += 1
             "DEST REPLY PUB=${router_key(n, false)} PRIV=${router_key(n, true)}\n"
         }
@@ -344,6 +348,7 @@ priv fn router_reply(mut r: Router, at: u64, line: [u8]) -> str {
         "STREAM CONNECT" => {
             let .Some(to) = router_who(cmd.get("DESTINATION") ?? "") else { return "STREAM STATUS RESULT=INVALID_KEY\n" }
             if !r.waiting.contains(to) { return "STREAM STATUS RESULT=CANT_REACH_PEER\n" }
+            r.conns[at].from = r.owners.get(id) ?? 9
             r.conns[at].who = to
             r.conns[at].sending = true
             "STREAM STATUS RESULT=OK\n"
@@ -369,7 +374,7 @@ priv fn router_turn(mut r: Router, mut conns: std.BTreeMap<u64, std.os.Fd>, at: 
         let to = r.conns[at].who
         let .Some(acceptor) = r.waiting.remove(to) else { return false }
         let .Some(peer) = conns.remove(acceptor) else { return false }
-        let _ = try std.sys.Net.send(peer, "${router_key(1 - to, false)}\n")
+        let _ = try std.sys.Net.send(peer, "${router_key(r.conns[at].from, false)}\n")
         let _ = try std.sys.Net.send(peer, buf.view_of())
         std.sys.Net.close_quiet(move peer)
         return false
@@ -391,8 +396,9 @@ priv fn router_datagram(r: Router, udp: std.os.Fd) needs { std.sys.Net } fails {
     let parts = std.text.split(std.text.from_utf8_slice(bytes[..end]) ?? "", " ")
     if parts.len() != 3 || end == bytes.len() { return }
     let .Some(to) = router_who(parts[2]) else { return }
+    let .Ok(from) = try r.owners.get(parts[1]) else { return }
     let out = std.bytes.Bytes.new()
-    out.push_str("${router_key(1 - to, false)} FROM_PORT=0 TO_PORT=0")
+    out.push_str("${router_key(from, false)} FROM_PORT=0 TO_PORT=0")
     out.push_bytes(bytes[end..])
     let _ = std.sys.Net.send_to(udp, std.sys.SocketAddr.localhost(r.ports.get(to) ?? 0), out.view_of())?
 }
@@ -413,7 +419,7 @@ priv fn run_router(tcp: std.os.Fd, udp: std.os.Fd, stop: std.sync.WaitFlag) need
             if ev.token.raw == 0 {
                 let conn = std.sys.Net.accept(tcp)?
                 let at = r.conns.len()
-                r.conns.push(RouterConn { who: 9, sending: false })
+                r.conns.push(RouterConn { who: 9, from: 9, sending: false })
                 let added = try std.sys.Poll.register_fd(mut poller, conn.borrow(), std.sys.Token { raw: at + 2 }, readable)
                 keep_conn(mut conns, at, move conn)
                 added?

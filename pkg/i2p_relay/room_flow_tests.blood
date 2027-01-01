@@ -1,0 +1,347 @@
+namespace bloodchat.i2p_relay;
+
+// A private room between three people who share nothing at the start. Each has its own random
+// identity and reaches the others only through `Wire`. The same story runs over SimNet and over
+// the simulated I2P router.
+
+priv const ROOM: str = "friends"
+priv const ALICE: u64 = 0
+priv const BOB: u64 = 1
+priv const CAROL: u64 = 2
+priv const DAY_NS: u64 = 86_400_000_000_000
+priv const NOW_NS: u64 = 1_000 * DAY_NS
+
+/// Carries one frame between two people. Returns what arrives, or `.None` if the receiver is offline.
+priv service Wire {
+    fn carry(from: u64, to: u64, frame: [u8]) -> Option<Vec<u8>>;
+    fn set_online(who: u64, online: bool);
+}
+
+priv layer SimWire(net: std.sync.Shared<std.sync.Mutex<bloodchat.core.SimNet>>): Wire {
+    fn carry(from: u64, to: u64, frame: [u8]) -> Option<Vec<u8>> {
+        net.with_mutex(|mut n: bloodchat.core.SimNet| {
+            // A frame dropped on the way is sent again, but not to someone who is offline.
+            while !n.send(from.to_u32(), to.to_u32(), frame) && n.is_online(to.to_u32()) {}
+            match n.deliver_next() {
+                .Some(packet) => Option.Some(packet.payload.clone())
+                .None => Option.None
+            }
+        })
+    }
+    fn set_online(who: u64, online: bool) {
+        net.with_mutex(|mut n: bloodchat.core.SimNet| { n.set_online(who.to_u32(), online) })
+    }
+}
+
+priv fn router_peer(who: u64) -> bloodchat.core.PeerAddr fails { bloodchat.core.TransportError } {
+    peer_addr_from_i2p_destination(router_key(who, false)) catch { _ => fail .Unreachable }
+}
+
+priv fn carry_relayed(ep: SamEndpoint, from: u64, to: u64, frame: [u8]) -> Vec<u8> needs { bloodchat.core.Transport, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { bloodchat.core.TransportError } {
+    let pending = prepare_accept_stream(ep, "person${to}-stream") catch { e => fail sam_error_to_transport(e) }
+    push_frame(router_peer(to)?, frame) catch { e => { SamAcceptPending.cancel(move pending); fail e } }
+    let stream = finish_accept_stream(move pending) catch { e => fail sam_error_to_transport(e) }
+    defer SamStream.close(move stream)
+    assert stream.peer.as_str() == router_peer(from)?.as_str()
+    let got = std.bytes.Bytes.new()
+    while (stream.recv_upto(mut got, 65536) catch { e => fail sam_error_to_transport(e) }) > 0 {}
+    got.into_vec()
+}
+
+/// The end of the chain of `RouterWire` layers.
+priv layer NoWire: Wire {
+    fn carry(_from: u64, _to: u64, _frame: [u8]) -> Option<Vec<u8>> { .None }
+    fn set_online(_who: u64, _online: bool) {}
+}
+
+/// Sends what `who` sends through the Transport below, which uses that person's own I2P session.
+/// The layer below sends for the others. Someone offline accepts no streams.
+priv layer RouterWire(who: u64, ep: SamEndpoint, offline: std.sync.Shared<std.sync.Mutex<Map<u64, bool>>>): Wire needs { Wire, bloodchat.core.Transport, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    fn carry(from: u64, to: u64, frame: [u8]) -> Option<Vec<u8>> {
+        if from != who { return Wire.carry(from, to, frame) }
+        if offline.with_mutex(|mut o: Map<u64, bool>| { o.contains(to) }) {
+            // The router refuses the stream, and a direct route must not be tried instead.
+            let sent = try { push_frame(router_peer(to)?, frame)? }
+            assert sent is .Err(.Unreachable)
+            return .None
+        }
+        match try carry_relayed(ep, from, to, frame) {
+            .Ok(got) => .Some(got)
+            .Err(_) => { assert false; .None }
+        }
+    }
+    fn set_online(person: u64, online: bool) {
+        offline.with_mutex(|mut o: Map<u64, bool>| { if online { let _ = o.remove(person) } else { o.insert(person, true) } })
+    }
+}
+
+/// Carries a frame to someone who is online. Only the join hello and its answer may travel as open
+/// room messages; everything else must be a handshake flight, a sealed DM or a room event.
+priv fn deliver(from: u64, to: u64, frame: [u8]) -> Vec<u8> needs { Wire } {
+    check_open_frame(frame)
+    let .Some(got) = Wire.carry(from, to, frame) else { assert false; return [] }
+    got
+}
+
+priv fn check_open_frame(frame: [u8]) {
+    if frame.len > 5 && std.bytes.eq(frame[..4], "BCRK") { assert frame[5] == 1 || frame[5] == 6 }
+}
+
+/// A 1:1 session between Alice and one member, with who each side knows the other to be.
+priv linear struct Pair {
+    at: u64,
+    host: bloodchat.ext_dm.DmSession,
+    guest: bloodchat.ext_dm.DmSession,
+    creator: bloodchat.ext_identity.PublicIdentity,
+    member: bloodchat.ext_identity.PublicIdentity,
+}
+
+priv fn Pair.wipe(move pair: Pair) {
+    let Pair { at: _, host, guest, creator: _, member: _ } = pair
+    bloodchat.ext_dm.DmSession.wipe(move host)
+    bloodchat.ext_dm.DmSession.wipe(move guest)
+}
+
+/// Sends `message` from Alice inside the session. Returns `.None` if the member is offline.
+priv fn Pair.to_member(mut pair: Pair, message: [u8]) -> Option<Vec<u8>> needs { Wire, bloodchat.crypto.Crypto } fails { bloodchat.ext_dm.DmError } {
+    let sealed = pair.host.seal_message(message)?
+    check_open_frame(sealed)
+    let .Some(got) = Wire.carry(ALICE, pair.at, sealed) else { return .None }
+    .Some(pair.guest.open_message(got)?.body)
+}
+
+priv fn Pair.to_host(mut pair: Pair, message: [u8]) -> Vec<u8> needs { Wire, bloodchat.crypto.Crypto } fails { bloodchat.ext_dm.DmError } {
+    let sealed = pair.guest.seal_message(message)?
+    pair.host.open_message(deliver(pair.at, ALICE, sealed))?.body
+}
+
+/// An invite as the joiner gets it: a link, passed on outside BloodChat.
+priv fn invite_link(alice: bloodchat.ext_identity.IdentityRecord, epoch: u32) -> str needs { bloodchat.crypto.Crypto } fails { bloodchat.ext_rooms.RoomError } {
+    bloodchat.ext_rooms.format_invite_uri(bloodchat.ext_rooms.create_invite_from_identity(ROOM, alice, epoch, NOW_NS + DAY_NS)?)?
+}
+
+/// First contact: the joiner has only the invite, and Alice has never heard of the joiner.
+priv fn meet(
+    room: bloodchat.ext_rooms.GroupCipher,
+    used: bloodchat.ext_rooms.UsedInvites,
+    alice: bloodchat.ext_identity.IdentityRecord,
+    joiner: bloodchat.ext_identity.IdentityRecord,
+    at: u64,
+    invite: bloodchat.ext_rooms.RoomInvite,
+) -> Pair needs { Wire, bloodchat.crypto.Crypto } fails { bloodchat.ext_rooms.RoomError, bloodchat.ext_dm.DmError } {
+    bloodchat.ext_rooms.verify_invite(invite, NOW_NS)?
+    let hello = deliver(at, ALICE, bloodchat.ext_rooms.encode_join_hello(invite, joiner.public)?)
+    let answer = room.answer_join_hello(used, alice.public, hello, NOW_NS)?
+    let creator = bloodchat.ext_rooms.read_creator_identity(invite, deliver(ALICE, at, answer.reply))?
+
+    let init = bloodchat.ext_dm.dm_handshake_start()?
+    let resp = bloodchat.ext_dm.dm_handshake_respond(deliver(at, ALICE, init.hello), alice) catch {
+        e => { bloodchat.core.Initiator.cancel(move init); fail e }
+    }
+    let reply = deliver(ALICE, at, resp.reply)
+    let done = bloodchat.ext_dm.dm_handshake_complete(move init, reply, joiner, creator) catch {
+        e => { bloodchat.core.Responder.cancel(move resp); fail e }
+    }
+    let (finish, guest) = bloodchat.ext_dm.InitiatorFinish.into_parts(move done)
+    let host = bloodchat.ext_dm.dm_handshake_accept(move resp, deliver(at, ALICE, finish), alice, answer.joiner) catch {
+        e => { bloodchat.ext_dm.DmSession.wipe(move guest); fail e }
+    }
+    Pair { at, host, guest, creator, member: answer.joiner }
+}
+
+/// Encodes a room message from `id`.
+priv fn say(mut cipher: bloodchat.ext_rooms.GroupCipher, id: bloodchat.ext_identity.IdentityRecord, text: str) -> Vec<u8> needs { bloodchat.crypto.Crypto } fails { bloodchat.ext_rooms.RoomError } {
+    let sealed = cipher.seal(bloodchat.ext_rooms.encode_payload(.ChatText { text: text.clone() })?)?
+    bloodchat.ext_rooms.encode_room_event(bloodchat.ext_rooms.create_room_event_from_identity(ROOM, id, sealed, [], 1)?)?
+}
+
+/// Whether a member can read the room message `raw`, and it says `want`.
+priv fn reads(mut cipher: bloodchat.ext_rooms.GroupCipher, raw: [u8], want: str) -> bool needs { bloodchat.crypto.Crypto } fails { bloodchat.ext_rooms.RoomError } {
+    let ev = bloodchat.ext_rooms.decode_room_event(raw)?
+    match try cipher.open_event(ev) {
+        .Ok(plain) => match bloodchat.ext_rooms.decode_payload(plain)? {
+            .ChatText { text } => text == want
+            _ => false
+        }
+        .Err(_) => false
+    }
+}
+
+priv fn has_member(list: Vec<[u8; 32]>, member: [u8; 32]) -> bool {
+    for entry in list { if std.bytes.eq(entry, member) { return true } }
+    false
+}
+
+priv fn room_story(
+    alice: bloodchat.ext_identity.IdentityRecord,
+    bob: bloodchat.ext_identity.IdentityRecord,
+    carol: bloodchat.ext_identity.IdentityRecord,
+) needs { Wire, bloodchat.crypto.Crypto } fails { bloodchat.ext_rooms.RoomError, bloodchat.ext_dm.DmError } {
+    let b_pub = bob.public.ed25519_pub
+    let c_pub = carol.public.ed25519_pub
+    let used = bloodchat.ext_rooms.UsedInvites.new(ROOM)
+    let a = bloodchat.ext_rooms.create_room(ROOM, alice.public.ed25519_pub)?
+    defer bloodchat.ext_rooms.GroupCipher.wipe(move a)
+    let alone = say(mut a, alice, "nobody here yet")?
+
+    // Bob joins with an invite link.
+    let b_invite = bloodchat.ext_rooms.parse_invite_uri(invite_link(alice, a.epoch)?)?
+    let to_bob = meet(a, used, alice, bob, BOB, b_invite)?
+    defer Pair.wipe(move to_bob)
+    let b_key = a.admit(mut used, to_bob.member, to_bob.to_host(bloodchat.ext_rooms.encode_join_request(b_invite)?)?, NOW_NS)?
+    defer bloodchat.ext_rooms.KeyDelivery.wipe(move b_key)
+    assert b_key.recipients.len() == 1 && has_member(b_key.recipients, b_pub)
+    let b = bloodchat.ext_rooms.join_room(b_invite, b_pub, to_bob.creator, to_bob.to_member(b_key.message)? ?? [])?
+    defer bloodchat.ext_rooms.GroupCipher.wipe(move b)
+    let hi_bob = say(mut a, alice, "hi bob")?
+    assert reads(mut b, deliver(ALICE, BOB, hi_bob), "hi bob")?
+    let hi_alice = say(mut b, bob, "hi alice")?
+    assert reads(mut a, deliver(BOB, ALICE, hi_alice), "hi alice")?
+    // A joiner can't read what was said before.
+    assert !reads(mut b, deliver(ALICE, BOB, alone), "nobody here yet")?
+
+    // Carol joins, and Bob gets the new key too.
+    let c_invite = bloodchat.ext_rooms.parse_invite_uri(invite_link(alice, a.epoch)?)?
+    let to_carol = meet(a, used, alice, carol, CAROL, c_invite)?
+    defer Pair.wipe(move to_carol)
+    let c_key = a.admit(mut used, to_carol.member, to_carol.to_host(bloodchat.ext_rooms.encode_join_request(c_invite)?)?, NOW_NS)?
+    defer bloodchat.ext_rooms.KeyDelivery.wipe(move c_key)
+    assert c_key.recipients.len() == 2 && has_member(c_key.recipients, b_pub) && has_member(c_key.recipients, c_pub)
+    let c = bloodchat.ext_rooms.join_room(c_invite, c_pub, to_carol.creator, to_carol.to_member(c_key.message)? ?? [])?
+    defer bloodchat.ext_rooms.GroupCipher.wipe(move c)
+    b.install_keys(to_bob.creator, to_bob.to_member(c_key.message)? ?? [])?
+    let hi_all = say(mut c, carol, "hi all")?
+    assert reads(mut a, deliver(CAROL, ALICE, hi_all), "hi all")? && reads(mut b, deliver(CAROL, BOB, hi_all), "hi all")?
+    assert !reads(mut c, deliver(ALICE, CAROL, alone), "nobody here yet")?
+    assert !reads(mut c, deliver(ALICE, CAROL, hi_bob), "hi bob")?
+    let spare = bloodchat.ext_rooms.parse_invite_uri(invite_link(alice, a.epoch)?)?
+
+    // Bob goes offline, and Alice removes Carol. Nobody gets the new key for now.
+    Wire.set_online(BOB, false)
+    let removal = a.revoke(mut used, c_pub)?
+    defer bloodchat.ext_rooms.KeyDelivery.wipe(move removal)
+    assert removal.recipients.len() == 1 && has_member(removal.recipients, b_pub)
+    assert to_bob.to_member(removal.message)? is .None
+    let secret = say(mut a, alice, "carol is gone")?
+    // Carol gets hold of the message, but can't read it, ask for its key or use an older invite.
+    assert !reads(mut c, deliver(ALICE, CAROL, secret), "carol is gone")?
+    // Her old secret doesn't open it either if her client claims to be in the new epoch.
+    c.epoch = a.epoch
+    assert !reads(mut c, secret, "carol is gone")?
+    c.epoch = a.epoch - 1
+    let asked = to_carol.to_host(bloodchat.ext_rooms.encode_key_request(ROOM, c.epoch)?)?
+    match try a.answer_key_request(to_carol.member, asked) {
+        .Ok(.Some(sent)) => { bloodchat.ext_rooms.KeyDelivery.wipe(move sent); assert false }
+        .Ok(.None) => assert false,
+        .Err(e) => assert e == .UnknownSender,
+    }
+    let again = deliver(CAROL, ALICE, bloodchat.ext_rooms.encode_join_hello(spare, carol.public)?)
+    assert (try a.answer_join_hello(used, alice.public, again, NOW_NS)) is .Err(.InviteExpired)
+
+    // Alice lets Carol back in with a new invite. Bob misses this key too.
+    let back_invite = bloodchat.ext_rooms.parse_invite_uri(invite_link(alice, a.epoch)?)?
+    let to_carol_2 = meet(a, used, alice, carol, CAROL, back_invite)?
+    defer Pair.wipe(move to_carol_2)
+    let back_key = a.admit(mut used, to_carol_2.member, to_carol_2.to_host(bloodchat.ext_rooms.encode_join_request(back_invite)?)?, NOW_NS)?
+    defer bloodchat.ext_rooms.KeyDelivery.wipe(move back_key)
+    assert to_bob.to_member(back_key.message)? is .None
+    let c2 = bloodchat.ext_rooms.join_room(back_invite, c_pub, to_carol_2.creator, to_carol_2.to_member(back_key.message)? ?? [])?
+    defer bloodchat.ext_rooms.GroupCipher.wipe(move c2)
+    let welcome = say(mut a, alice, "welcome back")?
+    assert reads(mut c2, deliver(ALICE, CAROL, welcome), "welcome back")?
+    // What was said while she was out stays closed, and her old keys open nothing new.
+    assert !reads(mut c2, deliver(ALICE, CAROL, secret), "carol is gone")?
+    assert !reads(mut c, deliver(ALICE, CAROL, welcome), "welcome back")?
+    // Asking for every key brings only those from when she was a member.
+    let all_wanted = to_carol_2.to_host(bloodchat.ext_rooms.encode_key_request(ROOM, 0)?)?
+    let .Some(all_keys) = a.answer_key_request(to_carol_2.member, all_wanted)? else { assert false; return }
+    defer bloodchat.ext_rooms.KeyDelivery.wipe(move all_keys)
+    let c3 = bloodchat.ext_rooms.join_room(back_invite, c_pub, to_carol_2.creator, to_carol_2.to_member(all_keys.message)? ?? [])?
+    defer bloodchat.ext_rooms.GroupCipher.wipe(move c3)
+    assert reads(mut c3, welcome, "welcome back")? && reads(mut c3, hi_all, "hi all")?
+    assert !reads(mut c3, alone, "nobody here yet")? && !reads(mut c3, hi_bob, "hi bob")? && !reads(mut c3, secret, "carol is gone")?
+
+    // Bob comes back, can't read the new messages, and asks for the two keys he missed.
+    Wire.set_online(BOB, true)
+    assert !reads(mut b, deliver(ALICE, BOB, welcome), "welcome back")?
+    assert b.epoch + 2 == a.epoch
+    let wanted = to_bob.to_host(bloodchat.ext_rooms.encode_key_request(ROOM, b.epoch)?)?
+    let .Some(missed) = a.answer_key_request(to_bob.member, wanted)? else { assert false; return }
+    defer bloodchat.ext_rooms.KeyDelivery.wipe(move missed)
+    b.install_keys(to_bob.creator, to_bob.to_member(missed.message)? ?? [])?
+    assert b.epoch == a.epoch
+    assert reads(mut b, deliver(ALICE, BOB, secret), "carol is gone")?
+    assert reads(mut b, deliver(ALICE, BOB, welcome), "welcome back")?
+    let caught_up = say(mut b, bob, "caught up")?
+    assert reads(mut a, deliver(BOB, ALICE, caught_up), "caught up")? && reads(mut c2, deliver(BOB, CAROL, caught_up), "caught up")?
+}
+
+test "three separate people join, leave and catch up in a room over SimNet" {
+    provide {
+        std.sys.Random.Live, bloodchat.crypto.NativeKem, bloodchat.crypto.Crypto.PureBlood, bloodchat.crypto.Crypto.Hybrid,
+    } {
+        let alice = bloodchat.ext_identity.IdentityRecord.generate(true, router_key(ALICE, false), [])?
+        defer bloodchat.ext_identity.IdentityRecord.wipe(move alice)
+        let bob = bloodchat.ext_identity.IdentityRecord.generate(true, router_key(BOB, false), [])?
+        defer bloodchat.ext_identity.IdentityRecord.wipe(move bob)
+        let carol = bloodchat.ext_identity.IdentityRecord.generate(true, router_key(CAROL, false), [])?
+        defer bloodchat.ext_identity.IdentityRecord.wipe(move carol)
+        for seed in 1..6 {
+            let net = std.sync.Shared.new_mutex(bloodchat.core.SimNet.new(3, bloodchat.core.SimConfig.i2p_default(seed)))
+            defer std.sync.Shared.release_mutex(move net)
+            provide { SimWire(net) } { room_story(alice, bob, carol)? }
+            net.with_mutex(|mut n: bloodchat.core.SimNet| { assert n.delivered_count == 44 && n.pending_len() == 0 })
+        }
+    }
+}
+
+test "the same room works over the I2P router and reaches nothing else" {
+    let log = new_audit()
+    defer std.sync.Shared.release_mutex(move log)
+    provide {
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks, std.sys.Random.Live,
+        bloodchat.crypto.NativeKem, bloodchat.crypto.Crypto.PureBlood, bloodchat.crypto.Crypto.Hybrid,
+    } {
+        let (ep, tcp, udp) = open_router()?
+        defer std.sys.Net.close_quiet(move tcp)
+        defer std.sys.Net.close_quiet(move udp)
+        let stop = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move stop)
+        let offline = std.sync.Shared.new_mutex(Map.new<u64, bool>())
+        defer std.sync.Shared.release_mutex(move offline)
+        scope {
+            let router = fork { run_router(tcp, udp, stop)? }
+            defer { let _ = std.tasks.Task.join(move router) }
+            defer stop.notify_all()
+            provide { AuditNet(log), AuditDns(log) } {
+                let alice = bloodchat.ext_identity.IdentityRecord.generate_with_sam(true, ep)?
+                defer bloodchat.ext_identity.IdentityRecord.wipe(move alice)
+                let bob = bloodchat.ext_identity.IdentityRecord.generate_with_sam(true, ep)?
+                defer bloodchat.ext_identity.IdentityRecord.wipe(move bob)
+                let carol = bloodchat.ext_identity.IdentityRecord.generate_with_sam(true, ep)?
+                defer bloodchat.ext_identity.IdentityRecord.wipe(move carol)
+                let a_sam = SamSession.connect(ep, "person0", alice.relay_destination_private()?)?
+                defer SamSession.close(move a_sam)
+                let b_sam = SamSession.connect(ep, "person1", bob.relay_destination_private()?)?
+                defer SamSession.close(move b_sam)
+                let c_sam = SamSession.connect(ep, "person2", carol.relay_destination_private()?)?
+                defer SamSession.close(move c_sam)
+                // Each person has a direct route at hand, which must not be used.
+                provide { NoWire, ClearnetDirect, SamRelayBackendForSession(a_sam.link, []), ComposedTransport(.I2pRelayOnly) } {
+                    provide { RouterWire(ALICE, ep, offline) } {
+                        provide { ClearnetDirect, SamRelayBackendForSession(b_sam.link, []), ComposedTransport(.I2pRelayOnly) } {
+                            provide { RouterWire(BOB, ep, offline) } {
+                                provide { ClearnetDirect, SamRelayBackendForSession(c_sam.link, []), ComposedTransport(.I2pRelayOnly) } {
+                                    provide { RouterWire(CAROL, ep, offline) } { room_story(alice, bob, carol)? }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        check_no_leak(log)
+        // 3 identities, 3 sessions, 44 frames of two connections each, 2 streams to someone offline.
+        check_traffic(log, ep, 96, 0)
+    }
+}
