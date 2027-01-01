@@ -716,7 +716,7 @@ test "live local i2pd two-peer direct-then-relay fallback when SAM is listening 
                 provide {
                     PipeDirect(direct_pipe),
                     bloodchat.i2p_relay.SamRelayBackendForSession(
-                        alice_sam,
+                        alice_sam.link,
                         known_dests.clone(),
                     ),
                     bloodchat.i2p_relay.ComposedTransport(.DirectThenI2pRelay),
@@ -759,7 +759,7 @@ test "live local i2pd two-peer direct-then-relay fallback when SAM is listening 
                 provide {
                     PipeDirect(direct_pipe),
                     bloodchat.i2p_relay.SamRelayBackendForSession(
-                        bob_sam,
+                        bob_sam.link,
                         known_dests,
                     ),
                     bloodchat.i2p_relay.ComposedTransport(.DirectThenI2pRelay),

@@ -626,7 +626,7 @@ test "a router that is down is never replaced by another address" {
                 0 => {
                     let session = SamSession.connect(local, "bc", "TRANSIENT")?
                     defer SamSession.close(move session)
-                    provide { SamRelayBackendForSession(session, []) } { try_backend(net, peer)? }
+                    provide { SamRelayBackendForSession(session.link, []) } { try_backend(net, peer)? }
                 }
                 1 => { provide { SamRelayBackendWithOptions(local, "bc", "TRANSIENT", [], []) } { try_backend(net, peer)? } }
                 2 => { provide { SamRelayBackend(local, "bc", "TRANSIENT") } { try_backend(net, peer)? } }
@@ -732,8 +732,8 @@ test "every entry point refuses a non-loopback router before it opens a socket" 
                 assert refused(try { let s = SamSession.connect(bad, "bc", "TRANSIENT")?; SamSession.close(move s) })
                 assert refused(try { provide { SamRelayBackend(bad, "bc", "TRANSIENT") } {} })
                 assert refused(try { provide { SamRelayBackendWithOptions(bad, "bc", "TRANSIENT", [], []) } {} })
-                session.endpoint = bad
-                assert refused(try { provide { SamRelayBackendForSession(session, []) } {} })
+                session.link.with_mutex(|mut l: SamLink| { l.endpoint = bad })
+                assert refused(try { provide { SamRelayBackendForSession(session.link, []) } {} })
             }
         }
     }
@@ -844,7 +844,7 @@ test "the other relay backends and the SAM 3.1 fallback dial only the configured
             if case == 0 {
                 let session = SamSession.connect(local, "bc", "TRANSIENT")?
                 defer SamSession.close(move session)
-                provide { SamRelayBackendForSession(session, []) } { use_backend(peer)? }
+                provide { SamRelayBackendForSession(session.link, []) } { use_backend(peer)? }
             } else {
                 provide { SamRelayBackendWithOptions(local, "bc", "TRANSIENT", [], []) } { use_backend(peer)? }
             }
@@ -1165,7 +1165,7 @@ test "every relay backend closes its open streams once when it goes out of scope
                     0 => {
                         let session = SamSession.connect(local, "bc", "TRANSIENT")?
                         defer SamSession.close(move session)
-                        let got: Option<bool> = try { provide { SamRelayBackendForSession(session, []) } { leave_streams_open(peer, broken)? }; true }
+                        let got: Option<bool> = try { provide { SamRelayBackendForSession(session.link, []) } { leave_streams_open(peer, broken)? }; true }
                         // The shared session itself stays open: a control and a UDP socket.
                         log.with_mutex(|mut a: NetAudit| { assert a.open.len() == 2 })
                         got
@@ -1349,8 +1349,28 @@ test "a shared session's backend carries voice, and packets from other local pro
                 let bob = SamSession.connect(endpoint, "bob", router_key(1, true))?
                 defer SamSession.close(move bob)
                 provide { AuditNet(log), AuditDns(log) } {
-                    provide { ClearnetDirect, SamRelayBackendForSession(alice, []), ComposedTransport(.I2pRelayOnly) } {
+                    provide { ClearnetDirect, SamRelayBackendForSession(alice.link, []), ComposedTransport(.I2pRelayOnly) } {
                         relayed_traffic(endpoint, zero, one, bob)?
+
+                        // Tasks share the backend. Their lookups must not mix up each other's replies.
+                        let pending = prepare_accept_stream(endpoint, bob.stream_sub_id)?
+                        let accepting = SamAcceptPending.into_raw_fd(move pending)
+                        let to = peer_addr_from_i2p_destination(one.public_dest)?
+                        scope {
+                            let streaming = fork {
+                                let id = RelayBackend.open_stream(to)?
+                                RelayBackend.send_stream(to, id, "forked")?
+                                RelayBackend.close_stream(to, id)?
+                            }
+                            let first = fork { for _ in 0..10 { RelayBackend.send_datagram(to, "task")? } }
+                            let second = fork { for _ in 0..10 { RelayBackend.send_datagram(to, "task")? } }
+                            for _ in 0..10 { assert (alice.naming_lookup(zero.peer_addr.as_str()) ?? "") == zero.public_dest }
+                            let streamed = std.tasks.Task.join(move streaming)
+                            let sent = (std.tasks.Task.join(move first), std.tasks.Task.join(move second))
+                            assert streamed is .Ok(_) && sent.0 is .Ok(_) && sent.1 is .Ok(_)
+                        }
+                        assert std.bytes.eq(read_frame(accepting)?, "forked")
+                        for _ in 0..20 { assert std.bytes.eq(bob.recv_datagram(1000)?.payload, "task") }
                     }
                 }
 
@@ -1381,7 +1401,7 @@ test "a shared session's backend carries voice, and packets from other local pro
             std.tasks.Task.join(move router)?
         }
         check_no_leak(log)
-        // Four streams of two connections each and three voice packets.
-        check_traffic(log, endpoint, 8, 3)
+        // Five streams of two connections each, three voice packets and twenty from tasks.
+        check_traffic(log, endpoint, 10, 23)
     }
 }

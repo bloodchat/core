@@ -236,12 +236,25 @@ priv fn naming_lookup_until(fd: std.os.Fd, name: str, deadline: u64) -> str need
     val
 }
 
+/// What `SamRelayBackendForSession` uses of a session, in a form that tasks can share. The session
+/// still owns and closes the two sockets. Its lock is held during each name lookup, because
+/// replies on the control socket don't say which lookup they answer.
+pub struct SamLink {
+    priv control: i32,
+    priv udp: i32,
+    priv endpoint: SamEndpoint,
+    priv stream_sub_id: str,
+    priv datagram_sub_id: str,
+    priv has_datagram_subsession: bool,
+}
+
 /// Linear handle to an active SAMv3.3 PRIMARY session with STREAM and DATAGRAM subsessions.
 /// Private key material returned by the router is kept private and wiped in `SamSession.close`.
 pub linear struct SamSession {
     priv control_fd: std.os.Fd,
     priv udp_fd: std.os.Fd,
     priv local_private_dest: Vec<u8>,
+    pub link: std.sync.Shared<std.sync.Mutex<SamLink>>,
     pub endpoint: SamEndpoint,
     pub primary_id: str,
     pub stream_sub_id: str,
@@ -399,10 +412,19 @@ priv fn connect_within(
         dgram_reply.require_ok()?
     }
 
+    let link = std.sync.Shared.new_mutex(SamLink {
+        control: control_fd.borrow().raw_fd(),
+        udp: udp_fd.borrow().raw_fd(),
+        endpoint,
+        stream_sub_id: stream_sub_id.clone(),
+        datagram_sub_id: datagram_sub_id.clone(),
+        has_datagram_subsession: supports_primary,
+    })
     SamSession {
         control_fd,
         udp_fd,
         local_private_dest,
+        link,
         endpoint,
         primary_id: primary_id.clone(),
         stream_sub_id,
@@ -416,7 +438,7 @@ priv fn connect_within(
 
 /// Resolves an I2P name (`.b32.i2p` or `ME`) to its full Base64 destination using this session's control socket.
 pub fn SamSession.naming_lookup(session: SamSession, name: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { SamError } {
-    naming_lookup_on(session.control_fd, name)?
+    session.link.with_mutex(|mut _l: SamLink| { try naming_lookup_on(session.control_fd, name) })?
 }
 
 /// Opens a new outbound relayed stream to `peer` through the STREAM subsession.
@@ -564,8 +586,21 @@ pub fn SamSession.send_datagram(
     payload: [u8],
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { SamError } {
     if !session.has_datagram_subsession { fail .DatagramsUnavailable }
-    validate_loopback(session.endpoint.udp)?
-    let target_dest = match try session.naming_lookup(peer.as_str()) {
+    session.link.with_mutex(|mut _l: SamLink| {
+        try send_datagram_on(session.control_fd, session.udp_fd, session.endpoint.udp, session.datagram_sub_id, peer, payload)
+    })?
+}
+
+priv fn send_datagram_on(
+    control_fd: std.os.Fd,
+    udp_fd: std.os.Fd,
+    router: std.sys.SocketAddr,
+    datagram_sub_id: str,
+    peer: bloodchat.core.PeerAddr,
+    payload: [u8],
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { SamError } {
+    validate_loopback(router)?
+    let target_dest = match try naming_lookup_on(control_fd, peer.as_str()) {
         .Ok(full) => {
             let owner = peer_addr_from_i2p_destination(full) catch { _ => fail .ProtocolError }
             if owner.as_str() != peer.as_str() { fail .ProtocolError }
@@ -573,8 +608,8 @@ pub fn SamSession.send_datagram(
         }
         .Err(_) => peer.as_str()
     }
-    let packet = encode_sam_datagram(session.datagram_sub_id, target_dest, payload)?
-    let _ = std.sys.Net.send_to(session.udp_fd, session.endpoint.udp, packet) catch {
+    let packet = encode_sam_datagram(datagram_sub_id, target_dest, payload)?
+    let _ = std.sys.Net.send_to(udp_fd, router, packet) catch {
         std.sys.IoError { .. } => fail .IoError
     }
 }
@@ -610,6 +645,7 @@ pub fn SamSession.close(move session: SamSession) needs { std.sys.Net } {
         control_fd,
         udp_fd,
         local_private_dest,
+        link,
         endpoint: _,
         primary_id: _,
         stream_sub_id: _,
@@ -620,6 +656,7 @@ pub fn SamSession.close(move session: SamSession) needs { std.sys.Net } {
         has_datagram_subsession: _,
     } = session
     local_private_dest.zeroize()
+    std.sync.Shared.release_mutex(move link)
     std.sys.Net.close_quiet(move control_fd)
     std.sys.Net.close_quiet(move udp_fd)
 }
@@ -643,21 +680,35 @@ pub service RelayBackend {
     fn send_datagram(peer: bloodchat.core.PeerAddr, data: [u8]) fails { bloodchat.core.TransportError };
 }
 
-priv fn validate_session_loopback(session: SamSession) fails { SamError } {
-    validate_loopback(session.endpoint.tcp)?
-    validate_loopback(session.endpoint.udp)?
+priv struct LinkRoute { endpoint: SamEndpoint, stream_sub_id: str }
+
+priv fn link_route(link: std.sync.Shared<std.sync.Mutex<SamLink>>) -> LinkRoute fails { SamError } {
+    let route = link.with_mutex(|mut l: SamLink| { LinkRoute { endpoint: l.endpoint, stream_sub_id: l.stream_sub_id.clone() } })
+    validate_loopback(route.endpoint.tcp)?
+    validate_loopback(route.endpoint.udp)?
+    route
 }
 
-/// Live `RelayBackend` layer using an already-connected `SamSession`,
+priv fn send_link_datagram(l: SamLink, peer: bloodchat.core.PeerAddr, data: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { SamError } {
+    if !l.has_datagram_subsession { fail .DatagramsUnavailable }
+    let control = std.os.from_raw(l.control)
+    let udp = std.os.from_raw(l.udp)
+    let sent = try send_datagram_on(control, udp, l.endpoint.udp, l.datagram_sub_id, peer, data)
+    let _ = std.os.into_raw(move control)
+    let _ = std.os.into_raw(move udp)
+    sent?
+}
+
+/// Live `RelayBackend` layer using an already-connected `SamSession`, given as its `link`,
 /// allowing a peer to share one persistent SAM session across inbound `STREAM ACCEPT`
 /// and outbound `ComposedTransport` traffic without reopening duplicate destinations.
-/// The caller keeps the session and closes it after this layer. Datagrams look their peer up on the
-/// session's control socket, so don't call `naming_lookup` from another task at the same time.
+/// The caller keeps the session and closes it after this layer. Tasks may share the layer, and use
+/// the session at the same time: name lookups, which datagrams need too, wait for each other.
 pub layer SamRelayBackendForSession(
-    session: view SamSession,
+    link: std.sync.Shared<std.sync.Mutex<SamLink>>,
     known_dests: Vec<SamKv>,
 ): RelayBackend needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { SamError } {
-    let _checked: () = validate_session_loopback(session)?;
+    let route: LinkRoute = link_route(link)?;
     let state: std.sync.Shared<std.sync.Mutex<SamRelayPool>> = std.sync.Shared.new_mutex(SamRelayPool {
         next_stream_id: 1,
         streams: Map.new<u64, i32>(),
@@ -673,7 +724,7 @@ pub layer SamRelayBackendForSession(
                 break
             }
         }
-        let stream = session.open_stream_dest(peer, dest_override) catch { e => fail sam_error_to_transport(e) }
+        let stream = open_stream_on(route.endpoint, route.stream_sub_id, peer, dest_override) catch { e => fail sam_error_to_transport(e) }
         let SamStream { fd, peer: _ } = stream
         let raw_fd = std.os.into_raw(move fd)
         let id = state.with_mutex(|mut pool: SamRelayPool| {
@@ -724,7 +775,9 @@ pub layer SamRelayBackendForSession(
     }
 
     fn send_datagram(peer: bloodchat.core.PeerAddr, data: [u8]) fails { bloodchat.core.TransportError } {
-        session.send_datagram(peer, data) catch { e => fail sam_error_to_transport(e) }
+        // This isn't the pool's lock, so stream calls don't wait for a slow lookup.
+        let sent = link.with_mutex(|mut l: SamLink| { try send_link_datagram(l, peer, data) })
+        if sent is .Err(e) { fail sam_error_to_transport(e) }
     }
 }
 
