@@ -216,3 +216,14 @@ test "mixed handlers are accessible by protocol and tick only when negotiated" {
     assert (try r.with_handler("unknown", |mut _h| { true })) is .Err(.Unsupported)
     assert r.handlers[2] is .First(inactive) && inactive.ticks.is_empty()
 }
+
+test "registry tells which peer it names in handler calls" {
+    let bytes = [7u8; 32]
+    bytes[31] = 9
+    let r = ExtensionRegistry.new<Recorder>(NodeId { bytes }, .Responder, 1)
+    assert std.bytes.eq(r.peer().bytes, bytes)
+    r.register(Recorder { id: "dm" })?
+    r.negotiate(["dm"])?
+    assert std.bytes.eq(r.peer().bytes, bytes)
+    assert r.handlers[0].peer == r.peer().bytes[0]
+}

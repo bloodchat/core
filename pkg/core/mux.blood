@@ -12,8 +12,10 @@ pub fn ExtensionRegistry.open_stream<E: Extension>(mut r: ExtensionRegistry<E>, 
     bind_stream(mut r, id, stream, true)?
 }
 
-/// Process an incoming open event. A rejected open is a protocol error.
-/// The transport must stop processing that session before dispatching data.
+/// Process an incoming open event. A rejected open is a protocol error, and the
+/// transport must stop processing that session before dispatching data. Only
+/// `StreamLimit` is not: local and remote streams share the limit, so opens that
+/// cross can exceed it. The transport may refuse that one stream instead.
 pub fn ExtensionRegistry.accept_stream<E: Extension>(mut r: ExtensionRegistry<E>, id: str, stream: StreamId) fails { MuxError } {
     bind_stream(mut r, id, stream, false)?
 }
