@@ -1,0 +1,405 @@
+namespace bloodchat.p2p;
+
+/// Ways in which someone other than the peer can use a connection.
+@derive(Copy)
+priv enum Stranger {
+    Silent,
+    /// Four bytes that no frame starts with.
+    Junk,
+    HalfHeader,
+    HangsUp,
+    /// A frame of the right size whose keys are not valid.
+    BadHello,
+    /// Announces a far larger frame than a hello.
+    HugeFrame,
+    /// A valid hello, and then nothing.
+    HelloOnly,
+    HelloThenHangsUp,
+}
+
+priv const EVERY_STRANGER: [Stranger; 8] = [
+    Stranger.Silent, Stranger.Junk, Stranger.HalfHeader, Stranger.HangsUp,
+    Stranger.BadHello, Stranger.HugeFrame, Stranger.HelloOnly, Stranger.HelloThenHangsUp,
+]
+
+@derive(Copy)
+priv struct Resources {
+    accepted: u64 = 0,
+    closed: u64 = 0,
+    polls_opened: u64 = 0,
+    polls_closed: u64 = 0,
+    /// Errors that the next accepts fail with.
+    accept_error: i32 = 0,
+    accept_errors: u64 = 0,
+}
+
+priv layer CountNet(seen: std.sync.Shared<std.sync.Mutex<Resources>>): std.sys.Net needs { std.sys.Net } {
+    fn accept_nonblocking(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
+        let code = seen.with_mutex(|mut r: Resources| {
+            if r.accept_errors == 0 { return 0 }
+            r.accept_errors -= 1
+            r.accept_error
+        })
+        if code != 0 { fail std.sys.io_of(code, "") }
+        let fd = std.sys.Net.accept_nonblocking(listener)?
+        seen.with_mutex(|mut r: Resources| { r.accepted += 1 })
+        fd
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        seen.with_mutex(|mut r: Resources| { r.closed += 1 })
+        std.sys.Net.close(move fd)?
+    }
+    ..
+}
+
+priv layer CountPoll(seen: std.sync.Shared<std.sync.Mutex<Resources>>): std.sys.Poll needs { std.sys.Poll } {
+    fn open() -> std.sys.Poller fails { std.sys.IoError } {
+        let poller = std.sys.Poll.open()?
+        seen.with_mutex(|mut r: Resources| { r.polls_opened += 1 })
+        poller
+    }
+    fn close(mut poller: std.sys.Poller) fails { std.sys.IoError } {
+        seen.with_mutex(|mut r: Resources| { r.polls_closed += 1 })
+        std.sys.Poll.close(mut poller)?
+    }
+    ..
+}
+
+priv fn loopback(port: u16) -> std.sys.SocketAddr {
+    .V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }
+}
+
+priv fn valid_hello() -> Vec<u8> needs { bloodchat.crypto.Crypto } fails { P2pError } {
+    let pending = bloodchat.core.Initiator.start() catch { e => fail .Handshake(e) }
+    defer bloodchat.core.Initiator.cancel(move pending)
+    encode_tcp_frame(pending.hello)?
+}
+
+/// Connects and misbehaves. The connection waits in the listener's backlog, in
+/// front of everyone who comes later.
+priv fn add_stranger(port: u16, kind: Stranger, mut sockets: Vec<std.os.Fd>) needs {
+    std.sys.Net, bloodchat.crypto.Crypto,
+} fails { P2pError, std.sys.IoError } {
+    let bytes: Vec<u8> = match kind {
+        .Silent | .HangsUp => [],
+        .Junk => Vec.filled<u8>(4, 0u8),
+        .HalfHeader => [0xBCu8, 1],
+        .BadHello => encode_tcp_frame(Vec.filled<u8>(1216, 255u8))?,
+        .HugeFrame => [0xBCu8, 1, 255, 255, 9, 9],
+        .HelloOnly | .HelloThenHangsUp => valid_hello()?,
+    }
+    let fd = std.sys.Net.connect(loopback(port), .None)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    if !bytes.is_empty() { std.sys.Net.send(fd, bytes)? }
+    match kind {
+        .HangsUp | .HelloThenHangsUp => std.sys.Net.close_quiet(move fd),
+        _ => sockets.push_linear(move fd),
+    }
+}
+
+priv fn close_sockets(move sockets: Vec<std.os.Fd>) needs { std.sys.Net } {
+    std.Vec.drain_with(move sockets) { move fd => std.sys.Net.close_quiet(move fd) }
+}
+
+@derive(Copy)
+priv enum LocalMistake { None, OtherSigningKey, OtherPeer }
+
+/// Runs `accept` where nobody is the expected peer, and returns its error.
+priv fn refused_accept(listener: std.os.Fd, timeout_ns: u64, mistake: LocalMistake) -> P2pError needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, bloodchat.crypto.Crypto,
+} fails { P2pError } {
+    let ThreadContext { local, expected, registry } = thread_context(.Responder, false)?
+    if mistake is .OtherPeer { expected = test_peer(1, 77, "a")? }
+    let udp = bind_udp(loopback(0))?
+    let signing_key = test_secret(if mistake is .OtherSigningKey { 5 } else { 2 })
+    match try PeerConn.accept(listener, move udp, loopback(9), local, expected, test_secret(4), move signing_key, move registry, timeout_ns) {
+        .Ok(conn) => {
+            PeerConn.close(move conn)
+            assert false
+            .Failed
+        }
+        .Err(e) => e,
+    }
+}
+
+priv fn assert_released(seen: std.sync.Shared<std.sync.Mutex<Resources>>, accepted: u64) {
+    let got = seen.with_mutex(|mut r: Resources| r)
+    // The UDP socket belongs to `accept` as well.
+    assert got.accepted == accepted && got.closed == accepted + 1
+    assert got.polls_opened == got.polls_closed
+}
+
+test "accept drops strangers of every kind, keeps its deadline and releases everything" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        bloodchat.crypto.NativeKem,
+        bloodchat.crypto.Crypto.PureBlood,
+        bloodchat.crypto.Crypto.Hybrid,
+    } {
+        for kind in EVERY_STRANGER {
+            let (listener, port) = open_loopback_listener(loopback(0))?
+            defer std.sys.Net.close_quiet(move listener)
+            let sockets = Vec.new_linear<std.os.Fd>()
+            defer close_sockets(move sockets)
+            for _ in 0..2 { add_stranger(port, kind, mut sockets)? }
+            let seen = std.sync.Shared.new_mutex(Resources {})
+            defer std.sync.Shared.release_mutex(move seen)
+            let started = std.sys.Clock.now()
+            let error = provide { CountNet(seen), CountPoll(seen) } { refused_accept(listener, 300_000_000, .None)? }
+            let took = std.sys.Clock.now() - started
+            assert took >= 300_000_000 && took < 3_000_000_000
+            // Only someone who got as far as a valid hello changes the reason.
+            match kind {
+                .HelloThenHangsUp => assert error is .Disconnected,
+                _ => assert error is .Timeout,
+            }
+            assert_released(seen, 2)
+        }
+    }
+}
+
+test "accept reports local faults at once instead of blaming the caller" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        bloodchat.crypto.NativeKem,
+        bloodchat.crypto.Crypto.PureBlood,
+    } {
+        let (listener, port) = open_loopback_listener(loopback(0))?
+        defer std.sys.Net.close_quiet(move listener)
+        let sockets = Vec.new_linear<std.os.Fd>()
+        defer close_sockets(move sockets)
+        provide { bloodchat.crypto.Crypto.Hybrid } { add_stranger(port, .HelloOnly, mut sockets)? }
+        let started = std.sys.Clock.now()
+
+        // Neither needs a connection to show.
+        assert refused_accept(listener, 60_000_000_000, .OtherSigningKey)? is .Handshake(.BadKey)
+        assert refused_accept(listener, 60_000_000_000, .OtherPeer)? is .WrongPeer
+
+        let seen = std.sync.Shared.new_mutex(Resources { accept_error: std.os.EMFILE, accept_errors: 1 })
+        defer std.sync.Shared.release_mutex(move seen)
+        provide { CountNet(seen), CountPoll(seen) } {
+            assert refused_accept(listener, 60_000_000_000, .None)? is .Io
+            assert_released(seen, 0)
+            seen.with_mutex(|mut r: Resources| { r = Resources {} })
+            // This layer has no ML-KEM, so no hello can be answered.
+            assert refused_accept(listener, 60_000_000_000, .None)? is .Handshake(.CryptoUnavailable)
+            assert_released(seen, 1)
+        }
+        assert std.sys.Clock.now() - started < 30_000_000_000
+    }
+}
+
+/// Says that the listener is ready although no connection is waiting.
+priv layer SpuriousReady: std.sys.Poll needs { std.sys.Poll } {
+    fn wait(mut _poller: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, _timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+        events.clear()
+        events.push(std.sys.PollEvent { token: std.sys.Token { raw: LISTENER_TOKEN }, readable: true, writable: false, hangup: false, error: false })
+        1
+    }
+    ..
+}
+
+test "a connection that is gone before it is accepted does not end or block accept" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        bloodchat.crypto.NativeKem,
+        bloodchat.crypto.Crypto.PureBlood,
+        bloodchat.crypto.Crypto.Hybrid,
+    } {
+        let (listener, port) = open_loopback_listener(loopback(0))?
+        defer std.sys.Net.close_quiet(move listener)
+        provide { SpuriousReady } { assert refused_accept(listener, 50_000_000, .None)? is .Timeout }
+
+        let sockets = Vec.new_linear<std.os.Fd>()
+        defer close_sockets(move sockets)
+        for code in [std.os.ECONNABORTED, std.os.EPROTO, std.os.EHOSTUNREACH] {
+            add_stranger(port, .Silent, mut sockets)?
+            let seen = std.sync.Shared.new_mutex(Resources { accept_error: code, accept_errors: 3 })
+            defer std.sync.Shared.release_mutex(move seen)
+            let error = provide { CountNet(seen) } { refused_accept(listener, 50_000_000, .None)? }
+            assert error is .Timeout && seen.with_mutex(|mut r: Resources| r.accept_errors) == 0
+        }
+    }
+}
+
+test "connect refuses a registry made for another peer before it dials" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        bloodchat.crypto.Crypto.PureBlood,
+    } {
+        let (listener, port) = open_loopback_listener(loopback(0))?
+        defer std.sys.Net.close_quiet(move listener)
+        let ThreadContext { local, expected: _, registry } = thread_context(.Initiator, false)?
+        let other = test_peer(2, 77, "b")?
+        let udp_port = {
+            let probe = bind_udp(loopback(0))?
+            defer std.sys.Net.close_quiet(move probe)
+            std.sys.Net.local_port(probe)?
+        }
+        let udp = bind_udp(loopback(udp_port))?
+        match try PeerConn.connect(loopback(port), move udp, loopback(9), local, other, test_secret(3), test_secret(1), move registry, CONNECT_TIMEOUT_NS) {
+            .Ok(conn) => {
+                PeerConn.close(move conn)
+                assert false
+            }
+            .Err(e) => assert e is .WrongPeer,
+        }
+        // The UDP socket was released and nobody connected.
+        let again = bind_udp(loopback(udp_port))?
+        std.sys.Net.close_quiet(move again)
+        std.sys.Net.set_nonblocking(listener, true)?
+        match try std.sys.Net.accept_nonblocking(listener) {
+            .Ok(fd) => {
+                std.sys.Net.close_quiet(move fd)
+                assert false
+            }
+            .Err(e) => assert e.kind is .WouldBlock,
+        }
+    }
+}
+
+/// Runs the whole handshake with the right peer but under another identity.
+priv fn connect_as_impostor(port: u16) -> P2pError needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, bloodchat.crypto.Crypto,
+} fails { P2pError } {
+    let ThreadContext { local: _, expected, registry } = thread_context(.Initiator, false)?
+    let mallory = test_peer(9, 1, "a")?
+    let udp = bind_udp(loopback(0))?
+    match try PeerConn.connect(loopback(port), move udp, loopback(9), mallory, expected, test_secret(8), test_secret(9), move registry, CONNECT_TIMEOUT_NS) {
+        .Ok(conn) => {
+            PeerConn.close(move conn)
+            assert false
+            .Failed
+        }
+        .Err(e) => e,
+    }
+}
+
+/// Who is in front of the real peer.
+priv struct Crowd {
+    strangers: Vec<Stranger>,
+    impostor: bool = false,
+    timeout_ns: u64 = CONNECT_TIMEOUT_NS,
+    at_least_ns: u64 = 0,
+    at_most_ns: u64 = CONNECT_TIMEOUT_NS,
+}
+
+priv fn every_crowd() -> Vec<Crowd> {
+    // One of each alone, so a failure is easy to place, then all together.
+    let crowds: Vec<Crowd> = []
+    for kind in EVERY_STRANGER { crowds.push(Crowd { strangers: [kind] }) }
+    crowds.push(Crowd { strangers: EVERY_STRANGER.to_vec(), impostor: true })
+    // More than there are places, and half of them have sent a valid hello. Two
+    // rounds of strangers use up their patience, and no more.
+    let many: Vec<Stranger> = []
+    for _ in 0..MAX_CALLERS + 2 {
+        many.push(.Silent)
+        many.push(.HelloOnly)
+    }
+    crowds.push(Crowd {
+        strangers: many,
+        timeout_ns: 3 * CONNECT_TIMEOUT_NS,
+        at_least_ns: 2 * CALLER_PATIENCE_NS,
+        at_most_ns: 2 * CONNECT_TIMEOUT_NS,
+    })
+    crowds
+}
+
+test "the real peer gets through behind strangers, an impostor and a full house" {
+    provide {
+        std.sys.Env.Snapshot,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.tasks.PoolTasks,
+        bloodchat.crypto.NativeKem,
+    } {
+        for crowd in every_crowd() {
+            let (listener, port) = open_loopback_listener(loopback(0))?
+            defer std.sys.Net.close_quiet(move listener)
+            let server_udp = std.sync.Channel.new<std.os.Fd>(1)
+            defer close_untaken(move server_udp)
+            let server_udp_port = bind_loopback_udp(loopback(0), server_udp)?
+            let client_udp = std.sync.Channel.new<std.os.Fd>(1)
+            defer close_untaken(move client_udp)
+            let client_udp_port = bind_loopback_udp(loopback(0), client_udp)?
+            let sockets = Vec.new_linear<std.os.Fd>()
+            defer close_sockets(move sockets)
+            provide { bloodchat.crypto.Crypto.PureBlood, bloodchat.crypto.Crypto.Hybrid } {
+                for kind in crowd.strangers { add_stranger(port, kind, mut sockets)? }
+            }
+
+            let requests = std.sync.Shared.new(std.sync.Channel.new<KemRequest>(4))
+            defer release_channel(move requests)
+            let server_replies = std.sync.Shared.new(std.sync.Channel.new<KemReply>(4))
+            defer release_channel(move server_replies)
+            let client_replies = std.sync.Shared.new(std.sync.Channel.new<KemReply>(4))
+            defer release_channel(move client_replies)
+            let seen = std.sync.Shared.new_mutex(Resources {})
+            defer std.sync.Shared.release_mutex(move seen)
+
+            let timeout = crowd.timeout_ns
+            let impostor = crowd.impostor
+            let started = std.sys.Clock.now()
+            scope {
+                let server_task = fork {
+                    provide {
+                        bloodchat.crypto.Crypto.PureBlood,
+                        bloodchat.crypto.Crypto.WithKem,
+                        ForwardedKem(0, requests, server_replies),
+                        CountNet(seen),
+                        CountPoll(seen),
+                    } {
+                        run_connect_server(listener, server_udp, loopback(client_udp_port), timeout, false)?
+                    }
+                }
+                let client_task = fork {
+                    provide {
+                        bloodchat.crypto.Crypto.PureBlood,
+                        bloodchat.crypto.Crypto.WithKem,
+                        ForwardedKem(1, requests, client_replies),
+                    } {
+                        if impostor { assert connect_as_impostor(port)? is .Disconnected }
+                        run_connect_client(loopback(port), client_udp, loopback(server_udp_port), timeout, false)?
+                    }
+                }
+                // Both peers time out on their own, so this loop always ends.
+                while !server_task.is_finished() || !client_task.is_finished() {
+                    let next: Option<KemRequest> = requests.with(|ch| match ch.recv_timeout(5_000_000) {
+                        .Ok(request) => .Some(request),
+                        .Err(_) => .None,
+                    })
+                    if next is .Some(request) {
+                        let reply = run_native_kem(request)
+                        let delivered = if request.side == 0 {
+                            server_replies.with(|ch| ch.send(reply.clone()) is .Ok(_))
+                        } else {
+                            client_replies.with(|ch| ch.send(reply.clone()) is .Ok(_))
+                        }
+                        assert delivered
+                    }
+                }
+                let server = error_of(std.tasks.Task.join(move server_task))
+                let client = error_of(std.tasks.Task.join(move client_task))
+                assert server is .None && client is .None
+            }
+            let took = std.sys.Clock.now() - started
+            assert took >= crowd.at_least_ns && took < crowd.at_most_ns
+            let behind = if impostor { 2 } else { 1 }
+            assert_released(seen, crowd.strangers.len() + behind)
+        }
+    }
+}

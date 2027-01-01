@@ -51,8 +51,18 @@ priv fn is_disconnect(e: std.sys.IoError) -> bool {
     }
 }
 
+/// The network or the other side caused this error, not a local fault.
+priv fn is_network_fault(e: std.sys.IoError) -> bool {
+    match e.kind {
+        .TimedOut => true,
+        .Other { code } if code == std.os.EHOSTUNREACH || code == std.os.ENETUNREACH => true,
+        .Other { code } if code == std.os.ECONNREFUSED || code == std.os.EPROTO || code == std.os.ENOTCONN => true,
+        _ => is_disconnect(e),
+    }
+}
+
 priv fn deadline_after(timeout_ns: u64) -> u64 needs { std.sys.Clock } {
-    std.sys.Clock.now() + timeout_ns
+    std.u64.saturating_add(std.sys.Clock.now(), timeout_ns)
 }
 
 /// One-shot poll wait used while dialing and while a send buffer is full.
@@ -90,19 +100,6 @@ priv fn dial_tcp(addr: std.sys.SocketAddr, deadline: u64) -> std.os.Fd needs { s
             .Err(e) => {
                 std.sys.Net.close_quiet(move fd)
                 fail e
-            }
-        }
-    }
-}
-
-priv fn accept_tcp(listener: std.os.Fd, deadline: u64) -> std.os.Fd needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { P2pError } {
-    loop {
-        wait_fd(listener, TCP_TOKEN_RAW, std.sys.Interest.of(.Readable), deadline)?
-        match try std.sys.Net.accept_nonblocking(listener) {
-            .Ok(fd) => return fd,
-            .Err(e) => {
-                if e.kind is std.sys.IoKind.WouldBlock { continue }
-                fail .Io
             }
         }
     }
@@ -251,44 +248,6 @@ priv fn handshake_initiator(
     bloodchat.core.Completion.take_keys(move completion)
 }
 
-priv fn handshake_responder(
-    tcp: std.os.Fd,
-    local: bloodchat.core.PeerIdentity,
-    expected: bloodchat.core.PeerIdentity,
-    dh_key: bloodchat.crypto.SecretKey,
-    signing_key: bloodchat.crypto.SecretKey,
-    deadline: u64,
-) -> bloodchat.core.SessionKeys needs { std.sys.Net, std.sys.Poll, std.sys.Clock, bloodchat.crypto.Crypto } fails { P2pError } {
-    let hello = match try recv_frame_wait(tcp, deadline) {
-        .Ok(v) => v,
-        .Err(e) => fail e,
-    }
-    let pending = bloodchat.core.Responder.respond(hello, local, dh_key, signing_key) catch {
-        e => fail .Handshake(e)
-    }
-    let reply_frame = encode_tcp_frame(pending.reply) catch {
-        e => {
-            bloodchat.core.Responder.cancel(move pending)
-            fail e
-        }
-    }
-    match try send_frame_wait(tcp, move reply_frame, deadline) {
-        .Ok(_) => {}
-        .Err(e) => {
-            bloodchat.core.Responder.cancel(move pending)
-            fail e
-        }
-    }
-    let finish = match try recv_frame_wait(tcp, deadline) {
-        .Ok(v) => v,
-        .Err(e) => {
-            bloodchat.core.Responder.cancel(move pending)
-            fail e
-        }
-    }
-    bloodchat.core.Responder.accept(move pending, finish, expected) catch { e => fail .Handshake(e) }
-}
-
 priv fn exchange_offers<E: bloodchat.core.Extension>(
     mut registry: bloodchat.core.ExtensionRegistry<E>,
     mut channel: SecureChannel,
@@ -370,9 +329,22 @@ priv fn make_conn<E: bloodchat.core.Extension>(
     }
 }
 
+/// The registry names the peer in every handler call, so it must be the one that
+/// the handshake is about to authenticate.
+priv fn check_registry_peer<E: bloodchat.core.Extension>(
+    registry: bloodchat.core.ExtensionRegistry<E>,
+    expected: bloodchat.core.PeerIdentity,
+) fails { P2pError } {
+    if !std.bytes.eq(registry.peer().bytes, expected.node.bytes) { fail .WrongPeer }
+}
+
 /// Dials TCP, owns the supplied bound UDP socket, performs Hybrid PQNoise_XX
 /// and negotiates extension offers. The local identity keys are wiped before
-/// this returns, on both success and failure.
+/// this returns, on both success and failure. Fails with `WrongPeer`, before
+/// dialing, when `registry` was made for another peer than `expected`.
+///
+/// This always dials `tcp_addr` itself and knows nothing of routing policies:
+/// the caller must not use it under `I2pRelayOnly`.
 pub fn PeerConn.connect<E: bloodchat.core.Extension>(
     tcp_addr: std.sys.SocketAddr,
     move udp: std.os.Fd,
@@ -387,6 +359,7 @@ pub fn PeerConn.connect<E: bloodchat.core.Extension>(
     defer bloodchat.crypto.SecretKey.wipe(move dh_key)
     defer bloodchat.crypto.SecretKey.wipe(move signing_key)
     errdefer std.sys.Net.close_quiet(move udp)
+    check_registry_peer(registry, expected)?
     std.sys.Net.set_nonblocking(udp, true) catch { _ => fail .Io }
     let deadline = deadline_after(timeout_ns)
     let tcp = dial_tcp(tcp_addr, deadline)?
@@ -407,10 +380,13 @@ pub fn PeerConn.connect<E: bloodchat.core.Extension>(
     )
 }
 
-/// Accepts a non-blocking TCP connection and performs the responder handshake.
-/// `expected` is selected before the hello is read. `listener` stays owned by
-/// the caller; the accepted TCP socket and supplied UDP socket belong to the
-/// returned connection.
+/// Accepts TCP connections until one of them proves in the responder handshake
+/// that it is `expected`, which is selected before any hello is read. Strangers
+/// that send junk, stay silent or have another identity are dropped and do not
+/// end the call or hold up the peer; see `await_peer`. Local faults, and
+/// anything that goes wrong after the peer was authenticated, are reported.
+/// `listener` stays owned by the caller but becomes non-blocking; the accepted
+/// TCP socket and supplied UDP socket belong to the returned connection.
 pub fn PeerConn.accept<E: bloodchat.core.Extension>(
     listener: std.os.Fd,
     move udp: std.os.Fd,
@@ -425,11 +401,17 @@ pub fn PeerConn.accept<E: bloodchat.core.Extension>(
     defer bloodchat.crypto.SecretKey.wipe(move dh_key)
     defer bloodchat.crypto.SecretKey.wipe(move signing_key)
     errdefer std.sys.Net.close_quiet(move udp)
+    check_registry_peer(registry, expected)?
     std.sys.Net.set_nonblocking(udp, true) catch { _ => fail .Io }
     let deadline = deadline_after(timeout_ns)
-    let tcp = accept_tcp(listener, deadline)?
+    // With the wrong signing key every handshake would fail, whoever calls.
+    if !std.bytes.eq(bloodchat.crypto.Crypto.sign_public(signing_key), local.signing_key) { fail .Handshake(.BadKey) }
+    // A connection can vanish between the poll and the accept, which would
+    // then block for as long as nobody else connects.
+    std.sys.Net.set_nonblocking(listener, true) catch { _ => fail .Io }
+    let patience = std.num.min(CALLER_PATIENCE_NS, timeout_ns / 4)
+    let (tcp, keys) = await_peer(listener, local, expected, dh_key, signing_key, deadline, patience)?
     errdefer std.sys.Net.close_quiet(move tcp)
-    let keys = handshake_responder(tcp, local, expected, dh_key, signing_key, deadline)?
     let channel = SecureChannel.new(move keys)
     errdefer SecureChannel.wipe(move channel)
     exchange_offers(mut registry, mut channel, tcp, deadline)?

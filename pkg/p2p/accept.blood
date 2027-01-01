@@ -1,0 +1,273 @@
+namespace bloodchat.p2p;
+
+/// Connections that may be in the handshake at the same time.
+priv const MAX_CALLERS: u64 = 16
+/// How long a caller is safe from being replaced once all places are taken.
+priv const CALLER_PATIENCE_NS: u64 = 1_000_000_000
+/// The only sizes the two inbound PQNoise_XX flights can have. Checking the
+/// header against them keeps a stranger from making this side buffer more.
+priv const HELLO_FRAME: u64 = bloodchat.wire.STREAM_HEADER + 1216
+priv const FINISH_FRAME: u64 = bloodchat.wire.STREAM_HEADER + 128
+
+priv const LISTENER_TOKEN: u64 = 0
+
+/// An accepted connection that has not proved yet that it is the expected peer.
+/// `pending` is set once its hello was answered.
+priv linear struct Caller {
+    tcp: std.os.Fd,
+    since: u64,
+    input: std.bytes.Bytes,
+    output: std.bytes.Bytes,
+    sent: u64,
+    pending: Option<bloodchat.core.Responder>,
+}
+
+/// Why a handshake stopped. The caller's own fault, or that of its network,
+/// costs only that connection. A local fault would hit every caller alike.
+@derive(Copy)
+priv enum Setback { Theirs(P2pError), Ours(P2pError) }
+
+priv struct ReadyCallers {
+    listener: bool,
+    callers: Vec<bool>,
+}
+
+priv fn cancel_pending(move pending: Option<bloodchat.core.Responder>) {
+    match move pending {
+        .Some(responder) => bloodchat.core.Responder.cancel(move responder),
+        .None => {}
+    }
+}
+
+priv fn release_caller(move caller: Caller) needs { std.sys.Net } {
+    let Caller { tcp, since: _, input: _, output: _, sent: _, pending } = caller
+    cancel_pending(move pending)
+    std.sys.Net.close_quiet(move tcp)
+}
+
+priv fn release_callers(move callers: Vec<Caller>) needs { std.sys.Net } {
+    std.Vec.drain_with(move callers) { move caller => release_caller(move caller) }
+}
+
+/// Keeps the socket of a caller whose handshake is complete.
+priv fn take_caller_socket(move caller: Caller) -> std.os.Fd {
+    let Caller { tcp, since: _, input: _, output: _, sent: _, pending } = caller
+    cancel_pending(move pending)
+    tcp
+}
+
+priv fn socket_setback(e: std.sys.IoError) -> Setback {
+    if is_disconnect(e) { return .Theirs(.Disconnected) }
+    if is_network_fault(e) { .Theirs(.Io) } else { .Ours(.Io) }
+}
+
+priv fn handshake_setback(e: bloodchat.core.HandshakeError) -> Setback {
+    match e {
+        .CryptoUnavailable => .Ours(.Handshake(e)),
+        _ => .Theirs(.Handshake(e)),
+    }
+}
+
+/// Reads what arrived of a handshake frame and returns its payload once all
+/// `size` bytes are there. Bytes after the frame stay in the socket.
+priv fn read_flight(mut caller: Caller, size: u64) -> Option<Vec<u8>> needs { std.sys.Net } fails { Setback } {
+    while caller.input.len() < size {
+        let want = size - caller.input.len()
+        match try std.sys.Net.recv_upto(caller.tcp, mut caller.input, want) {
+            .Ok(n) => {
+                if n == 0 { fail .Theirs(.Disconnected) }
+            }
+            .Err(e) => {
+                if e.kind is std.sys.IoKind.WouldBlock { return .None }
+                fail socket_setback(e)
+            }
+        }
+        if caller.input.len() >= bloodchat.wire.STREAM_HEADER {
+            let declared = frame_length(caller.input.view_of()) catch { e => fail .Theirs(e) }
+            if declared != size { fail .Theirs(.Malformed) }
+        }
+    }
+    let payload = bloodchat.wire.decode_stream(caller.input.view_of(), SUITE) catch { _ => fail .Theirs(.Malformed) }
+    let owned = payload.to_vec()
+    caller.input.clear()
+    .Some(owned)
+}
+
+/// Takes one caller's handshake as far as its socket allows without waiting.
+/// Returns the session keys once it has proved to be `expected`.
+priv fn advance_caller(
+    mut caller: Caller,
+    local: bloodchat.core.PeerIdentity,
+    expected: bloodchat.core.PeerIdentity,
+    dh_key: bloodchat.crypto.SecretKey,
+    signing_key: bloodchat.crypto.SecretKey,
+) -> Option<bloodchat.core.SessionKeys> needs { std.sys.Net, bloodchat.crypto.Crypto } fails { Setback } {
+    if caller.pending is .None {
+        let .Some(hello) = read_flight(mut caller, HELLO_FRAME)? else { return .None }
+        let responder = bloodchat.core.Responder.respond(hello, local, dh_key, signing_key) catch {
+            e => fail handshake_setback(e)
+        }
+        let reply = encode_tcp_frame(responder.reply) catch {
+            e => {
+                bloodchat.core.Responder.cancel(move responder)
+                fail .Ours(e)
+            }
+        }
+        caller.output.push_bytes(reply)
+        cancel_pending(std.mem.replace(mut caller.pending, .Some(move responder)))
+    }
+    while caller.sent < caller.output.len() {
+        match try std.sys.Net.send_from(caller.tcp, caller.output, caller.sent) {
+            .Ok(n) => {
+                if n == 0 { fail .Theirs(.Io) }
+                caller.sent += n
+            }
+            .Err(e) => {
+                if e.kind is std.sys.IoKind.WouldBlock { return .None }
+                fail socket_setback(e)
+            }
+        }
+    }
+    let .Some(finish) = read_flight(mut caller, FINISH_FRAME)? else { return .None }
+    match move std.mem.replace(mut caller.pending, .None) {
+        .Some(responder) => {
+            .Some(bloodchat.core.Responder.accept(move responder, finish, expected) catch { e => fail handshake_setback(e) })
+        }
+        .None => fail .Ours(.UnexpectedMessage),
+    }
+}
+
+/// Waits until the listener or a caller is ready, or until `until`.
+priv fn wait_callers(
+    listener: std.os.Fd,
+    listening: bool,
+    callers: Vec<Caller>,
+    until: u64,
+) -> ReadyCallers needs { std.sys.Poll, std.sys.Clock } fails { P2pError } {
+    let poller = std.sys.Poll.open() catch { _ => fail .Io }
+    defer close_poller_quiet(mut poller)
+    if listening {
+        std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: LISTENER_TOKEN }, std.sys.Interest.of(.Readable)) catch { _ => fail .Io }
+    }
+    let count = callers.len_linear()
+    for i in 0..count {
+        let interest = if callers[i].sent < callers[i].output.len() {
+            std.sys.Interest.of(.Writable)
+        } else {
+            std.sys.Interest.of(.Readable)
+        }
+        std.sys.Poll.register_fd(mut poller, callers[i].tcp.borrow(), std.sys.Token { raw: i + 1 }, interest) catch { _ => fail .Io }
+    }
+    let now = std.sys.Clock.now()
+    let remaining = if now >= until { 0 } else { until - now }
+    let events: Vec<std.sys.PollEvent> = []
+    let _ = std.sys.Poll.wait(mut poller, mut events, .Some(remaining)) catch { _ => fail .Io }
+    let ready = ReadyCallers { listener: false, callers: Vec.filled<bool>(count, false) }
+    for event in events {
+        if event.token.raw == LISTENER_TOKEN {
+            ready.listener = true
+        } else if event.token.raw <= count {
+            ready.callers[event.token.raw - 1] = true
+        }
+    }
+    ready
+}
+
+priv fn oldest_caller(callers: Vec<Caller>) -> u64 {
+    let oldest = 0u64
+    for i in 1..callers.len_linear() {
+        if callers[i].since < callers[oldest].since { oldest = i }
+    }
+    oldest
+}
+
+/// Gives up on the caller that has had the most time.
+priv fn drop_oldest_caller(mut callers: Vec<Caller>) needs { std.sys.Net } {
+    let oldest = oldest_caller(callers)
+    let last = callers.pop_linear() catch { std.NotFound {} => return }
+    if oldest < callers.len_linear() {
+        release_caller(std.mem.replace(mut callers[oldest], move last))
+    } else {
+        release_caller(move last)
+    }
+}
+
+/// Takes the next connection from the listener, if it is still there.
+priv fn admit_caller(listener: std.os.Fd, mut callers: Vec<Caller>) needs { std.sys.Net, std.sys.Clock } fails { P2pError } {
+    match try std.sys.Net.accept_nonblocking(listener) {
+        .Ok(tcp) => {
+            if callers.len_linear() >= MAX_CALLERS { drop_oldest_caller(mut callers) }
+            callers.push_linear(Caller {
+                tcp,
+                since: std.sys.Clock.now(),
+                input: std.bytes.Bytes.new(),
+                output: std.bytes.Bytes.new(),
+                sent: 0,
+                pending: .None,
+            })
+        }
+        .Err(e) => {
+            // A connection can end before it is accepted.
+            if e.kind is std.sys.IoKind.WouldBlock { return }
+            if !is_network_fault(e) { fail .Io }
+        }
+    }
+}
+
+/// Listens until one connection proves to be `expected`, and returns its socket
+/// and keys. Anyone can connect, so up to `MAX_CALLERS` handshakes run side by
+/// side and none of them can hold up another. A caller that fails is dropped.
+/// A slow one keeps its place until all places are taken, another connection is
+/// waiting, and it has had `patience` nanoseconds.
+///
+/// At the deadline this fails with the reason why the last caller that sent a
+/// valid hello was dropped, or `Timeout` when there was none.
+priv fn await_peer(
+    listener: std.os.Fd,
+    local: bloodchat.core.PeerIdentity,
+    expected: bloodchat.core.PeerIdentity,
+    dh_key: bloodchat.crypto.SecretKey,
+    signing_key: bloodchat.crypto.SecretKey,
+    deadline: u64,
+    patience: u64,
+) -> (std.os.Fd, bloodchat.core.SessionKeys) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, bloodchat.crypto.Crypto } fails { P2pError } {
+    let callers = Vec.new_linear<Caller>()
+    defer release_callers(move callers)
+    let refusal = P2pError.Timeout
+    loop {
+        let listening = true
+        let until = deadline
+        if callers.len_linear() >= MAX_CALLERS {
+            let replaceable = std.u64.saturating_add(callers[oldest_caller(callers)].since, patience)
+            listening = std.sys.Clock.now() >= replaceable
+            if !listening { until = std.num.min(deadline, replaceable) }
+        }
+        let ready = wait_callers(listener, listening, callers, until)?
+
+        let kept = Vec.new_linear<Caller>()
+        defer release_callers(move kept)
+        while !callers.is_empty_linear() {
+            let caller = callers.pop_linear() catch { std.NotFound {} => break }
+            if !ready.callers[callers.len_linear()] {
+                kept.push_linear(move caller)
+                continue
+            }
+            match try advance_caller(mut caller, local, expected, dh_key, signing_key) {
+                .Ok(.Some(keys)) => return (take_caller_socket(move caller), keys),
+                .Ok(.None) => kept.push_linear(move caller),
+                .Err(.Theirs(e)) => {
+                    // `output` holds the answer to a valid hello.
+                    if !caller.output.is_empty() { refusal = e }
+                    release_caller(move caller)
+                }
+                .Err(.Ours(e)) => {
+                    release_caller(move caller)
+                    fail e
+                }
+            }
+        }
+        std.mem.swap(mut callers, mut kept)
+        if ready.listener { admit_caller(listener, mut callers)? }
+        if std.sys.Clock.now() >= deadline { fail refusal }
+    }
+}
