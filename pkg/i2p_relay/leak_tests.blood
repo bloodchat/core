@@ -201,10 +201,14 @@ priv struct Script {
     sent: Vec<Vec<u8>>,
     packets: Vec<Vec<u8>>,
     calls: u64,
+    // Senders of the next inbound packets. After these, packets come from the default router port.
+    senders: Vec<std.sys.SocketAddr>,
+    // The limit given to the last connect.
+    dial: Option<std.os.Timespec>,
 }
 
 priv fn script(move replies: Vec<Vec<u8>>, endless: bool, move inbound: Vec<u8>) -> std.sync.Shared<std.sync.Mutex<Script>> {
-    std.sync.Shared.new_mutex(Script { replies, pending: [], endless, down: false, inbound, sent: [], packets: [], calls: 0 })
+    std.sync.Shared.new_mutex(Script { replies, pending: [], endless, down: false, inbound, sent: [], packets: [], calls: 0, senders: [], dial: .None })
 }
 
 priv fn script_fd(s: std.sync.Shared<std.sync.Mutex<Script>>) -> std.os.Fd {
@@ -221,7 +225,8 @@ priv layer ScriptNet(s: std.sync.Shared<std.sync.Mutex<Script>>): std.sys.Net {
     fn listen(_addr: std.sys.SocketAddr, _options: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } { script_fd(s) }
     fn accept(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { script_fd(s) }
     fn accept_nonblocking(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { script_fd(s) }
-    fn connect(_addr: std.sys.SocketAddr, _timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
+    fn connect(_addr: std.sys.SocketAddr, timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
+        s.with_mutex(|mut r: Script| { r.dial = timeout })
         script_up(s)?
         script_fd(s)
     }
@@ -264,7 +269,10 @@ priv layer ScriptNet(s: std.sync.Shared<std.sync.Mutex<Script>>): std.sys.Net {
     fn recv_from(_fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } {
         let got = s.with_mutex(|mut r: Script| { r.inbound.view_of()[..std.num.min(max, r.inbound.len())].to_vec() })
         into.push_bytes(got)
-        std.sys.DatagramInfo { len: got.len(), addr: std.sys.SocketAddr.localhost(DEFAULT_SAM_UDP_PORT) }
+        let from = s.with_mutex(|mut r: Script| {
+            if r.senders.is_empty() { std.sys.SocketAddr.localhost(DEFAULT_SAM_UDP_PORT) } else { r.senders.remove(0) ?? std.sys.SocketAddr.localhost(0) }
+        })
+        std.sys.DatagramInfo { len: got.len(), addr: from }
     }
     fn close(move fd: std.os.Fd) fails { std.sys.IoError } { let _ = std.os.into_raw(move fd) }
 }
@@ -609,14 +617,17 @@ test "a router that is down is never replaced by another address" {
     // 0 to 2: each backend loses its router after opening a stream. 3: the router was never there.
     for case in 0..4 {
         let replies = router_script("", router_key(1, false))
-        if case == 0 { replies = replies.view_of()[5..].to_vec() }
         let log = new_audit()
         defer std.sync.Shared.release_mutex(move log)
         let net = script(move replies, false, [])
         defer std.sync.Shared.release_mutex(move net)
         provide { ScriptNet(net), AuditNet(log), AuditDns(log), std.sys.Poll.Live, std.sys.Clock.Live } {
             match case {
-                0 => { provide { SamRelayBackendForSession(local, "bc-stream", []) } { try_backend(net, peer)? } }
+                0 => {
+                    let session = SamSession.connect(local, "bc", "TRANSIENT")?
+                    defer SamSession.close(move session)
+                    provide { SamRelayBackendForSession(session.link, []) } { try_backend(net, peer)? }
+                }
                 1 => { provide { SamRelayBackendWithOptions(local, "bc", "TRANSIENT", [], []) } { try_backend(net, peer)? } }
                 2 => { provide { SamRelayBackend(local, "bc", "TRANSIENT") } { try_backend(net, peer)? } }
                 _ => {
@@ -702,7 +713,12 @@ test "every entry point refuses a non-loopback router before it opens a socket" 
     let net = script([], false, [])
     defer std.sync.Shared.release_mutex(move net)
     let local = SamEndpoint.default_local()
+    // The shared session exists before the audit starts. Only its address is bad.
+    let ready = script(router_script("", "x"), false, [])
+    defer std.sync.Shared.release_mutex(move ready)
+    let session = provide { ScriptNet(ready), std.sys.Poll.Live, std.sys.Clock.Live } { SamSession.connect(local, "bc", "TRANSIENT")? }
     provide { ScriptNet(net), AuditNet(log), std.sys.Poll.Live, std.sys.Clock.Live } {
+        defer SamSession.close(move session)
         for addr in outside_addrs()? {
             assert !is_loopback_addr(addr)
             let bad_tcp = SamEndpoint { tcp: addr, udp: local.udp }
@@ -716,7 +732,8 @@ test "every entry point refuses a non-loopback router before it opens a socket" 
                 assert refused(try { let s = SamSession.connect(bad, "bc", "TRANSIENT")?; SamSession.close(move s) })
                 assert refused(try { provide { SamRelayBackend(bad, "bc", "TRANSIENT") } {} })
                 assert refused(try { provide { SamRelayBackendWithOptions(bad, "bc", "TRANSIENT", [], []) } {} })
-                assert refused(try { provide { SamRelayBackendForSession(bad, "bc-stream", []) } {} })
+                session.link.with_mutex(|mut l: SamLink| { l.endpoint = bad })
+                assert refused(try { provide { SamRelayBackendForSession(session.link, []) } {} })
             }
         }
     }
@@ -814,7 +831,6 @@ test "the other relay backends and the SAM 3.1 fallback dial only the configured
         let replies = router_script("", router_key(1, false))
         // The backend's stream frame is a send too, so it gets an (unread) reply.
         replies.insert(7, std.bytes.of_str("frame back"))?
-        if case == 0 { replies = replies.view_of()[5..].to_vec() }
         if case == 2 {
             replies[0] = std.bytes.of_str("HELLO REPLY RESULT=OK VERSION=3.1\n")
             let _ = replies.remove(4)?
@@ -826,14 +842,35 @@ test "the other relay backends and the SAM 3.1 fallback dial only the configured
         defer std.sync.Shared.release_mutex(move net)
         let voice = provide { ScriptNet(net), AuditNet(log), AuditDns(log), std.sys.Poll.Live, std.sys.Clock.Live } {
             if case == 0 {
-                provide { SamRelayBackendForSession(local, "bc-stream", []) } { use_backend(peer)? }
+                let session = SamSession.connect(local, "bc", "TRANSIENT")?
+                defer SamSession.close(move session)
+                provide { SamRelayBackendForSession(session.link, []) } { use_backend(peer)? }
             } else {
                 provide { SamRelayBackendWithOptions(local, "bc", "TRANSIENT", [], []) } { use_backend(peer)? }
             }
         }
-        assert voice || case != 1
+        assert voice == (case != 2)
         check_no_leak(log)
-        check_traffic(log, local, if case == 0 { 1 } else { 2 }, if voice { 1 } else { 0 })
+        check_traffic(log, local, 2, if voice { 1 } else { 0 })
+    }
+}
+
+test "a shared session that was closed sends no datagrams and opens no streams" {
+    let peer = peer_addr_from_i2p_destination(router_key(1, false))?
+    let net = script(router_script("", router_key(1, false)), false, [])
+    defer std.sync.Shared.release_mutex(move net)
+    provide { ScriptNet(net), std.sys.Poll.Live, std.sys.Clock.Live } {
+        let session = SamSession.connect(SamEndpoint.default_local(), "bc", "TRANSIENT")?
+        // The compiler refuses to close a session that a layer still borrows, but not with a second handle.
+        let link = session.link.share()
+        defer std.sync.Shared.release_mutex(move link)
+        SamSession.close(move session)
+        net.with_mutex(|mut r: Script| { r.sent = [] })
+        provide { SamRelayBackendForSession(link, []) } {
+            assert (try RelayBackend.send_datagram(peer, "voice")) is .Err(.Closed)
+            assert (try RelayBackend.open_stream(peer)) is .Err(.Closed)
+        }
+        net.with_mutex(|mut r: Script| { assert r.sent.is_empty() })
     }
 }
 
@@ -1017,9 +1054,9 @@ test "no sequence of router replies causes a leak, a second command or an open s
 }
 
 // Mostly the characters that matter to a line protocol, so few cases are wasted.
-priv fn odd_text(mut t: std.Tape, tabs: bool) -> str {
+priv fn odd_text(mut t: std.Tape) -> str {
     let out = std.bytes.Bytes.new()
-    for _ in 0..t.pick(5) { out.push_byte("abcdefgh/~-==\\\" \n\r\t".byte(t.pick(if tabs { 19 } else { 18 }))) }
+    for _ in 0..t.pick(5) { out.push_byte("abcdefgh/~-==\\\" \n\r\t".byte(t.pick(19))) }
     out.to_str() ?? ""
 }
 
@@ -1033,14 +1070,12 @@ priv fn kv(key: str, value: str) -> SamKv { SamKv { key: key.clone(), value: val
 test "an accepted command is one line that carries exactly the given fields" (seed: u64, mut t: std.Tape) {
     let _ = seed
     for _ in 0..100 {
-        let id = odd_text(mut t, true)
-        let dest = odd_text(mut t, true)
-        // Not covered: a tab or another control character in an option value. The codec should
-        // refuse those but accepts them today, which is reported as a bug of its own.
-        let value = odd_text(mut t, false)
+        let id = odd_text(mut t)
+        let dest = odd_text(mut t)
+        let value = odd_text(mut t)
         let id_ok = !id.is_empty() && !has_any(id, " \t\n\r\"=")
         let dest_ok = !dest.is_empty() && !has_any(dest, " \t\n\r\"")
-        let value_ok = !has_any(value, "\n\r")
+        let value_ok = !has_any(value, "\t\n\r")
         let opt: Vec<SamKv> = [kv("opt", value)]
         let (cmd, valid, want): (SamCommand, bool, Vec<SamKv>) = match t.pick(6) {
             0 => (.StreamConnect { id: id.clone(), destination: dest.clone(), silent: false }, id_ok && dest_ok, [kv("ID", id), kv("DESTINATION", dest), kv("SILENT", "false")])
@@ -1064,8 +1099,8 @@ test "an accepted command is one line that carries exactly the given fields" (se
 test "datagram framing keeps the header to its fields and the payload intact" (seed: u64, mut t: std.Tape) {
     let _ = seed
     for _ in 0..100 {
-        let id = odd_text(mut t, true)
-        let dest = odd_text(mut t, true)
+        let id = odd_text(mut t)
+        let dest = odd_text(mut t)
         let payload = t.bytes(16)
         let valid = !id.is_empty() && !dest.is_empty() && !has_any(id, " \t\n\r\"=") && !has_any(dest, " \t\n\r\"")
         let want = std.bytes.Bytes.new()
@@ -1090,5 +1125,302 @@ test "datagram framing keeps the header to its fields and the payload intact" (s
             }
             .Err(_) => { assert !sound }
         }
+    }
+}
+
+test "an option value or a PING payload with a control character is refused" {
+    let refused_bytes: u64 = 0
+    for b in 0..128 {
+        let raw = std.bytes.Bytes.new()
+        raw.push_str("v")
+        raw.push_byte(b.to_u8())
+        raw.push_str("SILENT=true")
+        let text = raw.to_str()?
+        let commands: Vec<SamCommand> = [
+            .Ping { payload: text.clone() },
+            .Pong { payload: text.clone() },
+            .SessionCreatePrimary { id: "bc", destination: "TRANSIENT", options: [kv("k", text)] },
+            .SessionCreateStream { id: "bc", destination: "TRANSIENT", options: [kv("k", text)] },
+            .SessionAddStream { id: "bc", options: [kv("k", text)] },
+            .SessionAddDatagram { id: "bc", host: "127.0.0.1", port: 1, options: [kv("k", text)] },
+        ]
+        let control = b < 32 || b == 127
+        for cmd in commands { assert ((try encode_command(cmd)) is .Err(.InvalidParam)) == control }
+        if control { refused_bytes += 1 }
+    }
+    assert refused_bytes == 33
+    // Text outside ASCII is not a control character.
+    assert (try encode_command(.Ping { payload: "h\u{e9}llo" })) is .Ok(_)
+}
+
+// Opens three streams, closes the second and leaves the other two to the backend.
+priv fn leave_streams_open(peer: bloodchat.core.PeerAddr, broken: bool) needs { RelayBackend } fails { bloodchat.core.TransportError } {
+    let _ = RelayBackend.open_stream(peer)?
+    let second = RelayBackend.open_stream(peer)?
+    let _ = RelayBackend.open_stream(peer)?
+    RelayBackend.close_stream(peer, second)?
+    // Closing it again does nothing.
+    RelayBackend.close_stream(peer, second)?
+    if broken { fail .Backpressure }
+}
+
+test "every relay backend closes its open streams once when it goes out of scope" {
+    let peer = sample_peer()?
+    let local = SamEndpoint.default_local()
+    for case in 0..3 {
+        for broken in [false, true] {
+            let replies = router_script("", "x")
+            replies.truncate(5)
+            for _ in 0..3 {
+                replies.push(std.bytes.of_str("HELLO REPLY RESULT=OK VERSION=3.3\n"))
+                replies.push(std.bytes.of_str("STREAM STATUS RESULT=OK\n"))
+            }
+            let log = new_audit()
+            defer std.sync.Shared.release_mutex(move log)
+            let net = script(move replies, false, [])
+            defer std.sync.Shared.release_mutex(move net)
+            provide { ScriptNet(net), AuditNet(log), std.sys.Poll.Live, std.sys.Clock.Live } {
+                let done: Option<bool> = match case {
+                    0 => {
+                        let session = SamSession.connect(local, "bc", "TRANSIENT")?
+                        defer SamSession.close(move session)
+                        let got: Option<bool> = try { provide { SamRelayBackendForSession(session.link, []) } { leave_streams_open(peer, broken)? }; true }
+                        // The shared session itself stays open: a control and a UDP socket.
+                        log.with_mutex(|mut a: NetAudit| { assert a.open.len() == 2 })
+                        got
+                    }
+                    1 => try { provide { SamRelayBackendWithOptions(local, "bc", "TRANSIENT", [], []) } { leave_streams_open(peer, broken)? }; true }
+                    _ => try { provide { SamRelayBackend(local, "bc", "TRANSIENT") } { leave_streams_open(peer, broken)? }; true }
+                }
+                assert (done is .None) == broken
+            }
+            log.with_mutex(|mut a: NetAudit| { assert a.opened == 5 })
+            check_closed(log)
+        }
+    }
+}
+
+// Answers one client's commands with `replies`, then stays silent until the client hangs up.
+// It waits before each reply, or with `drip` before each byte, for the time at the same place in `waits_ms`.
+priv fn slow_router(raw_tcp: i32, replies: Vec<Vec<u8>>, waits_ms: [i64; 5], drip: bool) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let tcp = std.os.from_raw(raw_tcp)
+    defer std.sys.Net.close_quiet(move tcp)
+    let conn = std.sys.Net.accept(tcp)?
+    defer std.sys.Net.close_quiet(move conn)
+    let got = std.bytes.Bytes.new()
+    for i in 0..replies.len() {
+        let reply = replies[i]
+        got.clear()
+        while !std.text.ends_with(got.to_str() ?? "", "\n") {
+            if (std.sys.Net.recv_upto(conn, mut got, 1) ?? 0) == 0 { return }
+        }
+        let step = if drip { 1 } else { reply.len() }
+        let at: u64 = 0
+        while at < reply.len() {
+            std.sys.Clock.sleep(std.time.millis(waits_ms[i]))
+            if (try std.sys.Net.send(conn, reply.view_of()[at..at + step])) is .Err(_) { return }
+            at += step
+        }
+    }
+    while (std.sys.Net.recv_upto(conn, mut got, 256) ?? 0) > 0 {}
+}
+
+test "one deadline covers the whole session setup, however the router stalls" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        // 0 to 4: silent after that many replies. 5: each reply takes 100 ms. 6: each byte takes 5 ms.
+        // 7: a router without PRIMARY sessions never answers the lookup of our own name.
+        for case in 0..8 {
+            let replies = router_script("", "x")
+            replies.truncate(if case == 7 { 2 } else { std.num.min(case, 5) })
+            if case == 7 { replies[0] = std.bytes.of_str("HELLO REPLY RESULT=OK VERSION=3.1\n") }
+            let wait: i64 = if case == 5 { 100 } else if case == 6 { 5 } else { 0 }
+            let log = new_audit()
+            defer std.sync.Shared.release_mutex(move log)
+            let (endpoint, raw_tcp, raw_udp) = open_router()?
+            std.sys.Net.close_quiet(std.os.from_raw(raw_udp))
+            scope {
+                let router = fork { slow_router(raw_tcp, replies, [wait, wait, wait, wait, wait], case == 6)? }
+                let start = std.sys.Clock.now()
+                let got = provide { AuditNet(log) } {
+                    try { let s = SamSession.connect_with_timeout(endpoint, "bc", "TRANSIENT", [], 250000000)?; SamSession.close(move s) }
+                }
+                let took = std.sys.Clock.now() - start
+                std.tasks.Task.join(move router)?
+                assert got == .Err(.TimedOut)
+                assert took < 5000000000
+            }
+            check_closed(log)
+        }
+    }
+
+    // The dial gets no more than the limit, and never more than ten seconds.
+    for (limit, sec, nsec) in [(1500000000u64, 1i64, 500000000i64), (DEFAULT_SAM_READ_TIMEOUT_NS, 10i64, 0i64)] {
+        let net = script(router_script("", "x"), false, [])
+        defer std.sync.Shared.release_mutex(move net)
+        provide { ScriptNet(net), std.sys.Poll.Live, std.sys.Clock.Live } {
+            SamSession.close(SamSession.connect_with_timeout(SamEndpoint.default_local(), "bc", "TRANSIENT", [], limit)?)
+        }
+        let dial = net.with_mutex(|mut r: Script| { r.dial })
+        assert dial is .Some(d) && d.sec == sec && d.nsec == nsec
+    }
+
+    // No time at all is a timeout, whether the router answers the dial or not.
+    for down in [false, true] {
+        let net = script(router_script("", "x"), false, [])
+        defer std.sync.Shared.release_mutex(move net)
+        net.with_mutex(|mut r: Script| { r.down = down })
+        let got = provide { ScriptNet(net), std.sys.Poll.Live, std.sys.Clock.Live } {
+            try { let s = SamSession.connect_with_timeout(SamEndpoint.default_local(), "bc", "TRANSIENT", [], 0)?; SamSession.close(move s) }
+        }
+        assert got == .Err(.TimedOut)
+    }
+}
+
+test "time the router spends building tunnels is limited apart from the other steps" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        // Limits for the other steps and for SESSION CREATE, its reply's delay, replies, and the result.
+        // A limit as large as the clock allows means no limit.
+        let cases: Vec<(u64, u64, i64, u64, bool)> = [
+            (1000000000, 10000000000, 1300, 5, true),
+            (10000000000, 200000000, 0, 1, false),
+            (200000000, 10000000000, 300, 2, false),
+            (std.u64.MAX, std.u64.MAX, 0, 5, true),
+        ]
+        for (limit, create, delay_ms, count, works) in cases {
+            let replies = router_script("", "x")
+            replies.truncate(count)
+            let (endpoint, raw_tcp, raw_udp) = open_router()?
+            std.sys.Net.close_quiet(std.os.from_raw(raw_udp))
+            scope {
+                let router = fork { slow_router(raw_tcp, replies, [0, delay_ms, 0, 0, 0], false)? }
+                let start = std.sys.Clock.now()
+                let got = try { let s = connect_within(endpoint, "bc", "TRANSIENT", [], limit, .Some(create))?; SamSession.close(move s) }
+                let took = std.sys.Clock.now() - start
+                std.tasks.Task.join(move router)?
+                if works { assert got is .Ok(_) } else { assert got == .Err(.TimedOut) }
+                assert took < 5000000000
+            }
+        }
+    }
+}
+
+test "a datagram is sent only to the destination of the requested peer" {
+    let peer = peer_addr_from_i2p_destination(router_key(1, false))?
+    for value in [router_key(1, false), router_key(0, false), "QQ==", "example.com"] {
+        let replies = router_script("", value)
+        // No stream here, so the lookup follows the setup.
+        let _ = replies.remove(6)?
+        let _ = replies.remove(5)?
+        let net = script(move replies, false, [])
+        defer std.sync.Shared.release_mutex(move net)
+        let sent = provide { ScriptNet(net), std.sys.Poll.Live, std.sys.Clock.Live } {
+            let session = SamSession.connect(SamEndpoint.default_local(), "bc", "TRANSIENT")?
+            defer SamSession.close(move session)
+            try session.send_datagram(peer, "voice")
+        }
+        let packets = net.with_mutex(|mut r: Script| { r.packets.clone() })
+        if value == router_key(1, false) {
+            assert sent is .Ok(_) && packets.len() == 1
+            assert std.bytes.eq(packets[0], "3.0 bc-dgram $value\nvoice")
+        } else {
+            assert sent is .Err(.ProtocolError) && packets.is_empty()
+        }
+    }
+}
+
+test "only packets from the router's exact address are received" {
+    for endpoint in [SamEndpoint.default_local(), SamEndpoint.loopback_v6(7656, 7655)] {
+        let net = script(router_script("", "x"), false, std.bytes.of_str("QQ== FROM_PORT=1\nhi"))
+        defer std.sync.Shared.release_mutex(move net)
+        // The same port at another address, the router's address with another port, then the router twice.
+        net.with_mutex(|mut r: Script| {
+            r.senders = [
+                .V4 { ip: std.sys.Ipv4Addr.from_octets([127u8, 0u8, 0u8, 2u8]), port: 7655 },
+                if endpoint == SamEndpoint.default_local() { SamEndpoint.loopback_v6(7656, 7655).udp } else { SamEndpoint.default_local().udp },
+                endpoint.udp.with_port(7656), endpoint.udp, endpoint.udp,
+            ]
+        })
+        provide { ScriptNet(net), std.sys.Poll.Live, std.sys.Clock.Live } {
+            let session = SamSession.connect(endpoint, "bc", "TRANSIENT")?
+            defer SamSession.close(move session)
+            assert std.bytes.eq(session.recv_datagram(64)?.payload, "hi")
+        }
+        net.with_mutex(|mut r: Script| { assert r.senders == [endpoint.udp] })
+    }
+}
+
+test "a shared session's backend carries voice, and packets from other local programs are skipped" {
+    let log = new_audit()
+    defer std.sync.Shared.release_mutex(move log)
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let stop = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move stop)
+        let (endpoint, raw_tcp, raw_udp) = open_router()?
+        scope {
+            let router = fork { run_router(raw_tcp, raw_udp, stop)? }
+            try {
+                let zero = generate_destination(endpoint)?
+                defer GeneratedDestination.wipe(move zero)
+                let one = generate_destination(endpoint)?
+                defer GeneratedDestination.wipe(move one)
+                let alice = SamSession.connect(endpoint, "alice", router_key(0, true))?
+                defer SamSession.close(move alice)
+                let bob = SamSession.connect(endpoint, "bob", router_key(1, true))?
+                defer SamSession.close(move bob)
+                provide { AuditNet(log), AuditDns(log) } {
+                    provide { ClearnetDirect, SamRelayBackendForSession(alice.link, []), ComposedTransport(.I2pRelayOnly) } {
+                        relayed_traffic(endpoint, zero, one, bob)?
+
+                        // Tasks share the backend. Their lookups must not mix up each other's replies.
+                        let pending = prepare_accept_stream(endpoint, bob.stream_sub_id)?
+                        let accepting = SamAcceptPending.into_raw_fd(move pending)
+                        let to = peer_addr_from_i2p_destination(one.public_dest)?
+                        scope {
+                            let streaming = fork {
+                                let id = RelayBackend.open_stream(to)?
+                                RelayBackend.send_stream(to, id, "forked")?
+                                RelayBackend.close_stream(to, id)?
+                            }
+                            let first = fork { for _ in 0..10 { RelayBackend.send_datagram(to, "task")? } }
+                            let second = fork { for _ in 0..10 { RelayBackend.send_datagram(to, "task")? } }
+                            for _ in 0..10 { assert (alice.naming_lookup(zero.peer_addr.as_str()) ?? "") == zero.public_dest }
+                            let streamed = std.tasks.Task.join(move streaming)
+                            let sent = (std.tasks.Task.join(move first), std.tasks.Task.join(move second))
+                            assert streamed is .Ok(_) && sent.0 is .Ok(_) && sent.1 is .Ok(_)
+                        }
+                        assert std.bytes.eq(read_frame(accepting)?, "forked")
+                        for _ in 0..20 { assert std.bytes.eq(bob.recv_datagram(1000)?.payload, "task") }
+                    }
+                }
+
+                // Another program forges Alice's packets, also one too large for the reader.
+                let stranger = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+                defer std.sys.Net.close_quiet(move stranger)
+                let forged = std.bytes.of_str("${zero.public_dest} FROM_PORT=0 TO_PORT=0\nforged")
+                let large: Vec<u8> = std.Vec.filled(5000, 'A')
+                let none: Vec<u8> = []
+                for packet in [forged, large.clone(), none] {
+                    let _ = std.sys.Net.send_to(stranger, std.sys.SocketAddr.localhost(bob.local_udp_port), packet)?
+                }
+                alice.send_datagram(one.peer_addr, "real")?
+                assert std.bytes.eq(bob.recv_datagram(1000)?.payload, "real")
+                // The router's own packet is still held to the caller's limit.
+                alice.send_datagram(one.peer_addr, large)?
+                assert (try bob.recv_datagram(1000)) is .Err(.IoError)
+                alice.send_datagram(one.peer_addr, "next")?
+                assert std.bytes.eq(bob.recv_datagram(1000)?.payload, "next")
+            } catch {
+                e => {
+                    stop.notify_all()
+                    let _ = std.tasks.Task.join(move router)
+                    fail e
+                }
+            }
+            stop.notify_all()
+            std.tasks.Task.join(move router)?
+        }
+        check_no_leak(log)
+        // Five streams of two connections each, three voice packets and twenty from tasks.
+        check_traffic(log, endpoint, 10, 23)
     }
 }

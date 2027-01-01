@@ -72,9 +72,16 @@ pub fn DmSession.from_session_keys(
 
 /// Completes the initiator side of a 3-flight Hybrid `PQNoise_XX` (`X25519 + ML-KEM-768`)
 /// handshake using `local_id` and expected `peer_pub`, returning the finish flight and live `DmSession`.
+/// Code outside this package takes it apart with `InitiatorFinish.into_parts(move done)`.
 pub linear struct InitiatorFinish {
     pub finish_flight: Vec<u8>,
     pub session: DmSession,
+}
+
+/// Returns the finish flight to send to the peer and the live `DmSession`, which the caller must wipe.
+pub fn InitiatorFinish.into_parts(move done: InitiatorFinish) -> (Vec<u8>, DmSession) {
+    let InitiatorFinish { finish_flight, session } = done
+    (finish_flight, session)
 }
 
 pub fn dm_handshake_start() -> bloodchat.core.Initiator needs { bloodchat.crypto.Crypto } fails { DmError } {

@@ -348,8 +348,9 @@ priv layer MockSamNet(state: std.sync.Shared<std.sync.Mutex<MockSamState>>): std
 }
 
 test "SamSession opens PRIMARY, STREAM, DATAGRAM, accepts streams, hides private key, and resolves destinations" {
-    let peer = sample_peer()?
     let sender_b64 = "QkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQg=="
+    // The router's answer to the lookup is this destination, so the peer must be its owner.
+    let peer = peer_addr_from_i2p_destination(sender_b64)?
     let inbound = std.bytes.of_str("${sender_b64} FROM_PORT=777 TO_PORT=888\nencrypted-dgram")
     let st = std.sync.Shared.new_mutex(MockSamState {
         next_fd: 10,
