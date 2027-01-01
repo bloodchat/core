@@ -153,8 +153,8 @@ priv fn thread_context(role: bloodchat.core.MuxRole, wrong_peer: bool) -> Thread
 }
 
 priv fn run_connect_server(
-    listener_raw: i32,
-    udp_raw: i32,
+    listener: std.os.Fd,
+    udp: std.sync.Channel<std.os.Fd>,
     peer_udp: std.sys.SocketAddr,
     timeout_ns: u64,
     wrong_peer: bool,
@@ -163,14 +163,12 @@ priv fn run_connect_server(
 } fails { P2pError } {
     let context = thread_context(.Responder, wrong_peer)?
     let ThreadContext { local, expected, registry } = context
+    let socket = take_socket(udp)?
     let dh_key = test_secret(4)
     let signing_key = test_secret(2)
-    let listener = std.os.from_raw(listener_raw)
-    defer std.sys.Net.close_quiet(move listener)
-    let udp = std.os.from_raw(udp_raw)
     let conn = PeerConn.accept(
         listener,
-        move udp,
+        move socket,
         peer_udp,
         local,
         expected,
@@ -213,7 +211,7 @@ priv fn run_connect_server(
 
 priv fn run_connect_client(
     tcp_addr: std.sys.SocketAddr,
-    udp_raw: i32,
+    udp: std.sync.Channel<std.os.Fd>,
     peer_udp: std.sys.SocketAddr,
     timeout_ns: u64,
     wrong_peer: bool,
@@ -222,11 +220,12 @@ priv fn run_connect_client(
 } fails { P2pError } {
     let context = thread_context(.Initiator, wrong_peer)?
     let ThreadContext { local, expected, registry } = context
+    let socket = take_socket(udp)?
     let dh_key = test_secret(3)
     let signing_key = test_secret(1)
     let conn = PeerConn.connect(
         tcp_addr,
-        std.os.from_raw(udp_raw),
+        move socket,
         peer_udp,
         local,
         expected,
@@ -267,18 +266,32 @@ priv fn run_connect_client(
     assert packets.len() == 1 && std.bytes.eq(packets[0], "server-dgram")
 }
 
-priv fn open_loopback_listener_raw(addr: std.sys.SocketAddr) -> (i32, u16) needs { std.sys.Net } fails { std.sys.IoError } {
+priv fn open_loopback_listener(addr: std.sys.SocketAddr) -> (std.os.Fd, u16) needs { std.sys.Net } fails { std.sys.IoError } {
     let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true })?
     errdefer std.sys.Net.close_quiet(move listener)
     let port = std.sys.Net.local_port(listener)?
-    (std.os.into_raw(move listener), port)
+    (move listener, port)
 }
 
-priv fn bind_loopback_udp_raw(addr: std.sys.SocketAddr) -> (i32, u16) needs { std.sys.Net } fails { P2pError, std.sys.IoError } {
+/// Binds a UDP socket and puts it in `to`, because a task can't take a socket
+/// from outside by itself.
+priv fn bind_loopback_udp(addr: std.sys.SocketAddr, to: std.sync.Channel<std.os.Fd>) -> u16 needs { std.sys.Net } fails { P2pError, std.sys.IoError } {
     let fd = bind_udp(addr)?
     errdefer std.sys.Net.close_quiet(move fd)
     let port = std.sys.Net.local_port(fd)?
-    (std.os.into_raw(move fd), port)
+    match move to.send(move fd) {
+        .Ok(_) => {}
+        .Err(.Full { item }) | .Err(.Closed { item }) => std.sys.Net.close_quiet(move item)
+    }
+    port
+}
+
+priv fn take_socket(from: std.sync.Channel<std.os.Fd>) -> std.os.Fd fails { P2pError } {
+    from.recv() catch { std.sync.ChannelClosed {} => fail .Disconnected }
+}
+
+priv fn close_untaken(move left: std.sync.Channel<std.os.Fd>) needs { std.sys.Net } {
+    std.sync.Channel.close_drain(move left) { move fd => std.sys.Net.close_quiet(move fd) }
 }
 
 @derive(Copy)
@@ -316,9 +329,14 @@ test "live connect and accept run the real ML-KEM-768 handshake and refuse a wro
                 ip: std.sys.Ipv4Addr.LOCALHOST,
                 port: 0,
             }
-            let (raw_listener, tcp_port) = open_loopback_listener_raw(loopback)?
-            let (raw_server_udp, server_udp_port) = bind_loopback_udp_raw(loopback)?
-            let (raw_client_udp, client_udp_port) = bind_loopback_udp_raw(loopback)?
+            let (listener, tcp_port) = open_loopback_listener(loopback)?
+            defer std.sys.Net.close_quiet(move listener)
+            let server_udp = std.sync.Channel.new<std.os.Fd>(1)
+            defer close_untaken(move server_udp)
+            let server_udp_port = bind_loopback_udp(loopback, server_udp)?
+            let client_udp = std.sync.Channel.new<std.os.Fd>(1)
+            defer close_untaken(move client_udp)
+            let client_udp_port = bind_loopback_udp(loopback, client_udp)?
             let tcp_addr = std.sys.SocketAddr.V4 {
                 ip: std.sys.Ipv4Addr.LOCALHOST,
                 port: tcp_port,
@@ -349,8 +367,8 @@ test "live connect and accept run the real ML-KEM-768 handshake and refuse a wro
                         ForwardedKem(0, requests, server_replies),
                     } {
                         run_connect_server(
-                            raw_listener,
-                            raw_server_udp,
+                            listener,
+                            server_udp,
                             client_udp_addr,
                             CONNECT_TIMEOUT_NS,
                             case is .AcceptExpectsAnother,
@@ -365,7 +383,7 @@ test "live connect and accept run the real ML-KEM-768 handshake and refuse a wro
                     } {
                         run_connect_client(
                             tcp_addr,
-                            raw_client_udp,
+                            client_udp,
                             server_udp_addr,
                             CONNECT_TIMEOUT_NS,
                             case is .ConnectExpectsAnother,

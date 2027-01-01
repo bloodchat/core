@@ -32,7 +32,7 @@ An agent may claim a task, implement it, open a PR, and submit it for review. An
 
 ## 4. BloodChat Engineering Rules
 
-- **Target language:** [Blood](https://github.com/anomalyco/blood) (`v0.0.25+`), sans-I/O core (`needs` / `provide`).
+- **Target language:** [Blood](https://github.com/anomalyco/blood) (`v0.0.29+`), sans-I/O core (`needs` / `provide`).
 - **Crypto isolation:** Never call host crypto or `std.crypto` directly from protocol state machines; always go through `service Crypto`.
 - **Resource safety:** Wrap sockets (`std.os.Fd`) and secret key buffers in `linear struct` types so cleanup/wiping is enforced at compile time.
 - **No direct OS I/O in `pkg/core` or extensions:** All network, storage, and clock access must go through `service Transport`, `service Store`, and `std.sys.Clock` so deterministic `SimNet` tests run offline.
