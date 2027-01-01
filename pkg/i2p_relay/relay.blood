@@ -77,9 +77,9 @@ priv fn loopback_host_str(addr: std.sys.SocketAddr) -> str {
     }
 }
 
-priv fn read_sam_line_with_timeout(
+priv fn read_sam_line_until(
     fd: std.os.Fd,
-    timeout_ns: u64,
+    deadline: u64,
 ) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { SamError } {
     let buf = std.bytes.Bytes.new()
     let chunk = std.bytes.Bytes.new()
@@ -101,7 +101,6 @@ priv fn read_sam_line_with_timeout(
         return buf.into_vec()
     }
 
-    let deadline = std.sys.Clock.now() + timeout_ns
     let poller = std.sys.Poll.open() catch { std.sys.IoError { .. } => fail .IoError }
     defer { let _ = try std.sys.Poll.close(mut poller) }
     std.sys.Poll.register(
@@ -138,14 +137,14 @@ priv fn read_sam_line_with_timeout(
     buf.into_vec()
 }
 
-priv fn send_sam_command_timeout(
+priv fn send_sam_command_until(
     fd: std.os.Fd,
     cmd: SamCommand,
-    timeout_ns: u64,
+    deadline: u64,
 ) -> SamReply needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { SamError } {
     let wire = encode_command(cmd)?
     std.sys.Net.send(fd, wire) catch { std.sys.IoError { .. } => fail .IoError }
-    let line = read_sam_line_with_timeout(fd, timeout_ns)?
+    let line = read_sam_line_until(fd, deadline)?
     parse_reply_line(line)?
 }
 
@@ -153,7 +152,7 @@ priv fn send_sam_command(
     fd: std.os.Fd,
     cmd: SamCommand,
 ) -> SamReply needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { SamError } {
-    send_sam_command_timeout(fd, cmd, DEFAULT_SAM_READ_TIMEOUT_NS)?
+    send_sam_command_until(fd, cmd, std.sys.Clock.now() + DEFAULT_SAM_READ_TIMEOUT_NS)?
 }
 
 /// Linear handle to an open SAMv3.3 relayed stream socket.
@@ -216,7 +215,11 @@ pub fn generate_destination(endpoint: SamEndpoint) -> GeneratedDestination needs
 
 /// Resolves an I2P name (`.b32.i2p`, `ME`, or `.i2p`) to its full Base64 destination via `NAMING LOOKUP`.
 pub fn naming_lookup_on(fd: std.os.Fd, name: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { SamError } {
-    let reply = send_sam_command(fd, .NamingLookup { name: name.clone() })?
+    naming_lookup_until(fd, name, std.sys.Clock.now() + DEFAULT_SAM_READ_TIMEOUT_NS)?
+}
+
+priv fn naming_lookup_until(fd: std.os.Fd, name: str, deadline: u64) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { SamError } {
+    let reply = send_sam_command_until(fd, .NamingLookup { name: name.clone() }, deadline)?
     if reply.verb != "NAMING" || reply.subverb != "REPLY" { fail .ProtocolError }
     reply.require_ok()?
     let .Some(val) = reply.get("VALUE") else { fail .ProtocolError }
@@ -258,7 +261,8 @@ pub fn SamSession.connect_with_options(
     SamSession.connect_with_timeout(endpoint, primary_id, destination, options, DEFAULT_SAM_READ_TIMEOUT_NS)?
 }
 
-/// Connects to a local loopback SAMv3.3 (or SAM 3.1 fallback) router with explicit options and read deadline.
+/// Connects to a local loopback SAMv3.3 (or SAM 3.1 fallback) router with explicit options.
+/// `read_timeout_ns` limits the whole setup, from dialing the router to its last reply.
 pub fn SamSession.connect_with_timeout(
     endpoint: SamEndpoint,
     primary_id: str,
@@ -269,10 +273,13 @@ pub fn SamSession.connect_with_timeout(
     validate_loopback(endpoint.tcp)?
     validate_loopback(endpoint.udp)?
 
-    let control_fd = std.sys.Net.connect(endpoint.tcp, sam_connect_timeout()) catch { std.sys.IoError { .. } => fail .IoError }
+    let deadline = std.sys.Clock.now() + read_timeout_ns
+    let dial_ns = std.num.min(read_timeout_ns, 10000000000)
+    let dial_timeout = std.os.Timespec { sec: (dial_ns / 1000000000).to_i64(), nsec: (dial_ns % 1000000000).to_i64() }
+    let control_fd = std.sys.Net.connect(endpoint.tcp, .Some(dial_timeout)) catch { std.sys.IoError { .. } => fail .IoError }
     errdefer std.sys.Net.close_quiet(move control_fd)
 
-    let hello = send_sam_command_timeout(control_fd, .Hello { min: "3.1", max: "3.3" }, read_timeout_ns)?
+    let hello = send_sam_command_until(control_fd, .Hello { min: "3.1", max: "3.3" }, deadline)?
     if hello.verb != "HELLO" || hello.subverb != "REPLY" { fail .ProtocolError }
     hello.require_ok()?
     let negotiated_version = hello.get("VERSION") ?? "3.3"
@@ -282,19 +289,19 @@ pub fn SamSession.connect_with_timeout(
     let datagram_sub_id = "${primary_id}-dgram"
 
     let create_reply = if supports_primary {
-        send_sam_command_timeout(control_fd, .SessionCreatePrimary {
+        send_sam_command_until(control_fd, .SessionCreatePrimary {
             id: primary_id.clone(),
             destination: destination.clone(),
             options: options.clone(),
-        }, read_timeout_ns)?
+        }, deadline)?
     } else {
         // SAM 3.1 / 3.2 routers (e.g. i2pd 2.49) do not support STYLE=PRIMARY;
         // open a STYLE=STREAM session directly with the same destination.
-        send_sam_command_timeout(control_fd, .SessionCreateStream {
+        send_sam_command_until(control_fd, .SessionCreateStream {
             id: stream_sub_id.clone(),
             destination: destination.clone(),
             options: options.clone(),
-        }, read_timeout_ns)?
+        }, deadline)?
     }
     if create_reply.verb != "SESSION" || create_reply.subverb != "STATUS" { fail .ProtocolError }
     create_reply.require_ok()?
@@ -302,9 +309,14 @@ pub fn SamSession.connect_with_timeout(
     let local_private_dest = std.bytes.of_str(priv_dest_str)
 
     // Query the public destination via NAMING LOOKUP NAME=ME so the private key is never exposed.
-    let local_public_dest = match try naming_lookup_on(control_fd, "ME") {
+    let local_public_dest = match try naming_lookup_until(control_fd, "ME", deadline) {
         .Ok(pub_dest) => pub_dest
         .Err(_) => ""
+    }
+    // A late answer would be taken for the reply to the next command.
+    if std.sys.Clock.now() >= deadline {
+        local_private_dest.zeroize()
+        fail .TimedOut
     }
     let local_addr: Option<bloodchat.core.PeerAddr> = if !local_public_dest.is_empty() {
         match try peer_addr_from_i2p_destination(local_public_dest) {
@@ -316,10 +328,10 @@ pub fn SamSession.connect_with_timeout(
     }
 
     if supports_primary {
-        let stream_reply = send_sam_command(control_fd, .SessionAddStream {
+        let stream_reply = send_sam_command_until(control_fd, .SessionAddStream {
             id: stream_sub_id.clone(),
             options: [],
-        })?
+        }, deadline)?
         if stream_reply.verb != "SESSION" || stream_reply.subverb != "STATUS" {
             local_private_dest.zeroize()
             fail .ProtocolError
@@ -362,12 +374,12 @@ pub fn SamSession.connect_with_timeout(
     }
 
     if supports_primary {
-        let dgram_reply = send_sam_command(control_fd, .SessionAddDatagram {
+        let dgram_reply = send_sam_command_until(control_fd, .SessionAddDatagram {
             id: datagram_sub_id.clone(),
             host: loopback_host_str(endpoint.udp),
             port: local_udp_port,
             options: [],
-        })?
+        }, deadline)?
         if dgram_reply.verb != "SESSION" || dgram_reply.subverb != "STATUS" {
             local_private_dest.zeroize()
             fail .ProtocolError
@@ -500,7 +512,7 @@ pub fn finish_accept_stream_raw(raw_fd: i32) -> SamStream needs { std.sys.Net, s
     let fd = std.os.from_raw(raw_fd)
     errdefer std.sys.Net.close_quiet(move fd)
 
-    let peer_line = read_sam_line_with_timeout(fd, DEFAULT_SAM_ACCEPT_TIMEOUT_NS)?
+    let peer_line = read_sam_line_until(fd, std.sys.Clock.now() + DEFAULT_SAM_ACCEPT_TIMEOUT_NS)?
     let end = peer_line.len()
     if end > 0 && peer_line[end - 1] == '\n' { end -= 1 }
     if end > 0 && peer_line[end - 1] == '\r' { end -= 1 }

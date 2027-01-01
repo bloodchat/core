@@ -201,10 +201,14 @@ priv struct Script {
     sent: Vec<Vec<u8>>,
     packets: Vec<Vec<u8>>,
     calls: u64,
+    // Senders of the next inbound packets. After these, packets come from the default router port.
+    senders: Vec<std.sys.SocketAddr>,
+    // The limit given to the last connect.
+    dial: Option<std.os.Timespec>,
 }
 
 priv fn script(move replies: Vec<Vec<u8>>, endless: bool, move inbound: Vec<u8>) -> std.sync.Shared<std.sync.Mutex<Script>> {
-    std.sync.Shared.new_mutex(Script { replies, pending: [], endless, down: false, inbound, sent: [], packets: [], calls: 0 })
+    std.sync.Shared.new_mutex(Script { replies, pending: [], endless, down: false, inbound, sent: [], packets: [], calls: 0, senders: [], dial: .None })
 }
 
 priv fn script_fd(s: std.sync.Shared<std.sync.Mutex<Script>>) -> std.os.Fd {
@@ -221,7 +225,8 @@ priv layer ScriptNet(s: std.sync.Shared<std.sync.Mutex<Script>>): std.sys.Net {
     fn listen(_addr: std.sys.SocketAddr, _options: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } { script_fd(s) }
     fn accept(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { script_fd(s) }
     fn accept_nonblocking(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { script_fd(s) }
-    fn connect(_addr: std.sys.SocketAddr, _timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
+    fn connect(_addr: std.sys.SocketAddr, timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
+        s.with_mutex(|mut r: Script| { r.dial = timeout })
         script_up(s)?
         script_fd(s)
     }
@@ -264,7 +269,10 @@ priv layer ScriptNet(s: std.sync.Shared<std.sync.Mutex<Script>>): std.sys.Net {
     fn recv_from(_fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } {
         let got = s.with_mutex(|mut r: Script| { r.inbound.view_of()[..std.num.min(max, r.inbound.len())].to_vec() })
         into.push_bytes(got)
-        std.sys.DatagramInfo { len: got.len(), addr: std.sys.SocketAddr.localhost(DEFAULT_SAM_UDP_PORT) }
+        let from = s.with_mutex(|mut r: Script| {
+            if r.senders.is_empty() { std.sys.SocketAddr.localhost(DEFAULT_SAM_UDP_PORT) } else { r.senders.remove(0) ?? std.sys.SocketAddr.localhost(0) }
+        })
+        std.sys.DatagramInfo { len: got.len(), addr: from }
     }
     fn close(move fd: std.os.Fd) fails { std.sys.IoError } { let _ = std.os.into_raw(move fd) }
 }
@@ -1114,4 +1122,66 @@ test "an option value or a PING payload with a control character is refused" {
     assert refused_bytes == 33
     // Text outside ASCII is not a control character.
     assert (try encode_command(.Ping { payload: "h\u{e9}llo" })) is .Ok(_)
+}
+
+// Answers one client's commands with `replies`, then stays silent until the client hangs up.
+// It waits before each reply, or with `drip` before each byte.
+priv fn slow_router(raw_tcp: i32, replies: Vec<Vec<u8>>, wait_ms: i64, drip: bool) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let tcp = std.os.from_raw(raw_tcp)
+    defer std.sys.Net.close_quiet(move tcp)
+    let conn = std.sys.Net.accept(tcp)?
+    defer std.sys.Net.close_quiet(move conn)
+    let got = std.bytes.Bytes.new()
+    for reply in replies {
+        got.clear()
+        while !std.text.ends_with(got.to_str() ?? "", "\n") {
+            if (std.sys.Net.recv_upto(conn, mut got, 1) ?? 0) == 0 { return }
+        }
+        let step = if drip { 1 } else { reply.len() }
+        let at: u64 = 0
+        while at < reply.len() {
+            std.sys.Clock.sleep(std.time.millis(wait_ms))
+            if (try std.sys.Net.send(conn, reply.view_of()[at..at + step])) is .Err(_) { return }
+            at += step
+        }
+    }
+    while (std.sys.Net.recv_upto(conn, mut got, 256) ?? 0) > 0 {}
+}
+
+test "one deadline covers the whole session setup, however the router stalls" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        // 0 to 4: silent after that many replies. 5: each reply takes 100 ms. 6: each byte takes 5 ms.
+        for case in 0..7 {
+            let replies = router_script("", "x")
+            replies.truncate(std.num.min(case, 5))
+            let wait_ms: i64 = if case == 5 { 100 } else if case == 6 { 5 } else { 0 }
+            let log = new_audit()
+            defer std.sync.Shared.release_mutex(move log)
+            let (endpoint, raw_tcp, raw_udp) = open_router()?
+            std.sys.Net.close_quiet(std.os.from_raw(raw_udp))
+            scope {
+                let router = fork { slow_router(raw_tcp, replies, wait_ms, case == 6)? }
+                let start = std.sys.Clock.now()
+                let got = provide { AuditNet(log) } {
+                    try { let s = SamSession.connect_with_timeout(endpoint, "bc", "TRANSIENT", [], 250000000)?; SamSession.close(move s) }
+                }
+                let took = std.sys.Clock.now() - start
+                std.tasks.Task.join(move router)?
+                assert got == .Err(.TimedOut)
+                assert took < 5000000000
+            }
+            check_closed(log)
+        }
+    }
+
+    // The dial gets no more than the limit, and never more than ten seconds.
+    for (limit, sec, nsec) in [(1500000000u64, 1i64, 500000000i64), (DEFAULT_SAM_READ_TIMEOUT_NS, 10i64, 0i64)] {
+        let net = script(router_script("", "x"), false, [])
+        defer std.sync.Shared.release_mutex(move net)
+        provide { ScriptNet(net), std.sys.Poll.Live, std.sys.Clock.Live } {
+            SamSession.close(SamSession.connect_with_timeout(SamEndpoint.default_local(), "bc", "TRANSIENT", [], limit)?)
+        }
+        let dial = net.with_mutex(|mut r: Script| { r.dial })
+        assert dial is .Some(d) && d.sec == sec && d.nsec == nsec
+    }
 }
