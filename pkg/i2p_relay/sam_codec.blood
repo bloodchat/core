@@ -21,6 +21,7 @@ pub enum SamError {
     TimedOut,
     Closed,
     /// The router ended the session or closed its control connection. Connect again to go on.
+    /// `reason` is at most 200 characters of printable ASCII, and may be the router's own text.
     SessionLost { reason: str },
     IoError,
 }
@@ -70,16 +71,11 @@ pub fn SamReply.get(reply: SamReply, key: str) -> Option<str> {
     .None
 }
 
-// Takes a private key out of the reply and wipes it there.
-priv fn take_secret(mut reply: SamReply, key: str) -> Option<Vec<u8>> {
+// Wipes the value of a field that holds a private key.
+priv fn wipe_field(mut reply: SamReply, key: str) {
     for i in 0..reply.params.len() {
-        if reply.params[i].key == key {
-            let secret = std.bytes.of_str(reply.params[i].value)
-            std.text.zeroize(mut reply.params[i].value)
-            return .Some(secret)
-        }
+        if reply.params[i].key == key { std.text.zeroize(mut reply.params[i].value) }
     }
-    .None
 }
 
 pub fn SamReply.is_ok(reply: SamReply) -> bool {

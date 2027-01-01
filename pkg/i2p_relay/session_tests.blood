@@ -18,6 +18,8 @@ priv struct Habits {
     mute: str,
     hold_connect: bool,
     hang_up: bool,
+    // Reads nothing from connections any more.
+    deaf: bool,
     // A stream from peer 1 reaches the last STREAM ACCEPT.
     arrive: bool,
     // What the router has seen.
@@ -33,7 +35,7 @@ priv struct Habits {
 
 priv fn habits(dialect: Dialect) -> std.sync.Shared<std.sync.Mutex<Habits>> {
     std.sync.Shared.new_mutex(Habits {
-        dialect, idle_ns: std.u64.MAX, before_reply: [], push: [], mute: "", hold_connect: false, hang_up: false, arrive: false,
+        dialect, idle_ns: std.u64.MAX, before_reply: [], push: [], mute: "", hold_connect: false, hang_up: false, deaf: false, arrive: false,
         lookups: [], pongs: [], pings: 0, gave_up: false, connects: 0, streams_ended: 0, packets: [], client_udp: 0,
     })
 }
@@ -129,6 +131,7 @@ priv fn run_habits(tcp: std.os.Fd, udp: std.os.Fd, stop: std.sync.WaitFlag, st: 
                 st.with_mutex(|mut h: Habits| { h.packets.push(raw.view_of().to_vec()) })
                 continue
             }
+            if st.with_mutex(|mut h: Habits| { h.deaf }) { std.sys.Clock.sleep(std.time.millis(1)); continue }
             let at = ev.token.raw - 2
             let .Some(fd) = conns.remove(at) else { continue }
             let got = std.bytes.Bytes.new()
@@ -316,8 +319,11 @@ test "a session works with the replies of i2pd and of Java I2P" {
 }
 
 test "a private key in a router's reply is wiped and never part of an error" {
-    let reply = parse_reply_line("SESSION STATUS RESULT=I2P_ERROR DESTINATION=UFJJVjA= MESSAGE=\"no\"\n")?
-    assert take_secret(mut reply, "DESTINATION") is .Some(key) && std.bytes.eq(key, "UFJJVjA=")
+    let line = std.bytes.of_str("SESSION STATUS RESULT=I2P_ERROR DESTINATION=UFJJVjA= MESSAGE=\"no\"\n")
+    let reply = parse_and_wipe(mut line)?
+    for b in line { assert b == 0 }
+    assert reply.get("DESTINATION") == .Some("UFJJVjA=")
+    wipe_field(mut reply, "DESTINATION")
     assert reply.get("DESTINATION") == .Some("")
     assert (try reply.require_ok()) == .Err(.ResultError { code: "I2P_ERROR", message: "no" })
 }
@@ -334,7 +340,7 @@ test "unexpected lines never shift the replies to lookups" {
             defer SamSession.close(move session)
             assert session.local_public_dest == router_key(0, false)
             for first in [
-                "PING 1799\n", "PING\n", "PONG\n", "NAMING REPLY RESULT=OK NAME=${peer.as_str()}x VALUE=${router_key(0, false)}\n",
+                "PING 1799\n", "PING ${std.text.repeat("9", MAX_PING_TEXT + 1)}\n", "PING\n", "PONG\n", "NAMING REPLY RESULT=OK NAME=${peer.as_str()}x VALUE=${router_key(0, false)}\n",
                 "NAMING REPLY RESULT=KEY_NOT_FOUND NAME=ME\n", "NAMING REPLY RESULT=OK VALUE=QQ==\n", "what is this\n", "\n", "SESSION STATUS RESULT=OK\n",
             ] {
                 st.with_mutex(|mut h: Habits| { h.before_reply = [first.clone()] })
@@ -375,7 +381,7 @@ test "an option value that routers read differently is refused by name" {
     assert (try encode_sam_datagram("bc\\", "QQ==", "x")) is .Err(.InvalidParam)
 }
 
-test "datagrams look up a peer at most once, and a known peer never" {
+test "datagrams look up a peer at most once and a known peer never, and nothing goes to a wrong destination" {
     let peer = peer_addr_from_i2p_destination(router_key(1, false))?
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
         for known in [false, true] {
@@ -400,7 +406,13 @@ test "datagrams look up a peer at most once, and a known peer never" {
                 let other = peer_addr_from_i2p_destination(numbered_dest(1))?
                 provide { SamRelayBackendForSession(session.link, [kv(other.as_str(), router_key(1, false))]) } {
                     for _ in 0..2 { assert (try RelayBackend.send_datagram(other, "voice")) is .Err(.Unreachable) }
+                    assert (try RelayBackend.open_stream(other)) is .Err(.Unreachable)
                 }
+                assert (try { let s = session.open_stream_dest(other, router_key(1, false))?; SamStream.close(move s) }) is .Err(.ProtocolError)
+                assert (try { let s = open_stream_on(endpoint, "bc-stream", other, router_key(1, false))?; SamStream.close(move s) }) is .Err(.ProtocolError)
+                st.with_mutex(|mut h: Habits| { assert h.connects == 0 })
+                SamStream.close(move session.open_stream_dest(peer, router_key(1, false))?)
+                st.with_mutex(|mut h: Habits| { assert h.connects == 1 })
                 assert session.link.with_mutex(|mut l: SamLink| { l.dests.len() }) == 1
             }?
             st.with_mutex(|mut h: Habits| { assert h.packets.len() == 6 })
@@ -611,4 +623,207 @@ test "a stream that was being opened when the session closed is closed, not retu
             }
         }?
     }
+}
+
+test "a peer that the router can't resolve is looked up only now and then" {
+    let name = peer_addr_from_i2p_destination(numbered_dest(1))?
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        for dialect in [Dialect.I2pd, Dialect.Java] {
+            let st = habits(dialect)
+            defer std.sync.Shared.release_mutex(move st)
+            with_router(st) { endpoint =>
+                let session = SamSession.connect(endpoint, "bc", "TRANSIENT")?
+                defer SamSession.close(move session)
+                for _ in 0..5 { session.send_datagram(name, "voice")? }
+                assert seen(st) { h => h.packets.len() == 5 }
+                st.with_mutex(|mut h: Habits| {
+                    assert h.lookups.len() == 2
+                    for packet in h.packets { assert std.bytes.eq(packet, "3.0 bc-dgram ${name.as_str()}\nvoice") }
+                })
+                // A name isn't its own destination.
+                session.link.with_mutex(|mut l: SamLink| { assert l.dests.is_empty() && l.unknown.len() == 1 })
+
+                // One that waited while another task asked doesn't ask again.
+                let control = session.link.with_mutex(|mut l: SamLink| { l.control.share() })
+                let second = control.with_mutex(|mut c: SamControl| { try locked_lookup(mut c, session.link, name.as_str(), std.u64.MAX, true) })
+                release_control(move control)
+                assert second == .Ok(name.as_str())
+                st.with_mutex(|mut h: Habits| { assert h.lookups.len() == 2 })
+
+                // Later the router is asked again. Only so many names are kept.
+                session.link.with_mutex(|mut l: SamLink| {
+                    l.unknown = []
+                    for n in 0..MAX_REMEMBERED_DESTS { l.unknown.push(UnknownPeer { name: "peer $n", until: std.u64.MAX }) }
+                    l.unknown.push(UnknownPeer { name: name.as_str(), until: 1 })
+                })
+                session.send_datagram(name, "voice")?
+                st.with_mutex(|mut h: Habits| { assert h.lookups.len() == 3 })
+                session.link.with_mutex(|mut l: SamLink| { assert l.unknown.len() == MAX_REMEMBERED_DESTS && l.unknown[0].name == "peer 1" })
+
+                // A destination that the app knows comes first.
+                provide { SamRelayBackendForSession(session.link, [kv(name.as_str(), numbered_dest(1))]) } { RelayBackend.send_datagram(name, "known")? }
+                assert seen(st) { h => h.packets.len() == 7 }
+                st.with_mutex(|mut h: Habits| {
+                    assert h.lookups.len() == 3 && std.bytes.eq(h.packets[6], "3.0 bc-dgram ${numbered_dest(1)}\nknown")
+                })
+            }?
+        }
+    }
+}
+
+// Waits until `n` lookups run or wait for their turn.
+priv fn all_asking(link: std.sync.Shared<std.sync.Mutex<SamLink>>, n: u64) -> bool needs { std.sys.Clock } {
+    let give_up = std.sys.Clock.now() + 5000000000
+    while std.sys.Clock.now() < give_up {
+        if link.with_mutex(|mut l: SamLink| { std.sync.Shared.strong_count(l.control) }) == n + 1 { return true }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    false
+}
+
+test "closing a session ends all its lookups at once and starts no other" {
+    let slow = peer_addr_from_i2p_destination(numbered_dest(1))?.as_str()
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let st = habits(.Java)
+        defer std.sync.Shared.release_mutex(move st)
+        st.with_mutex(|mut h: Habits| { h.mute = slow.clone() })
+        with_router(st) { endpoint =>
+            let session = SamSession.connect(endpoint, "bc", "TRANSIENT")?
+            let link = session.link.share()
+            defer SamLink.release(move link)
+            scope {
+                let first = fork { link_lookup(link, slow, 20000000000, false)? }
+                let asked = seen(st) { h => h.lookups.len() == 2 }
+
+                // The wait for the first one counts.
+                let start = std.sys.Clock.now()
+                let waited = try link_lookup(link, "ME", 300000000, false)
+                let wait_took = std.sys.Clock.now() - start
+
+                let second = fork { link_lookup(link, "a.i2p", 20000000000, false)? }
+                let third = fork { link_lookup(link, "b.i2p", 20000000000, true)? }
+                let fourth = fork { link_lookup(link, slow, 20000000000, true)? }
+                let queued = all_asking(link, 4)
+                let closing = std.sys.Clock.now()
+                SamSession.close(move session)
+                let close_took = std.sys.Clock.now() - closing
+                for got in [std.tasks.Task.join(move first), std.tasks.Task.join(move second), std.tasks.Task.join(move third), std.tasks.Task.join(move fourth)] {
+                    assert got is .Err(.Closed)
+                }
+                assert asked && waited == .Err(.TimedOut) && wait_took < 2000000000
+                assert queued && close_took < 2000000000
+            }
+            st.with_mutex(|mut h: Habits| { assert h.lookups.len() == 2 })
+        }?
+
+        // Its turn can come just after the session was closed.
+        with_router(st) { endpoint =>
+            let session = SamSession.connect(endpoint, "bc", "TRANSIENT")?
+            defer SamSession.close(move session)
+            let control = session.link.with_mutex(|mut l: SamLink| { l.control.share() })
+            end_link(session.link, .Closed)
+            let got = control.with_mutex(|mut c: SamControl| { try locked_lookup(mut c, session.link, "ME", std.u64.MAX, false) })
+            release_control(move control)
+            assert got == .Err(.Closed)
+        }?
+        st.with_mutex(|mut h: Habits| { assert h.lookups.len() == 3 })
+    }
+}
+
+// Sends until the router's side takes no more. The system may still find room for a few bytes later.
+priv fn fill(c: SamControl) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let .Some(fd) = c.fd else { return false }
+    // When a long line doesn't fit any more, shorter ones still do.
+    for size in [16000u64, 1000u64, 1u64] {
+        let text = std.text.repeat("9", size)
+        let full = false
+        for _ in 0..100000 {
+            match try send_line(fd, .Ping { payload: text.clone() }, deadline_in(200000000)) {
+                .Ok(_) => {}
+                .Err(e) => { full = e == .TimedOut; break }
+            }
+        }
+        if !full { return false }
+    }
+    true
+}
+
+test "a router that stops reading ends the session instead of blocking it" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        // 0: it sends PINGs. 1: the app looks up a name.
+        for case in 0..2 {
+            let st = habits(.Java)
+            defer std.sync.Shared.release_mutex(move st)
+            with_router(st) { endpoint =>
+                let session = SamSession.connect(endpoint, "bc", "TRANSIENT")?
+                errdefer SamSession.close(move session)
+                st.with_mutex(|mut h: Habits| { h.deaf = true })
+                let control = session.link.with_mutex(|mut l: SamLink| { l.control.share() })
+                let full = control.with_mutex(|mut c: SamControl| { fill(c) })
+                release_control(move control)
+                let start = std.sys.Clock.now()
+                let got: Result<(), SamError> = if case == 0 {
+                    st.with_mutex(|mut h: Habits| { h.push = [std.text.repeat("PING ${std.text.repeat("5", MAX_PING_TEXT)}\n", 3000)] })
+                    try { let _ = session.recv_datagram(64, 20000000000)? }
+                } else {
+                    try { let _ = session.naming_lookup(std.text.repeat("x", 16000))? }
+                }
+                SamSession.close(move session)
+                let took = std.sys.Clock.now() - start
+                assert full && got == .Err(.SessionLost { reason: "the router stopped reading" })
+                assert took >= SEND_NS && took < 5 * SEND_NS
+            }?
+        }
+    }
+}
+
+test "the reason of a lost session is short and printable" {
+    let long = std.text.repeat("a", 500)
+    assert session_end(parse_reply_line("SESSION STATUS RESULT=I2P_ERROR MESSAGE=\"$long\"\n")?) == .Some(std.text.repeat("a", 200))
+    assert session_end(parse_reply_line("SESSION STATUS RESULT=I2P_ERROR MESSAGE=\"\"\n")?) == .Some("no reason given")
+    assert short_reason("\x1b[31mno\r\nt\x7f un\u{e9}n\u{202e}els") == "[31mnot unnels"
+}
+
+test "junk and PINGs without end don't extend the limit of a lookup" {
+    for junk in ["\n", "what is this\n", "PING 1\n", "NAMING REPLY RESULT=OK NAME=other VALUE=QQ==\n"] {
+        let replies = router_script("", "x")
+        replies.truncate(5)
+        replies.push(std.bytes.of_str("${std.text.repeat(junk, 3)}NAMING REPLY RESULT=OK NAME=ME VALUE=${router_key(0, false)}\n"))
+        let net = script(move replies, false, [])
+        defer std.sync.Shared.release_mutex(move net)
+        provide { ScriptNet(net), std.sys.Poll.Live, std.sys.Clock.Live } {
+            let session = SamSession.connect(SamEndpoint.default_local(), "bc", "TRANSIENT")?
+            defer SamSession.close(move session)
+            assert (try link_lookup(session.link, "ME", 0, false)) == .Err(.TimedOut)
+            // Only the first line was read.
+            assert net.with_mutex(|mut r: Script| { r.pending.len() }) == 2 * junk.len() + 38 + router_key(0, false).len()
+        }
+    }
+}
+
+test "a call that looks after the connection reads a limited number of lines" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let st = habits(.Java)
+        defer std.sync.Shared.release_mutex(move st)
+        with_router(st) { endpoint =>
+            let session = SamSession.connect(endpoint, "bc", "TRANSIENT")?
+            defer SamSession.close(move session)
+            st.with_mutex(|mut h: Habits| { h.push = [std.text.repeat("x\n", 40)] })
+            let control = session.link.with_mutex(|mut l: SamLink| { l.control.share() })
+            let left: Vec<u64> = []
+            control.with_mutex(|mut c: SamControl| {
+                let give_up = std.sys.Clock.now() + 5000000000
+                while unread(c) < 80 && std.sys.Clock.now() < give_up {}
+                left.push(unread(c))
+                read_waiting(mut c, session.link)
+                left.push(unread(c))
+            })
+            release_control(move control)
+            assert left == [80u64, 48u64]
+        }?
+    }
+}
+
+priv fn unread(c: SamControl) -> u64 needs { std.sys.Net } {
+    if c.fd is .Some(fd) { std.sys.Net.readable(fd) ?? 0 } else { 0 }
 }
