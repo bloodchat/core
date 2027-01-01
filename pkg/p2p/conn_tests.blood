@@ -1835,6 +1835,9 @@ test "p2p a broken UDP socket is reported after the messages that arrived" {
         defer std.sync.Shared.release_mutex(move fault)
         let stream = client.open_stream("bc/dm/1", LIVE_TIMEOUT_NS)?
         assert expect_stream_event(mut server, stream)? is .StreamOpened { .. }
+        let old = client.open_stream("bc/dm/1", LIVE_TIMEOUT_NS)?
+        assert expect_stream_event(mut server, old)? is .StreamOpened { .. }
+        server.close_stream(old, LIVE_TIMEOUT_NS)?
         client.send_datagram("bc/dm/1", "stays unread", LIVE_TIMEOUT_NS)?
         wait_fd(server.udp, UDP_TOKEN_RAW, std.sys.Interest.of(.Readable), deadline_after(LIVE_TIMEOUT_NS))?
         provide { FaultyUdp(fault) } {
@@ -1842,6 +1845,8 @@ test "p2p a broken UDP socket is reported after the messages that arrived" {
             while server.udp_errors < UDP_ERROR_LIMIT - 1 {
                 assert server.recv_next(0)? is .Timeout
             }
+            // An ignored frame in front of them must not count as silence.
+            client.send_stream(old, "late", LIVE_TIMEOUT_NS)?
             for _ in 0..3 { client.send_stream(stream, "arrived", LIVE_TIMEOUT_NS)? }
             wait_fd(server.tcp, TCP_TOKEN_RAW, std.sys.Interest.of(.Readable), deadline_after(LIVE_TIMEOUT_NS))?
             server.datagram_next = true
