@@ -5,10 +5,11 @@ namespace bloodchat.i2p_relay;
 // the call gets to the layer below.
 
 // `open` holds the descriptors in use and `stray` counts closes and reuses that don't match it.
-priv struct NetAudit { seen: Vec<str>, leaks: Vec<str>, open: Map<i32, bool>, opened: u64, stray: u64, read: u64 }
+// `busy` counts the sends and receives under way.
+priv struct NetAudit { seen: Vec<str>, leaks: Vec<str>, open: Map<i32, bool>, opened: u64, stray: u64, read: u64, busy: u64 }
 
 priv fn new_audit() -> std.sync.Shared<std.sync.Mutex<NetAudit>> {
-    std.sync.Shared.new_mutex(NetAudit { seen: [], leaks: [], open: Map.new(), opened: 0, stray: 0, read: 0 })
+    std.sync.Shared.new_mutex(NetAudit { seen: [], leaks: [], open: Map.new(), opened: 0, stray: 0, read: 0, busy: 0 })
 }
 
 // Compares octets itself: a mistake in is_loopback_addr must not hide a leak here.
@@ -123,7 +124,10 @@ priv layer AuditNet(log: std.sync.Shared<std.sync.Mutex<NetAudit>>): std.sys.Net
     fn local_port(fd: std.os.Fd) -> u16 fails { std.sys.IoError } { std.sys.Net.local_port(fd)? }
     fn send(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
         audit_command(log, bytes)
-        std.sys.Net.send(fd, bytes)?
+        log.with_mutex(|mut a: NetAudit| { a.busy += 1 })
+        let sent = try std.sys.Net.send(fd, bytes)
+        log.with_mutex(|mut a: NetAudit| { a.busy -= 1 })
+        sent?
     }
     fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
         audit_command(log, tx.view_of()[from..])
@@ -140,9 +144,10 @@ priv layer AuditNet(log: std.sync.Shared<std.sync.Mutex<NetAudit>>): std.sys.Net
     }
     fn native_fd(fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> { std.sys.Net.native_fd(fd) }
     fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
-        let n = std.sys.Net.recv_upto(fd, mut into, max_bytes)?
-        log.with_mutex(|mut a: NetAudit| { a.read += n })
-        n
+        log.with_mutex(|mut a: NetAudit| { a.busy += 1 })
+        let got = try std.sys.Net.recv_upto(fd, mut into, max_bytes)
+        log.with_mutex(|mut a: NetAudit| { a.busy -= 1; if got is .Ok(n) { a.read += n } })
+        got?
     }
     fn readable(fd: std.os.Fd) -> u64 fails { std.sys.IoError } { std.sys.Net.readable(fd)? }
     fn shutdown_write(fd: std.os.Fd) fails { std.sys.IoError } { std.sys.Net.shutdown_write(fd)? }
@@ -211,9 +216,9 @@ priv fn script(move replies: Vec<Vec<u8>>, endless: bool, move inbound: Vec<u8>)
     std.sync.Shared.new_mutex(Script { replies, pending: [], endless, down: false, inbound, sent: [], packets: [], calls: 0, senders: [], dial: .None })
 }
 
-priv fn script_fd(s: std.sync.Shared<std.sync.Mutex<Script>>) -> std.os.Fd {
-    let raw = s.with_mutex(|mut r: Script| { r.calls += 1; r.pending = []; r.calls })
-    std.os.from_raw(raw.to_i32() + 1000)
+priv fn script_fd(s: std.sync.Shared<std.sync.Mutex<Script>>) -> std.os.Fd fails { std.sys.IoError } {
+    let id = s.with_mutex(|mut r: Script| { r.calls += 1; r.pending = []; r.calls })
+    virtual_fd(id.to_u32())?
 }
 
 priv fn script_up(s: std.sync.Shared<std.sync.Mutex<Script>>) fails { std.sys.IoError } {
@@ -221,16 +226,16 @@ priv fn script_up(s: std.sync.Shared<std.sync.Mutex<Script>>) fails { std.sys.Io
 }
 
 priv layer ScriptNet(s: std.sync.Shared<std.sync.Mutex<Script>>): std.sys.Net {
-    fn socket(_family: std.sys.IpFamily, _kind: std.sys.SockKind) -> std.os.Fd fails { std.sys.IoError } { script_fd(s) }
-    fn listen(_addr: std.sys.SocketAddr, _options: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } { script_fd(s) }
-    fn accept(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { script_fd(s) }
-    fn accept_nonblocking(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { script_fd(s) }
+    fn socket(_family: std.sys.IpFamily, _kind: std.sys.SockKind) -> std.os.Fd fails { std.sys.IoError } { script_fd(s)? }
+    fn listen(_addr: std.sys.SocketAddr, _options: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } { script_fd(s)? }
+    fn accept(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { script_fd(s)? }
+    fn accept_nonblocking(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { script_fd(s)? }
     fn connect(_addr: std.sys.SocketAddr, timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
         s.with_mutex(|mut r: Script| { r.dial = timeout })
         script_up(s)?
-        script_fd(s)
+        script_fd(s)?
     }
-    fn connect_start(_addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } { .Connected { fd: script_fd(s) } }
+    fn connect_start(_addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } { .Connected { fd: script_fd(s)? } }
     fn connect_finish(_fd: std.os.Fd) fails { std.sys.IoError } {}
     fn connect_fd(_fd: std.os.Fd, _addr: std.sys.SocketAddr) fails { std.sys.IoError } {}
     fn bind(_fd: std.os.Fd, _addr: std.sys.SocketAddr) fails { std.sys.IoError } {}
@@ -277,15 +282,18 @@ priv layer ScriptNet(s: std.sync.Shared<std.sync.Mutex<Script>>): std.sys.Net {
     fn close(move fd: std.os.Fd) fails { std.sys.IoError } { let _ = std.os.into_raw(move fd) }
 }
 
-// A live router on real loopback sockets for two identities, 0 and 1. It relays streams and
+// A live router on real loopback sockets for three identities, 0 to 2. It relays streams and
 // datagrams between them. Only the client is audited, so the router uses the layer below.
 priv fn router_key(who: u64, secret: bool) -> str {
-    if secret { return if who == 0 { "UFJJVjA=" } else { "UFJJVjE=" } }
-    if who == 0 { "QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQQ==" } else { "QkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQg==" }
+    match who {
+        0 => if secret { "UFJJVjA=" } else { "QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQQ==" }
+        1 => if secret { "UFJJVjE=" } else { "QkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQg==" }
+        _ => if secret { "UFJJVjI=" } else { "Q0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQw==" }
+    }
 }
 
 priv fn router_who(name: str) -> Option<u64> {
-    for who in 0..2 {
+    for who in 0..3 {
         if name == router_key(who, true) || name == router_key(who, false) { return .Some(who) }
         if (try peer_addr_from_i2p_destination(router_key(who, false))) is .Ok(addr) {
             if name == addr.as_str() { return .Some(who) }
@@ -294,8 +302,9 @@ priv fn router_who(name: str) -> Option<u64> {
     .None
 }
 
+// `who` owns the connection's session, or receives its stream, which then comes from `from`.
 @derive(Copy)
-priv struct RouterConn { raw: i32, who: u64, sending: bool }
+priv struct RouterConn { who: u64, from: u64, sending: bool }
 
 priv struct Router {
     conns: Vec<RouterConn>,
@@ -312,7 +321,7 @@ priv fn router_reply(mut r: Router, at: u64, line: [u8]) -> str {
     match "${cmd.verb} ${cmd.subverb}" {
         "HELLO VERSION" => "HELLO REPLY RESULT=OK VERSION=3.3\n"
         "DEST GENERATE" => {
-            let n = r.generated % 2
+            let n = r.generated % 3
             r.generated += 1
             "DEST REPLY PUB=${router_key(n, false)} PRIV=${router_key(n, true)}\n"
         }
@@ -339,6 +348,7 @@ priv fn router_reply(mut r: Router, at: u64, line: [u8]) -> str {
         "STREAM CONNECT" => {
             let .Some(to) = router_who(cmd.get("DESTINATION") ?? "") else { return "STREAM STATUS RESULT=INVALID_KEY\n" }
             if !r.waiting.contains(to) { return "STREAM STATUS RESULT=CANT_REACH_PEER\n" }
+            r.conns[at].from = r.owners.get(id) ?? 9
             r.conns[at].who = to
             r.conns[at].sending = true
             "STREAM STATUS RESULT=OK\n"
@@ -347,18 +357,26 @@ priv fn router_reply(mut r: Router, at: u64, line: [u8]) -> str {
     }
 }
 
+// The router's open connections by number.
+priv fn keep_conn(mut conns: std.BTreeMap<u64, std.os.Fd>, at: u64, move fd: std.os.Fd) needs { std.sys.Net } {
+    if move conns.replace(at, move fd) is .Some(old) { std.sys.Net.close_quiet(move old) }
+}
+
+priv fn close_conns(move conns: std.BTreeMap<u64, std.os.Fd>) needs { std.sys.Net } {
+    std.Vec.drain_with(std.BTreeMap.into_values(move conns)) { move fd => std.sys.Net.close_quiet(move fd) }
+}
+
 // Reads one command, or a whole relayed stream. False means the connection is finished.
-priv fn router_turn(mut r: Router, at: u64, fd: std.os.Fd) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+priv fn router_turn(mut r: Router, mut conns: std.BTreeMap<u64, std.os.Fd>, at: u64, fd: std.os.Fd) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
     let buf = std.bytes.Bytes.new()
     if r.conns[at].sending {
         while std.sys.Net.recv_upto(fd, mut buf, 65536)? > 0 {}
         let to = r.conns[at].who
         let .Some(acceptor) = r.waiting.remove(to) else { return false }
-        let peer = std.os.from_raw(r.conns[acceptor].raw)
-        let _ = try std.sys.Net.send(peer, "${router_key(1 - to, false)}\n")
+        let .Some(peer) = conns.remove(acceptor) else { return false }
+        let _ = try std.sys.Net.send(peer, "${router_key(r.conns[at].from, false)}\n")
         let _ = try std.sys.Net.send(peer, buf.view_of())
         std.sys.Net.close_quiet(move peer)
-        r.conns[acceptor].raw = -1
         return false
     }
     while !std.text.ends_with(buf.to_str() ?? "", "\n") {
@@ -378,22 +396,21 @@ priv fn router_datagram(r: Router, udp: std.os.Fd) needs { std.sys.Net } fails {
     let parts = std.text.split(std.text.from_utf8_slice(bytes[..end]) ?? "", " ")
     if parts.len() != 3 || end == bytes.len() { return }
     let .Some(to) = router_who(parts[2]) else { return }
+    let .Ok(from) = try r.owners.get(parts[1]) else { return }
     let out = std.bytes.Bytes.new()
-    out.push_str("${router_key(1 - to, false)} FROM_PORT=0 TO_PORT=0")
+    out.push_str("${router_key(from, false)} FROM_PORT=0 TO_PORT=0")
     out.push_bytes(bytes[end..])
     let _ = std.sys.Net.send_to(udp, std.sys.SocketAddr.localhost(r.ports.get(to) ?? 0), out.view_of())?
 }
 
-priv fn run_router(raw_tcp: i32, raw_udp: i32, stop: std.sync.WaitFlag) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
-    let tcp = std.os.from_raw(raw_tcp)
-    defer std.sys.Net.close_quiet(move tcp)
-    let udp = std.os.from_raw(raw_udp)
-    defer std.sys.Net.close_quiet(move udp)
+priv fn run_router(tcp: std.os.Fd, udp: std.os.Fd, stop: std.sync.WaitFlag) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let conns = std.BTreeMap.new<u64, std.os.Fd>()
+    defer close_conns(move conns)
     let poller = std.sys.Poll.open()?
     defer { let _ = try std.sys.Poll.close(mut poller) }
     let readable = std.sys.Interest.of(.Readable)
-    std.sys.Poll.register(mut poller, raw_tcp, std.sys.Token { raw: 0 }, readable)?
-    std.sys.Poll.register(mut poller, raw_udp, std.sys.Token { raw: 1 }, readable)?
+    std.sys.Poll.register_fd(mut poller, tcp.borrow(), std.sys.Token { raw: 0 }, readable)?
+    std.sys.Poll.register_fd(mut poller, udp.borrow(), std.sys.Token { raw: 1 }, readable)?
     let r = Router { conns: [], owners: Map.new(), ports: Map.new(), waiting: Map.new(), generated: 0 }
     let events: Vec<std.sys.PollEvent> = []
     while !stop.is_set() {
@@ -401,27 +418,23 @@ priv fn run_router(raw_tcp: i32, raw_udp: i32, stop: std.sync.WaitFlag) needs { 
         for ev in events {
             if ev.token.raw == 0 {
                 let conn = std.sys.Net.accept(tcp)?
-                let raw = std.os.into_raw(move conn)
-                std.sys.Poll.register(mut poller, raw, std.sys.Token { raw: r.conns.len() + 2 }, readable)?
-                r.conns.push(RouterConn { raw, who: 9, sending: false })
+                let at = r.conns.len()
+                r.conns.push(RouterConn { who: 9, from: 9, sending: false })
+                let added = try std.sys.Poll.register_fd(mut poller, conn.borrow(), std.sys.Token { raw: at + 2 }, readable)
+                keep_conn(mut conns, at, move conn)
+                added?
             } else if ev.token.raw == 1 {
                 router_datagram(r, udp)?
             } else {
                 let at = ev.token.raw - 2
-                let raw = r.conns[at].raw
-                if raw < 0 { continue }
-                let fd = std.os.from_raw(raw)
-                if (try router_turn(mut r, at, fd)) is .Ok(true) {
-                    let _ = std.os.into_raw(move fd)
+                let .Some(fd) = conns.remove(at) else { continue }
+                if (try router_turn(mut r, mut conns, at, fd)) is .Ok(true) {
+                    keep_conn(mut conns, at, move fd)
                 } else {
                     std.sys.Net.close_quiet(move fd)
-                    r.conns[at].raw = -1
                 }
             }
         }
-    }
-    for conn in r.conns {
-        if conn.raw >= 0 { std.sys.Net.close_quiet(std.os.from_raw(conn.raw)) }
     }
 }
 
@@ -448,14 +461,14 @@ priv layer ClearnetDirect: bloodchat.core.Transport needs { std.sys.Net } {
     }
 }
 
-priv fn open_router() -> (SamEndpoint, i32, i32) needs { std.sys.Net } fails { std.sys.IoError } {
+priv fn open_router() -> (SamEndpoint, std.os.Fd, std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError } {
     let any = std.sys.SocketAddr.localhost(0)
     let tcp = std.sys.Net.listen(any, std.sys.ListenOptions {})?
     errdefer std.sys.Net.close_quiet(move tcp)
     let udp = std.sys.bind_udp(any)?
     errdefer std.sys.Net.close_quiet(move udp)
     let endpoint = SamEndpoint.loopback_v4(std.sys.Net.local_port(tcp)?, std.sys.Net.local_port(udp)?)
-    (endpoint, std.os.into_raw(move tcp), std.os.into_raw(move udp))
+    (endpoint, move tcp, move udp)
 }
 
 // Stream frames of the sizes the extensions produce and three voice frames, each read
@@ -465,11 +478,8 @@ priv fn relayed_traffic(endpoint: SamEndpoint, from: GeneratedDestination, to: G
     for size in [600u64, 900u64, 250u64, 16400u64] {
         let frame = std.Vec.filled(size, (size % 251).to_u8())
         let pending = prepare_accept_stream(endpoint, receiver.stream_sub_id)?
-        let accepting = SamAcceptPending.into_raw_fd(move pending)
-        let id = bloodchat.core.Transport.open_stream(to.peer_addr)?
-        bloodchat.core.Transport.send_stream(to.peer_addr, id, frame)?
-        bloodchat.core.Transport.close_stream(to.peer_addr, id)?
-        let stream = finish_accept_stream_raw(accepting)?
+        push_frame(to.peer_addr, frame) catch { e => { SamAcceptPending.cancel(move pending); fail e } }
+        let stream = finish_accept_stream(move pending)?
         defer SamStream.close(move stream)
         assert stream.peer.as_str() == from.peer_addr.as_str()
         let got = std.bytes.Bytes.new()
@@ -492,9 +502,11 @@ test "I2pRelayOnly onboarding, streams and voice reach only the configured route
             defer std.sync.Shared.release_mutex(move log)
             let stop = std.sync.WaitFlag.new()
             defer std.sync.WaitFlag.close(move stop)
-            let (endpoint, raw_tcp, raw_udp) = open_router()?
+            let (endpoint, tcp, udp) = open_router()?
+            defer std.sys.Net.close_quiet(move tcp)
+            defer std.sys.Net.close_quiet(move udp)
             scope {
-                let router = fork { run_router(raw_tcp, raw_udp, stop)? }
+                let router = fork { run_router(tcp, udp, stop)? }
                 try {
                     provide { AuditNet(log), AuditDns(log) } {
                         let zero = generate_destination(endpoint)?
@@ -689,9 +701,11 @@ test "the audit catches a leaking client before the call reaches the network" {
             want.push("command $risky")
         }
         // One socket closed twice while another stays open: the numbers match, the sockets don't.
-        let twice = std.os.into_raw(std.sys.Net.socket(.V4, .Stream)?)
         let _ = std.os.into_raw(std.sys.Net.socket(.V4, .Stream)?)
-        for _ in 0..2 { std.sys.Net.close_quiet(std.os.from_raw(twice)) }
+        let twice = std.sys.Net.socket(.V4, .Stream)?
+        let id = twice.borrow().virtual_id() ?? 0
+        std.sys.Net.close_quiet(move twice)
+        std.sys.Net.close_quiet(virtual_fd(id)?)
     }
     log.with_mutex(|mut a: NetAudit| {
         assert a.leaks == want
@@ -857,20 +871,24 @@ test "the other relay backends and the SAM 3.1 fallback dial only the configured
 
 test "a shared session that was closed sends no datagrams and opens no streams" {
     let peer = peer_addr_from_i2p_destination(router_key(1, false))?
+    let log = new_audit()
+    defer std.sync.Shared.release_mutex(move log)
     let net = script(router_script("", router_key(1, false)), false, [])
     defer std.sync.Shared.release_mutex(move net)
-    provide { ScriptNet(net), std.sys.Poll.Live, std.sys.Clock.Live } {
+    provide { ScriptNet(net), AuditNet(log), std.sys.Poll.Live, std.sys.Clock.Live } {
         let session = SamSession.connect(SamEndpoint.default_local(), "bc", "TRANSIENT")?
         // The compiler refuses to close a session that a layer still borrows, but not with a second handle.
         let link = session.link.share()
-        defer std.sync.Shared.release_mutex(move link)
+        defer SamLink.release(move link)
         SamSession.close(move session)
+        // The second handle keeps neither socket open.
+        check_closed(log)
         net.with_mutex(|mut r: Script| { r.sent = [] })
         provide { SamRelayBackendForSession(link, []) } {
             assert (try RelayBackend.send_datagram(peer, "voice")) is .Err(.Closed)
             assert (try RelayBackend.open_stream(peer)) is .Err(.Closed)
         }
-        net.with_mutex(|mut r: Script| { assert r.sent.is_empty() })
+        net.with_mutex(|mut r: Script| { assert r.sent.is_empty() && r.packets.is_empty() })
     }
 }
 
@@ -951,8 +969,8 @@ test "an endless reply stops at the line limit and a router that hangs up leaves
     let net = script([], true, std.Vec.filled(65536, 'A'))
     defer std.sync.Shared.release_mutex(move net)
     provide { ScriptNet(net), AuditNet(log), std.sys.Poll.Live, std.sys.Clock.Live } {
-        let raw = std.os.into_raw(std.sys.Net.connect(SamEndpoint.default_local().tcp, .None)?)
-        let got = try { let s = finish_accept_stream_raw(raw)?; SamStream.close(move s) }
+        let pending = SamAcceptPending { fd: std.sys.Net.connect(SamEndpoint.default_local().tcp, .None)? }
+        let got = try { let s = finish_accept_stream(move pending)?; SamStream.close(move s) }
         assert got == .Err(.TooLarge)
     }
     log.with_mutex(|mut a: NetAudit| { assert a.read == MAX_SAM_LINE_LEN })
@@ -962,9 +980,7 @@ test "an endless reply stops at the line limit and a router that hangs up leaves
 }
 
 // Answers the first connection with four times the longest line and no line break.
-priv fn flood_once(raw_tcp: i32) needs { std.sys.Net } fails { std.sys.IoError } {
-    let tcp = std.os.from_raw(raw_tcp)
-    defer std.sys.Net.close_quiet(move tcp)
+priv fn flood_once(tcp: std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError } {
     let conn = std.sys.Net.accept(tcp)?
     defer std.sys.Net.close_quiet(move conn)
     // On Windows, closing with an unread greeting resets the connection before the client has the reply.
@@ -982,10 +998,11 @@ test "an endless reply on a real socket stops at the line limit" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
         let log = new_audit()
         defer std.sync.Shared.release_mutex(move log)
-        let (endpoint, raw_tcp, raw_udp) = open_router()?
-        std.sys.Net.close_quiet(std.os.from_raw(raw_udp))
+        let (endpoint, tcp, udp) = open_router()?
+        defer std.sys.Net.close_quiet(move tcp)
+        std.sys.Net.close_quiet(move udp)
         scope {
-            let router = fork { flood_once(raw_tcp)? }
+            let router = fork { flood_once(tcp)? }
             let got = provide { AuditNet(log) } {
                 try { let d = generate_destination(endpoint)?; GeneratedDestination.wipe(move d) }
             }
@@ -1200,11 +1217,185 @@ test "every relay backend closes its open streams once when it goes out of scope
     }
 }
 
+// Streams that reached `echo_router`, and those whose client then hung up.
+@derive(Copy)
+priv struct EchoLog { opened: u64, ended: u64 }
+
+// A router on real sockets for any number of open streams. It sends stream data back, except that
+// it stops reading a stream for good once it gets data starting with '!'. It gives up after ten
+// seconds and closes everything, so that a client that waits for ever fails its test.
+priv fn echo_router(tcp: std.os.Fd, stop: std.sync.WaitFlag, log: std.sync.Shared<std.sync.Mutex<EchoLog>>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let conns = std.BTreeMap.new<u64, std.os.Fd>()
+    defer close_conns(move conns)
+    let streams: Vec<bool> = []
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    let readable = std.sys.Interest.of(.Readable)
+    std.sys.Poll.register_fd(mut poller, tcp.borrow(), std.sys.Token { raw: 0 }, readable)?
+    let events: Vec<std.sys.PollEvent> = []
+    let give_up = std.sys.Clock.now() + 10000000000
+    while !stop.is_set() && std.sys.Clock.now() < give_up {
+        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(10000000))?
+        for ev in events {
+            if ev.token.raw == 0 {
+                let conn = std.sys.Net.accept(tcp)?
+                let added = try std.sys.Poll.register_fd(mut poller, conn.borrow(), std.sys.Token { raw: streams.len() + 1 }, readable)
+                keep_conn(mut conns, streams.len(), move conn)
+                streams.push(false)
+                added?
+                continue
+            }
+            let at = ev.token.raw - 1
+            let .Some(fd) = conns.remove(at) else { continue }
+            // The client waits for each reply, so this is one whole command.
+            let got = std.bytes.Bytes.new()
+            if (std.sys.Net.recv_upto(fd, mut got, 65536) ?? 0) == 0 {
+                if streams[at] { log.with_mutex(|mut e: EchoLog| { e.ended += 1 }) }
+                std.sys.Net.close_quiet(move fd)
+                continue
+            }
+            let text = got.to_str() ?? ""
+            let reply = if streams[at] { text } else { echo_reply(text) }
+            if !streams[at] && text.starts_with("STREAM CONNECT") {
+                streams[at] = true
+                log.with_mutex(|mut e: EchoLog| { e.opened += 1 })
+            }
+            if text.starts_with("!") {
+                let _ = try std.sys.Poll.deregister_fd(mut poller, fd.borrow())
+            } else {
+                let _ = try std.sys.Net.send(fd, reply)
+            }
+            keep_conn(mut conns, at, move fd)
+        }
+    }
+}
+
+priv fn echo_reply(command: str) -> str {
+    if command.starts_with("HELLO") { return "HELLO REPLY RESULT=OK VERSION=3.3\n" }
+    if command.starts_with("SESSION") { return "SESSION STATUS RESULT=OK DESTINATION=${router_key(0, true)}\n" }
+    if command.starts_with("NAMING") { return "NAMING REPLY RESULT=OK NAME=x VALUE=${router_key(0, false)}\n" }
+    "STREAM STATUS RESULT=OK\n"
+}
+
+// Waits up to five seconds for the clients of `count` streams to hang up.
+priv fn streams_ended(log: std.sync.Shared<std.sync.Mutex<EchoLog>>, count: u64) -> bool needs { std.sys.Clock } {
+    let give_up = std.sys.Clock.now() + 5000000000
+    while std.sys.Clock.now() < give_up {
+        if log.with_mutex(|mut e: EchoLog| { e.opened == count && e.ended == count }) { return true }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    false
+}
+
+test "the router sees every stream end when its backend does" {
+    let peer = peer_addr_from_i2p_destination(router_key(0, false))?
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        for case in 0..3 {
+            for broken in [false, true] {
+                let log = std.sync.Shared.new_mutex(EchoLog { opened: 0, ended: 0 })
+                defer std.sync.Shared.release_mutex(move log)
+                let stop = std.sync.WaitFlag.new()
+                defer std.sync.WaitFlag.close(move stop)
+                let (endpoint, tcp, udp) = open_router()?
+                defer std.sys.Net.close_quiet(move tcp)
+                defer std.sys.Net.close_quiet(move udp)
+                scope {
+                    let router = fork { echo_router(tcp, stop, log)? }
+                    defer { let _ = std.tasks.Task.join(move router) }
+                    defer stop.notify_all()
+                    let done: Option<bool> = match case {
+                        0 => {
+                            let session = SamSession.connect(endpoint, "bc", "TRANSIENT")?
+                            defer SamSession.close(move session)
+                            let got: Option<bool> = try { provide { SamRelayBackendForSession(session.link, []) } { leave_streams_open(peer, broken)? }; true }
+                            // The streams end with the backend, and the caller's session goes on.
+                            assert streams_ended(log, 3)
+                            assert session.naming_lookup("ME")? == router_key(0, false)
+                            got
+                        }
+                        1 => try { provide { SamRelayBackendWithOptions(endpoint, "bc", "TRANSIENT", [], []) } { leave_streams_open(peer, broken)? }; true }
+                        _ => try { provide { SamRelayBackend(endpoint, "bc", "TRANSIENT") } { leave_streams_open(peer, broken)? }; true }
+                    }
+                    assert (done is .None) == broken
+                    assert streams_ended(log, 3)
+                }
+            }
+        }
+    }
+}
+
+// Leaves one stream waiting in a send or a receive, uses the backend for other things, then closes
+// the waiting stream.
+priv fn work_beside_slow_stream(peer: bloodchat.core.PeerAddr, log: std.sync.Shared<std.sync.Mutex<NetAudit>>, sending: bool) needs { RelayBackend, std.sys.Clock, std.tasks.Tasks } fails { bloodchat.core.TransportError } {
+    let slow = RelayBackend.open_stream(peer)?
+    let other = RelayBackend.open_stream(peer)?
+    // More than the sockets can buffer.
+    let much: Vec<u8> = std.Vec.filled(if sending { 67108864 } else { 0 }, '!')
+    scope {
+        let waiting = fork {
+            if sending { RelayBackend.send_stream(peer, slow, much)?; "sent" } else {
+                let got = RelayBackend.recv_stream(peer, slow, 64)?
+                if got.is_empty() { "ended" } else { "data" }
+            }
+        }
+        let give_up = std.sys.Clock.now() + 5000000000
+        while log.with_mutex(|mut a: NetAudit| { a.busy }) == 0 && std.sys.Clock.now() < give_up { std.sys.Clock.sleep(std.time.millis(1)) }
+
+        let worked = try {
+            RelayBackend.send_stream(peer, other, "hello")?
+            if !std.bytes.eq(RelayBackend.recv_stream(peer, other, 64)?, "hello") { fail bloodchat.core.TransportError.Closed }
+            RelayBackend.close_stream(peer, RelayBackend.open_stream(peer)?)?
+            RelayBackend.send_datagram(peer, "voice")?
+        }
+        let still_waiting = !std.tasks.Task.is_finished(waiting) && log.with_mutex(|mut a: NetAudit| { a.busy }) == 1
+
+        let start = std.sys.Clock.now()
+        let closed = try RelayBackend.close_stream(peer, slow)
+        let ended = std.tasks.Task.join(move waiting)
+        let took = std.sys.Clock.now() - start
+        assert worked is .Ok(_)
+        assert still_waiting
+        assert closed is .Ok(_)
+        if sending { assert ended is .Err(.Unreachable) } else { assert ended is .Ok(how) && how == "ended" }
+        assert took < 3000000000
+        assert (try RelayBackend.send_stream(peer, slow, "x")) is .Err(.Closed)
+        assert (try RelayBackend.recv_stream(peer, slow, 1)) is .Err(.Closed)
+    }
+}
+
+// Only this backend can be shared by tasks. The other two keep their streams in the same way.
+test "a stream that waits holds up nothing else, and closing it ends the wait" {
+    let peer = peer_addr_from_i2p_destination(router_key(0, false))?
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        for sending in [false, true] {
+            let seen = std.sync.Shared.new_mutex(EchoLog { opened: 0, ended: 0 })
+            defer std.sync.Shared.release_mutex(move seen)
+            let log = new_audit()
+            defer std.sync.Shared.release_mutex(move log)
+            let stop = std.sync.WaitFlag.new()
+            defer std.sync.WaitFlag.close(move stop)
+            let (endpoint, tcp, udp) = open_router()?
+            defer std.sys.Net.close_quiet(move tcp)
+            defer std.sys.Net.close_quiet(move udp)
+            scope {
+                let router = fork { echo_router(tcp, stop, seen)? }
+                defer { let _ = std.tasks.Task.join(move router) }
+                defer stop.notify_all()
+                provide { AuditNet(log) } {
+                    let session = SamSession.connect(endpoint, "bc", "TRANSIENT")?
+                    defer SamSession.close(move session)
+                    provide { SamRelayBackendForSession(session.link, []) } { work_beside_slow_stream(peer, log, sending)? }
+                }
+            }
+            // Each socket was closed once, the slow stream's too.
+            check_closed(log)
+        }
+    }
+}
+
 // Answers one client's commands with `replies`, then stays silent until the client hangs up.
 // It waits before each reply, or with `drip` before each byte, for the time at the same place in `waits_ms`.
-priv fn slow_router(raw_tcp: i32, replies: Vec<Vec<u8>>, waits_ms: [i64; 5], drip: bool) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
-    let tcp = std.os.from_raw(raw_tcp)
-    defer std.sys.Net.close_quiet(move tcp)
+priv fn slow_router(tcp: std.os.Fd, replies: Vec<Vec<u8>>, waits_ms: [i64; 5], drip: bool) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
     let conn = std.sys.Net.accept(tcp)?
     defer std.sys.Net.close_quiet(move conn)
     let got = std.bytes.Bytes.new()
@@ -1236,10 +1427,11 @@ test "one deadline covers the whole session setup, however the router stalls" {
             let wait: i64 = if case == 5 { 100 } else if case == 6 { 5 } else { 0 }
             let log = new_audit()
             defer std.sync.Shared.release_mutex(move log)
-            let (endpoint, raw_tcp, raw_udp) = open_router()?
-            std.sys.Net.close_quiet(std.os.from_raw(raw_udp))
+            let (endpoint, tcp, udp) = open_router()?
+            defer std.sys.Net.close_quiet(move tcp)
+            std.sys.Net.close_quiet(move udp)
             scope {
-                let router = fork { slow_router(raw_tcp, replies, [wait, wait, wait, wait, wait], case == 6)? }
+                let router = fork { slow_router(tcp, replies, [wait, wait, wait, wait, wait], case == 6)? }
                 let start = std.sys.Clock.now()
                 let got = provide { AuditNet(log) } {
                     try { let s = SamSession.connect_with_timeout(endpoint, "bc", "TRANSIENT", [], 250000000)?; SamSession.close(move s) }
@@ -1289,10 +1481,11 @@ test "time the router spends building tunnels is limited apart from the other st
         for (limit, create, delay_ms, count, works) in cases {
             let replies = router_script("", "x")
             replies.truncate(count)
-            let (endpoint, raw_tcp, raw_udp) = open_router()?
-            std.sys.Net.close_quiet(std.os.from_raw(raw_udp))
+            let (endpoint, tcp, udp) = open_router()?
+            defer std.sys.Net.close_quiet(move tcp)
+            std.sys.Net.close_quiet(move udp)
             scope {
-                let router = fork { slow_router(raw_tcp, replies, [0, delay_ms, 0, 0, 0], false)? }
+                let router = fork { slow_router(tcp, replies, [0, delay_ms, 0, 0, 0], false)? }
                 let start = std.sys.Clock.now()
                 let got = try { let s = connect_within(endpoint, "bc", "TRANSIENT", [], limit, .Some(create))?; SamSession.close(move s) }
                 let took = std.sys.Clock.now() - start
@@ -1355,9 +1548,11 @@ test "a shared session's backend carries voice, and packets from other local pro
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
         let stop = std.sync.WaitFlag.new()
         defer std.sync.WaitFlag.close(move stop)
-        let (endpoint, raw_tcp, raw_udp) = open_router()?
+        let (endpoint, tcp, udp) = open_router()?
+        defer std.sys.Net.close_quiet(move tcp)
+        defer std.sys.Net.close_quiet(move udp)
         scope {
-            let router = fork { run_router(raw_tcp, raw_udp, stop)? }
+            let router = fork { run_router(tcp, udp, stop)? }
             try {
                 let zero = generate_destination(endpoint)?
                 defer GeneratedDestination.wipe(move zero)
@@ -1372,9 +1567,8 @@ test "a shared session's backend carries voice, and packets from other local pro
                         relayed_traffic(endpoint, zero, one, bob)?
 
                         // Tasks share the backend. Their lookups must not mix up each other's replies.
-                        let pending = prepare_accept_stream(endpoint, bob.stream_sub_id)?
-                        let accepting = SamAcceptPending.into_raw_fd(move pending)
                         let to = peer_addr_from_i2p_destination(one.public_dest)?
+                        let pending = prepare_accept_stream(endpoint, bob.stream_sub_id)?
                         scope {
                             let streaming = fork {
                                 let id = RelayBackend.open_stream(to)?
@@ -1388,7 +1582,7 @@ test "a shared session's backend carries voice, and packets from other local pro
                             let sent = (std.tasks.Task.join(move first), std.tasks.Task.join(move second))
                             assert streamed is .Ok(_) && sent.0 is .Ok(_) && sent.1 is .Ok(_)
                         }
-                        assert std.bytes.eq(read_frame(accepting)?, "forked")
+                        assert std.bytes.eq(read_frame(move pending)?, "forked")
                         for _ in 0..20 { assert std.bytes.eq(bob.recv_datagram(1000)?.payload, "task") }
                     }
                 }

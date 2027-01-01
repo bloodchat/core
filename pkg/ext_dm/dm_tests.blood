@@ -22,11 +22,22 @@ priv layer PipeDirect(st: std.sync.Shared<std.sync.Mutex<PipeState>>): bloodchat
     fn send_datagram(_peer: bloodchat.core.PeerAddr, _data: [u8]) fails { bloodchat.core.TransportError } {}
 }
 
+// A socket that exists only in a simulated network.
+priv fn virtual_fd(id: u32) -> std.os.Fd fails { std.sys.IoError } {
+    let .Some(fd) = std.os.Fd.virtual(id) else { fail std.sys.io_of(std.os.EMFILE, "") }
+    fd
+}
+
+priv fn virtual_id(fd: std.os.Fd) -> u32 fails { std.sys.IoError } {
+    let .Some(id) = fd.borrow().virtual_id() else { fail std.sys.io_of(std.os.EBADF, "") }
+    id
+}
+
 priv struct LoopbackSamRouterState {
-    next_fd: i32,
+    next_fd: u32,
     dest_counter: u64,
-    replies: Map<i32, Vec<u8>>,
-    stream_fds: Map<i32, bool>,
+    replies: Map<u32, Vec<u8>>,
+    stream_fds: Map<u32, bool>,
     relayed_stream_payloads: Vec<Vec<u8>>,
 }
 
@@ -37,7 +48,7 @@ priv layer LoopbackSamRouterNet(st: std.sync.Shared<std.sync.Mutex<LoopbackSamRo
             s.next_fd += 1
             id
         })
-        std.os.from_raw(raw)
+        virtual_fd(raw)?
     }
     fn listen(_addr: std.sys.SocketAddr, _options: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } {
         fail std.sys.io_of(std.os.ENOTSUP, "")
@@ -56,7 +67,7 @@ priv layer LoopbackSamRouterNet(st: std.sync.Shared<std.sync.Mutex<LoopbackSamRo
             s.replies.insert(id, Vec.new<u8>())
             id
         })
-        std.os.from_raw(raw)
+        virtual_fd(raw)?
     }
     fn connect_start(_addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } {
         fail std.sys.io_of(std.os.ENOTSUP, "")
@@ -65,9 +76,9 @@ priv layer LoopbackSamRouterNet(st: std.sync.Shared<std.sync.Mutex<LoopbackSamRo
     fn set_nonblocking(_fd: std.os.Fd, _on: bool) fails { std.sys.IoError } {}
     fn local_port(_fd: std.os.Fd) -> u16 fails { std.sys.IoError } { 47655 }
     fn send(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
-        let raw_id = fd.borrow().raw_fd()
+        let id = virtual_id(fd)?
         let is_stream = st.with_mutex(|mut s: LoopbackSamRouterState| {
-            (try s.stream_fds.get(raw_id)) is .Ok(_)
+            (try s.stream_fds.get(id)) is .Ok(_)
         })
         if is_stream {
             let copy: Vec<u8> = []
@@ -98,15 +109,15 @@ priv layer LoopbackSamRouterNet(st: std.sync.Shared<std.sync.Mutex<LoopbackSamRo
             } else if text.starts_with("SESSION ADD") {
                 "SESSION STATUS RESULT=OK\n"
             } else if text.starts_with("STREAM CONNECT") {
-                s.stream_fds.insert(raw_id, true)
+                s.stream_fds.insert(id, true)
                 "STREAM STATUS RESULT=OK\n"
             } else {
                 ""
             }
             if !reply.is_empty() {
-                let q = s.replies.get(raw_id) ?? Vec.new<u8>()
+                let q = s.replies.get(id) ?? Vec.new<u8>()
                 for i in 0..reply.len() { q.push(reply.byte(i)) }
-                s.replies.insert(raw_id, q)
+                s.replies.insert(id, q)
             }
         })
     }
@@ -115,16 +126,16 @@ priv layer LoopbackSamRouterNet(st: std.sync.Shared<std.sync.Mutex<LoopbackSamRo
     fn try_sendfile_os(_fd: std.os.Fd, _file: std.sys.NativeFileFd, _offset: u64, _len: u64) -> Option<u64> fails { std.sys.IoError } { .None }
     fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> { .None }
     fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
-        let raw_id = fd.borrow().raw_fd()
+        let id = virtual_id(fd)?
         let taken = st.with_mutex(|mut s: LoopbackSamRouterState| {
-            let q = s.replies.get(raw_id) ?? Vec.new<u8>()
+            let q = s.replies.get(id) ?? Vec.new<u8>()
             let n = if q.len() < max_bytes { q.len() } else { max_bytes }
             let out: Vec<u8> = []
             let rest: Vec<u8> = []
             for i in 0..q.len() {
                 if i < n { out.push(q[i]) } else { rest.push(q[i]) }
             }
-            s.replies.insert(raw_id, rest)
+            s.replies.insert(id, rest)
             out
         })
         into.push_bytes(taken)
@@ -331,6 +342,22 @@ test "DM envelope decoder fuzzing with std.Tape never panics" (_seed: u64, mut t
     assert true
 }
 
+// A task can't take a socket from outside by itself, so it gets it through a channel.
+priv fn hand_over(to: std.sync.Channel<bloodchat.i2p_relay.SamAcceptPending>, move pending: bloodchat.i2p_relay.SamAcceptPending) needs { std.sys.Net } {
+    match move to.send(move pending) {
+        .Ok(_) => {}
+        .Err(.Full { item }) | .Err(.Closed { item }) => bloodchat.i2p_relay.SamAcceptPending.cancel(move item)
+    }
+}
+
+priv fn take_pending(from: std.sync.Channel<bloodchat.i2p_relay.SamAcceptPending>) -> bloodchat.i2p_relay.SamAcceptPending fails { bloodchat.i2p_relay.SamError } {
+    from.recv() catch { std.sync.ChannelClosed {} => fail .Closed }
+}
+
+priv fn cancel_pending(move left: std.sync.Channel<bloodchat.i2p_relay.SamAcceptPending>) needs { std.sys.Net } {
+    std.sync.Channel.close_drain(move left) { move p => bloodchat.i2p_relay.SamAcceptPending.cancel(move p) }
+}
+
 priv fn read_line_live(fd: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError } {
     let buf = std.bytes.Bytes.new()
     let ch = std.bytes.Bytes.new()
@@ -372,10 +399,8 @@ test "direct messaging falls back to a live local loopback SAMv3.3 router over r
     } {
         let listen_addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0 }
         let listener = std.sys.Net.listen(listen_addr, std.sys.ListenOptions { reuse_addr: true })?
-        let tcp_port = std.sys.Net.local_port(listener) catch {
-            e => { std.sys.Net.close_quiet(move listener); fail e }
-        }
-        let raw_listener = std.os.into_raw(move listener)
+        defer std.sys.Net.close_quiet(move listener)
+        let tcp_port = std.sys.Net.local_port(listener)?
 
         let udp_srv = std.sys.Net.socket(.V4, .Datagram)?
         defer std.sys.Net.close_quiet(move udp_srv)
@@ -399,11 +424,8 @@ test "direct messaging falls back to a live local loopback SAMv3.3 router over r
 
         scope {
             let server_task = fork {
-                let lfd = std.os.from_raw(raw_listener)
-                defer std.sys.Net.close_quiet(move lfd)
-
                 // Connection 1: DEST GENERATE for Alice
-                let c1 = std.sys.Net.accept(lfd)?
+                let c1 = std.sys.Net.accept(listener)?
                 defer std.sys.Net.close_quiet(move c1)
                 let _ = read_line_live(c1)?
                 std.sys.Net.send(c1, "HELLO REPLY RESULT=OK VERSION=3.3\n")?
@@ -411,7 +433,7 @@ test "direct messaging falls back to a live local loopback SAMv3.3 router over r
                 std.sys.Net.send(c1, "DEST REPLY PUB=QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQQ== PRIV=UFJJVjE=\n")?
 
                 // Connection 2: DEST GENERATE for Bob
-                let c2 = std.sys.Net.accept(lfd)?
+                let c2 = std.sys.Net.accept(listener)?
                 defer std.sys.Net.close_quiet(move c2)
                 let _ = read_line_live(c2)?
                 std.sys.Net.send(c2, "HELLO REPLY RESULT=OK VERSION=3.3\n")?
@@ -419,7 +441,7 @@ test "direct messaging falls back to a live local loopback SAMv3.3 router over r
                 std.sys.Net.send(c2, "DEST REPLY PUB=QkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQg== PRIV=UFJJVjI=\n")?
 
                 // Connection 3: PRIMARY + NAMING LOOKUP ME + STREAM + DATAGRAM control session
-                let ctrl = std.sys.Net.accept(lfd)?
+                let ctrl = std.sys.Net.accept(listener)?
                 defer std.sys.Net.close_quiet(move ctrl)
                 let _ = read_line_live(ctrl)?
                 std.sys.Net.send(ctrl, "HELLO REPLY RESULT=OK VERSION=3.3\n")?
@@ -433,7 +455,7 @@ test "direct messaging falls back to a live local loopback SAMv3.3 router over r
                 std.sys.Net.send(ctrl, "SESSION STATUS RESULT=OK\n")?
 
                 // Connection 4: Relayed STREAM CONNECT (Alice -> Bob)
-                let s1 = std.sys.Net.accept(lfd)?
+                let s1 = std.sys.Net.accept(listener)?
                 defer std.sys.Net.close_quiet(move s1)
                 let _ = read_line_live(s1)?
                 std.sys.Net.send(s1, "HELLO REPLY RESULT=OK VERSION=3.3\n")?
@@ -443,7 +465,7 @@ test "direct messaging falls back to a live local loopback SAMv3.3 router over r
                 relayed.with_mutex(|mut v: Vec<Vec<u8>>| { v.push(p1) })
 
                 // Connection 5: Relayed STREAM CONNECT (Bob -> Alice)
-                let s2 = std.sys.Net.accept(lfd)?
+                let s2 = std.sys.Net.accept(listener)?
                 defer std.sys.Net.close_quiet(move s2)
                 let _ = read_line_live(s2)?
                 std.sys.Net.send(s2, "HELLO REPLY RESULT=OK VERSION=3.3\n")?
@@ -728,11 +750,12 @@ test "live local i2pd two-peer direct-then-relay fallback when SAM is listening 
                     direct_pipe.with_mutex(|mut s: PipeState| { s.direct_blocked = true })
 
                     // Register Bob's STREAM ACCEPT and wait for `STREAM STATUS RESULT=OK` BEFORE Alice dials!
-                    let pending_bob = bloodchat.i2p_relay.prepare_accept_stream(endpoint, bob_sam.stream_sub_id)?
-                    let bob_accept_fd = bloodchat.i2p_relay.SamAcceptPending.into_raw_fd(move pending_bob)
+                    let handover = std.sync.Channel.new<bloodchat.i2p_relay.SamAcceptPending>(1)
+                    defer cancel_pending(move handover)
+                    hand_over(handover, bloodchat.i2p_relay.prepare_accept_stream(endpoint, bob_sam.stream_sub_id)?)
                     scope {
                         let accept_bob = fork {
-                            let incoming = bloodchat.i2p_relay.finish_accept_stream_raw(bob_accept_fd)?
+                            let incoming = bloodchat.i2p_relay.finish_accept_stream(take_pending(handover)?)?
                             defer bloodchat.i2p_relay.SamStream.close(move incoming)
                             let buf = std.bytes.Bytes.new()
                             loop {
@@ -765,11 +788,12 @@ test "live local i2pd two-peer direct-then-relay fallback when SAM is listening 
                     bloodchat.i2p_relay.ComposedTransport(.DirectThenI2pRelay),
                 } {
                     // Register Alice's STREAM ACCEPT and wait for `STREAM STATUS RESULT=OK` BEFORE Bob dials!
-                    let pending_alice = bloodchat.i2p_relay.prepare_accept_stream(endpoint, alice_sam.stream_sub_id)?
-                    let alice_accept_fd = bloodchat.i2p_relay.SamAcceptPending.into_raw_fd(move pending_alice)
+                    let handover = std.sync.Channel.new<bloodchat.i2p_relay.SamAcceptPending>(1)
+                    defer cancel_pending(move handover)
+                    hand_over(handover, bloodchat.i2p_relay.prepare_accept_stream(endpoint, alice_sam.stream_sub_id)?)
                     scope {
                         let accept_alice = fork {
-                            let incoming = bloodchat.i2p_relay.finish_accept_stream_raw(alice_accept_fd)?
+                            let incoming = bloodchat.i2p_relay.finish_accept_stream(take_pending(handover)?)?
                             defer bloodchat.i2p_relay.SamStream.close(move incoming)
                             let buf = std.bytes.Bytes.new()
                             loop {

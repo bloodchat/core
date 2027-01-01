@@ -220,9 +220,20 @@ test "ComposedTransport isolates colliding direct and relayed stream IDs and enf
     assert st3.with_mutex(|mut c: RouteCounters| { c.relay_sends }) == 0
 }
 
+// A socket that exists only in a simulated network.
+priv fn virtual_fd(id: u32) -> std.os.Fd fails { std.sys.IoError } {
+    let .Some(fd) = std.os.Fd.virtual(id) else { fail std.sys.io_of(std.os.EMFILE, "") }
+    fd
+}
+
+priv fn virtual_id(fd: std.os.Fd) -> u32 fails { std.sys.IoError } {
+    let .Some(id) = fd.borrow().virtual_id() else { fail std.sys.io_of(std.os.EBADF, "") }
+    id
+}
+
 priv struct MockSamState {
-    next_fd: i32,
-    replies: Map<i32, Vec<u8>>,
+    next_fd: u32,
+    replies: Map<u32, Vec<u8>>,
     sent_tcp: Vec<str>,
     sent_udp: Vec<Vec<u8>>,
     inbound_udp: Vec<u8>,
@@ -236,7 +247,7 @@ priv layer MockSamNet(state: std.sync.Shared<std.sync.Mutex<MockSamState>>): std
             s.next_fd += 1
             id
         })
-        std.os.from_raw(raw)
+        virtual_fd(raw)?
     }
     fn listen(_addr: std.sys.SocketAddr, _options: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } {
         fail std.sys.io_of(std.os.ENOTSUP, "")
@@ -256,7 +267,7 @@ priv layer MockSamNet(state: std.sync.Shared<std.sync.Mutex<MockSamState>>): std
             s.replies.insert(id, Vec.new<u8>())
             id
         })
-        std.os.from_raw(raw)
+        virtual_fd(raw)?
     }
     fn connect_start(_addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } {
         fail std.sys.io_of(std.os.ENOTSUP, "")
@@ -265,6 +276,7 @@ priv layer MockSamNet(state: std.sync.Shared<std.sync.Mutex<MockSamState>>): std
     fn set_nonblocking(_fd: std.os.Fd, _on: bool) fails { std.sys.IoError } {}
     fn local_port(_fd: std.os.Fd) -> u16 fails { std.sys.IoError } { 47655 }
     fn send(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        let id = virtual_id(fd)?
         let text = match try std.text.from_utf8_slice(bytes) {
             .Ok(s) => s
             .Err(_) => "<binary>"
@@ -289,10 +301,9 @@ priv layer MockSamNet(state: std.sync.Shared<std.sync.Mutex<MockSamState>>): std
                 ""
             }
             if !reply.is_empty() {
-                let raw_id = fd.borrow().raw_fd()
-                let q = s.replies.get(raw_id) ?? Vec.new<u8>()
+                let q = s.replies.get(id) ?? Vec.new<u8>()
                 for i in 0..reply.len() { q.push(reply.byte(i)) }
-                s.replies.insert(raw_id, q)
+                s.replies.insert(id, q)
             }
         })
     }
@@ -301,16 +312,16 @@ priv layer MockSamNet(state: std.sync.Shared<std.sync.Mutex<MockSamState>>): std
     fn try_sendfile_os(_fd: std.os.Fd, _file: std.sys.NativeFileFd, _offset: u64, _len: u64) -> Option<u64> fails { std.sys.IoError } { .None }
     fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> { .None }
     fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
-        let raw_id = fd.borrow().raw_fd()
+        let id = virtual_id(fd)?
         let taken = state.with_mutex(|mut s: MockSamState| {
-            let q = s.replies.get(raw_id) ?? Vec.new<u8>()
+            let q = s.replies.get(id) ?? Vec.new<u8>()
             let n = if q.len() < max_bytes { q.len() } else { max_bytes }
             let out: Vec<u8> = []
             let rest: Vec<u8> = []
             for i in 0..q.len() {
                 if i < n { out.push(q[i]) } else { rest.push(q[i]) }
             }
-            s.replies.insert(raw_id, rest)
+            s.replies.insert(id, rest)
             out
         })
         into.push_bytes(taken)
@@ -395,7 +406,7 @@ test "SamSession opens PRIMARY, STREAM, DATAGRAM, accepts streams, hides private
 priv layer MockSam31Net(state: std.sync.Shared<std.sync.Mutex<MockSamState>>): std.sys.Net {
     fn socket(_family: std.sys.IpFamily, _kind: std.sys.SockKind) -> std.os.Fd fails { std.sys.IoError } {
         let raw = state.with_mutex(|mut s: MockSamState| { let id = s.next_fd; s.next_fd += 1; id })
-        std.os.from_raw(raw)
+        virtual_fd(raw)?
     }
     fn listen(_addr: std.sys.SocketAddr, _options: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } {
         fail std.sys.io_of(std.os.ENOTSUP, "")
@@ -414,7 +425,7 @@ priv layer MockSam31Net(state: std.sync.Shared<std.sync.Mutex<MockSamState>>): s
             s.replies.insert(id, Vec.new<u8>())
             id
         })
-        std.os.from_raw(raw)
+        virtual_fd(raw)?
     }
     fn connect_start(_addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } {
         fail std.sys.io_of(std.os.ENOTSUP, "")
@@ -423,6 +434,7 @@ priv layer MockSam31Net(state: std.sync.Shared<std.sync.Mutex<MockSamState>>): s
     fn set_nonblocking(_fd: std.os.Fd, _on: bool) fails { std.sys.IoError } {}
     fn local_port(_fd: std.os.Fd) -> u16 fails { std.sys.IoError } { 47655 }
     fn send(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        let id = virtual_id(fd)?
         let text = match try std.text.from_utf8_slice(bytes) {
             .Ok(s) => s
             .Err(_) => "<binary>"
@@ -439,10 +451,9 @@ priv layer MockSam31Net(state: std.sync.Shared<std.sync.Mutex<MockSamState>>): s
                 ""
             }
             if !reply.is_empty() {
-                let raw_id = fd.borrow().raw_fd()
-                let q = s.replies.get(raw_id) ?? Vec.new<u8>()
+                let q = s.replies.get(id) ?? Vec.new<u8>()
                 for i in 0..reply.len() { q.push(reply.byte(i)) }
-                s.replies.insert(raw_id, q)
+                s.replies.insert(id, q)
             }
         })
     }
@@ -451,16 +462,16 @@ priv layer MockSam31Net(state: std.sync.Shared<std.sync.Mutex<MockSamState>>): s
     fn try_sendfile_os(_fd: std.os.Fd, _file: std.sys.NativeFileFd, _offset: u64, _len: u64) -> Option<u64> fails { std.sys.IoError } { .None }
     fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> { .None }
     fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
-        let raw_id = fd.borrow().raw_fd()
+        let id = virtual_id(fd)?
         let taken = state.with_mutex(|mut s: MockSamState| {
-            let q = s.replies.get(raw_id) ?? Vec.new<u8>()
+            let q = s.replies.get(id) ?? Vec.new<u8>()
             let n = if q.len() < max_bytes { q.len() } else { max_bytes }
             let out: Vec<u8> = []
             let rest: Vec<u8> = []
             for i in 0..q.len() {
                 if i < n { out.push(q[i]) } else { rest.push(q[i]) }
             }
-            s.replies.insert(raw_id, rest)
+            s.replies.insert(id, rest)
             out
         })
         into.push_bytes(taken)
@@ -541,17 +552,13 @@ test "SamSession.connect_with_timeout fails with TimedOut instead of hanging whe
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
         let listen_addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0 }
         let listener = std.sys.Net.listen(listen_addr, std.sys.ListenOptions { backlog: 4, reuse_addr: true, reuse_port: false, v6_only: .None })?
-        let port = std.sys.Net.local_port(listener) catch {
-            e => { std.sys.Net.close_quiet(move listener); fail e }
-        }
-        let raw_listener = std.os.into_raw(move listener)
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
 
         scope {
             let silent_router = fork {
-                let lfd = std.os.from_raw(raw_listener)
-                defer std.sys.Net.close_quiet(move lfd)
                 // Accept the client connection and intentionally never reply to HELLO / SESSION CREATE.
-                if (try std.sys.Net.accept(lfd)) is .Ok(client_fd) {
+                if (try std.sys.Net.accept(listener)) is .Ok(client_fd) {
                     defer std.sys.Net.close_quiet(move client_fd)
                     // Wait until client times out and closes.
                     let scratch = std.bytes.Bytes.new()

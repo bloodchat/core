@@ -113,9 +113,9 @@ priv fn read_sam_line_until(
 
     let poller = std.sys.Poll.open() catch { std.sys.IoError { .. } => fail .IoError }
     defer { let _ = try std.sys.Poll.close(mut poller) }
-    std.sys.Poll.register(
+    std.sys.Poll.register_fd(
         mut poller,
-        fd.borrow().raw_fd(),
+        fd.borrow(),
         std.sys.Token { raw: 1 },
         std.sys.Interest.of(.Readable),
     ) catch { std.sys.IoError { .. } => fail .IoError }
@@ -236,25 +236,49 @@ priv fn naming_lookup_until(fd: std.os.Fd, name: str, deadline: u64) -> str need
     val
 }
 
-/// What `SamRelayBackendForSession` uses of a session, in a form that tasks can share. The session
-/// still owns and closes the two sockets. Its lock is held during each name lookup, so that tasks
-/// can't read each other's replies. `SamSession.close` sets `closed`, so a later send can't reach
-/// another socket that got the same number, nor a later stream use a newer session with the same ID.
-pub struct SamLink {
-    priv closed: bool,
-    priv control: i32,
-    priv udp: i32,
+// The two sockets of an open session. The control socket has no other owner.
+priv linear struct LinkSockets {
+    control: std.os.Fd,
+    udp: std.sync.Shared<std.os.Fd>,
+}
+
+/// What `SamRelayBackendForSession` uses of a session, in a form that tasks can share. Its lock is
+/// held during each name lookup, so that tasks can't read each other's replies. `SamSession.close`
+/// takes the sockets out, so a handle that is left can't send anything through the closed session,
+/// nor open a stream through a newer session with the same ID.
+/// Release a handle from `share()` with `SamLink.release`.
+pub linear struct SamLink {
+    priv sockets: Option<LinkSockets>,
     priv endpoint: SamEndpoint,
     priv stream_sub_id: str,
     priv datagram_sub_id: str,
     priv has_datagram_subsession: bool,
 }
 
+priv fn close_sockets(move sockets: LinkSockets) needs { std.sys.Net } {
+    let LinkSockets { control, udp } = sockets
+    std.sys.Net.close_quiet(move control)
+    release_socket(move udp)
+}
+
+/// Gives back one handle to a session's link. The session itself stays open until `SamSession.close`.
+pub fn SamLink.release(move link: std.sync.Shared<std.sync.Mutex<SamLink>>) needs { std.sys.Net } {
+    std.sync.Shared.release_mutex_with(move link) { move l =>
+        let SamLink { sockets, endpoint: _, stream_sub_id: _, datagram_sub_id: _, has_datagram_subsession: _ } = l
+        if move sockets is .Some(open) { close_sockets(move open) }
+    }
+}
+
+// Gives back one share of a socket. The last one closes it.
+priv fn release_socket(move fd: std.sync.Shared<std.os.Fd>) needs { std.sys.Net } {
+    std.sync.Shared.release_with(move fd) { move last => std.sys.Net.close_quiet(move last) }
+}
+
 /// Linear handle to an active SAMv3.3 PRIMARY session with STREAM and DATAGRAM subsessions.
 /// Private key material returned by the router is kept private and wiped in `SamSession.close`.
 pub linear struct SamSession {
-    priv control_fd: std.os.Fd,
-    priv udp_fd: std.os.Fd,
+    // Shared with `link`, so that waiting for a datagram doesn't need its lock.
+    priv udp: std.sync.Shared<std.os.Fd>,
     priv local_private_dest: Vec<u8>,
     pub link: std.sync.Shared<std.sync.Mutex<SamLink>>,
     pub endpoint: SamEndpoint,
@@ -414,18 +438,16 @@ priv fn connect_within(
         dgram_reply.require_ok()?
     }
 
+    let udp = std.sync.Shared.new(move udp_fd)
     let link = std.sync.Shared.new_mutex(SamLink {
-        closed: false,
-        control: control_fd.borrow().raw_fd(),
-        udp: udp_fd.borrow().raw_fd(),
+        sockets: .Some(LinkSockets { control: move control_fd, udp: udp.share() }),
         endpoint,
         stream_sub_id: stream_sub_id.clone(),
         datagram_sub_id: datagram_sub_id.clone(),
         has_datagram_subsession: supports_primary,
     })
     SamSession {
-        control_fd,
-        udp_fd,
+        udp,
         local_private_dest,
         link,
         endpoint,
@@ -441,7 +463,12 @@ priv fn connect_within(
 
 /// Resolves an I2P name (`.b32.i2p` or `ME`) to its full Base64 destination using this session's control socket.
 pub fn SamSession.naming_lookup(session: SamSession, name: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { SamError } {
-    session.link.with_mutex(|mut _l: SamLink| { try naming_lookup_on(session.control_fd, name) })?
+    session.link.with_mutex(|mut l: SamLink| { try link_lookup(l, name) })?
+}
+
+priv fn link_lookup(l: SamLink, name: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { SamError } {
+    let .Some(open) = l.sockets else { fail .Closed }
+    naming_lookup_on(open.control, name)?
 }
 
 /// Opens a new outbound relayed stream to `peer` through the STREAM subsession.
@@ -508,11 +535,6 @@ pub fn SamAcceptPending.cancel(move pending: SamAcceptPending) needs { std.sys.N
     std.sys.Net.close_quiet(move fd)
 }
 
-pub fn SamAcceptPending.into_raw_fd(move pending: SamAcceptPending) -> i32 {
-    let SamAcceptPending { fd } = pending
-    std.os.into_raw(move fd)
-}
-
 /// Phase 1 of `STREAM ACCEPT`: dials loopback SAM, completes `HELLO`, sends `STREAM ACCEPT`,
 /// and waits until the router replies `STREAM STATUS RESULT=OK`. Only after this returns is the
 /// receiver guaranteed registered on the router to accept an incoming `STREAM CONNECT`.
@@ -538,10 +560,10 @@ pub fn prepare_accept_stream(
     SamAcceptPending { fd }
 }
 
-/// Phase 2 of `STREAM ACCEPT`: reads the incoming peer's destination line from an already-registered
-/// `STREAM ACCEPT` socket (`raw_fd` from `SamAcceptPending.into_raw_fd`) and returns the live `SamStream`.
-pub fn finish_accept_stream_raw(raw_fd: i32) -> SamStream needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { SamError } {
-    let fd = std.os.from_raw(raw_fd)
+/// Phase 2 of `STREAM ACCEPT`: waits for the incoming peer's destination line on the socket from
+/// `prepare_accept_stream` and returns the live `SamStream`. Closes the socket if that fails.
+pub fn finish_accept_stream(move pending: SamAcceptPending) -> SamStream needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { SamError } {
+    let SamAcceptPending { fd } = pending
     errdefer std.sys.Net.close_quiet(move fd)
 
     let peer_line = read_sam_line_until(fd, std.sys.Clock.now() + DEFAULT_SAM_ACCEPT_TIMEOUT_NS)?
@@ -568,9 +590,7 @@ pub fn accept_stream_on(
     endpoint: SamEndpoint,
     stream_sub_id: str,
 ) -> SamStream needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { SamError } {
-    let pending = prepare_accept_stream(endpoint, stream_sub_id)?
-    let raw_fd = SamAcceptPending.into_raw_fd(move pending)
-    finish_accept_stream_raw(raw_fd)?
+    finish_accept_stream(prepare_accept_stream(endpoint, stream_sub_id)?)?
 }
 
 /// Accepts one inbound relayed stream on this session's STREAM subsession (`STREAM ACCEPT SILENT=false`).
@@ -589,21 +609,21 @@ pub fn SamSession.send_datagram(
     payload: [u8],
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { SamError } {
     if !session.has_datagram_subsession { fail .DatagramsUnavailable }
-    session.link.with_mutex(|mut _l: SamLink| {
-        try send_datagram_on(session.control_fd, session.udp_fd, session.endpoint.udp, session.datagram_sub_id, peer, payload)
+    session.link.with_mutex(|mut l: SamLink| {
+        try send_datagram_on(l, session.endpoint.udp, session.datagram_sub_id, peer, payload)
     })?
 }
 
 priv fn send_datagram_on(
-    control_fd: std.os.Fd,
-    udp_fd: std.os.Fd,
+    l: SamLink,
     router: std.sys.SocketAddr,
     datagram_sub_id: str,
     peer: bloodchat.core.PeerAddr,
     payload: [u8],
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { SamError } {
+    let .Some(open) = l.sockets else { fail .Closed }
     validate_loopback(router)?
-    let target_dest = match try naming_lookup_on(control_fd, peer.as_str()) {
+    let target_dest = match try naming_lookup_on(open.control, peer.as_str()) {
         .Ok(full) => {
             let owner = peer_addr_from_i2p_destination(full) catch { _ => fail .ProtocolError }
             if owner.as_str() != peer.as_str() { fail .ProtocolError }
@@ -612,9 +632,8 @@ priv fn send_datagram_on(
         .Err(_) => peer.as_str()
     }
     let packet = encode_sam_datagram(datagram_sub_id, target_dest, payload)?
-    let _ = std.sys.Net.send_to(udp_fd, router, packet) catch {
-        std.sys.IoError { .. } => fail .IoError
-    }
+    let sent = open.udp.with(|fd| try std.sys.Net.send_to(fd, router, packet))
+    if sent is .Err(_) { fail .IoError }
 }
 
 // No UDP packet is larger. Asking for less would let an oversized packet from any local
@@ -633,20 +652,19 @@ pub fn SamSession.recv_datagram(
     let raw = std.bytes.Bytes.new()
     loop {
         raw.clear()
-        let info = std.sys.Net.recv_from(session.udp_fd, mut raw, MAX_UDP_LEN) catch {
-            std.sys.IoError { .. } => fail .IoError
-        }
+        let got = session.udp.with(|fd| try std.sys.Net.recv_from(fd, mut raw, MAX_UDP_LEN))
+        let .Ok(info) = got else { fail .IoError }
         if info.addr.ip() == session.endpoint.udp.ip() && info.addr.port() == session.endpoint.udp.port() { break }
     }
     if raw.len() > max_bytes { fail .IoError }
     parse_sam_datagram(raw.view_of())?
 }
 
-/// Wipes private destination material and closes both the SAM control and UDP sockets.
+/// Wipes private destination material and closes both the SAM control and UDP sockets, also when
+/// other handles to `link` are left.
 pub fn SamSession.close(move session: SamSession) needs { std.sys.Net } {
     let SamSession {
-        control_fd,
-        udp_fd,
+        udp,
         local_private_dest,
         link,
         endpoint: _,
@@ -659,10 +677,10 @@ pub fn SamSession.close(move session: SamSession) needs { std.sys.Net } {
         has_datagram_subsession: _,
     } = session
     local_private_dest.zeroize()
-    link.with_mutex(|mut l: SamLink| { l.closed = true })
-    std.sync.Shared.release_mutex(move link)
-    std.sys.Net.close_quiet(move control_fd)
-    std.sys.Net.close_quiet(move udp_fd)
+    let sockets = link.with_mutex(|mut l: SamLink| { Option.take(mut l.sockets) })
+    if move sockets is .Some(open) { close_sockets(move open) }
+    release_socket(move udp)
+    SamLink.release(move link)
 }
 
 /// Maps `SamError` into `bloodchat.core.TransportError`.
@@ -694,14 +712,9 @@ priv fn link_route(link: std.sync.Shared<std.sync.Mutex<SamLink>>) -> LinkRoute 
 }
 
 priv fn send_link_datagram(l: SamLink, peer: bloodchat.core.PeerAddr, data: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { SamError } {
-    if l.closed { fail .Closed }
+    if l.sockets is .None { fail .Closed }
     if !l.has_datagram_subsession { fail .DatagramsUnavailable }
-    let control = std.os.from_raw(l.control)
-    let udp = std.os.from_raw(l.udp)
-    let sent = try send_datagram_on(control, udp, l.endpoint.udp, l.datagram_sub_id, peer, data)
-    let _ = std.os.into_raw(move control)
-    let _ = std.os.into_raw(move udp)
-    sent?
+    send_datagram_on(l, l.endpoint.udp, l.datagram_sub_id, peer, data)?
 }
 
 /// Live `RelayBackend` layer using an already-connected `SamSession`, given as its `link`,
@@ -714,11 +727,8 @@ pub layer SamRelayBackendForSession(
     known_dests: Vec<SamKv>,
 ): RelayBackend needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { SamError } {
     let route: LinkRoute = link_route(link)?;
-    let state: std.sync.Shared<std.sync.Mutex<SamRelayPool>> = std.sync.Shared.new_mutex(SamRelayPool {
-        next_stream_id: 1,
-        streams: Map.new<u64, i32>(),
-    });
-    defer close_pool(state);
+    let state: std.sync.Shared<std.sync.Mutex<SamRelayPool>> = new_pool();
+    defer close_pool(move state);
 
     fn open_stream(peer: bloodchat.core.PeerAddr) -> bloodchat.core.StreamId fails { bloodchat.core.TransportError } {
         let addr = peer.as_str()
@@ -730,55 +740,21 @@ pub layer SamRelayBackendForSession(
             }
         }
         // If the lock is taken, a lookup is running and the session is still open.
-        if link.try_with_mutex(|mut l: SamLink| { l.closed }) is .Some(true) { fail .Closed }
+        if link.try_with_mutex(|mut l: SamLink| { l.sockets is .None }) is .Some(true) { fail .Closed }
         let stream = open_stream_on(route.endpoint, route.stream_sub_id, peer, dest_override) catch { e => fail sam_error_to_transport(e) }
-        let SamStream { fd, peer: _ } = stream
-        let raw_fd = std.os.into_raw(move fd)
-        let id = state.with_mutex(|mut pool: SamRelayPool| {
-            let cur = pool.next_stream_id
-            pool.next_stream_id += 1
-            pool.streams.insert(cur, raw_fd)
-            cur
-        })
-        bloodchat.core.StreamId { value: id }
+        pool_add(state, move stream)
     }
 
     fn send_stream(_peer: bloodchat.core.PeerAddr, stream: bloodchat.core.StreamId, data: [u8]) fails { bloodchat.core.TransportError } {
-        let raw_opt: Option<i32> = state.with_mutex(|mut pool: SamRelayPool| {
-            match try pool.streams.get(stream.value) {
-                .Ok(r) => Option.Some(r)
-                .Err(_) => Option.None
-            }
-        })
-        let .Some(raw_fd) = raw_opt else { fail .Closed }
-        let fd = std.os.from_raw(raw_fd)
-        let res = try std.sys.Net.send(fd, data)
-        let _ = std.os.into_raw(move fd)
-        if res is .Err(_) { fail .Unreachable }
+        pool_send(state, stream, data)?
     }
 
     fn recv_stream(_peer: bloodchat.core.PeerAddr, stream: bloodchat.core.StreamId, max_bytes: u64) -> Vec<u8> fails { bloodchat.core.TransportError } {
-        let raw_opt: Option<i32> = state.with_mutex(|mut pool: SamRelayPool| {
-            match try pool.streams.get(stream.value) {
-                .Ok(r) => Option.Some(r)
-                .Err(_) => Option.None
-            }
-        })
-        let .Some(raw_fd) = raw_opt else { fail .Closed }
-        let fd = std.os.from_raw(raw_fd)
-        let buf = std.bytes.Bytes.new()
-        let res = try std.sys.Net.recv_upto(fd, mut buf, max_bytes)
-        let _ = std.os.into_raw(move fd)
-        if res is .Err(_) { fail .Unreachable }
-        buf.into_vec()
+        pool_recv(state, stream, max_bytes)?
     }
 
     fn close_stream(_peer: bloodchat.core.PeerAddr, stream: bloodchat.core.StreamId) fails { bloodchat.core.TransportError } {
-        let raw_opt = state.with_mutex(|mut pool: SamRelayPool| { pool.streams.remove(stream.value) })
-        if raw_opt is .Some(raw_fd) {
-            let fd = std.os.from_raw(raw_fd)
-            std.sys.Net.close_quiet(move fd)
-        }
+        pool_close(state, stream)
     }
 
     fn send_datagram(peer: bloodchat.core.PeerAddr, data: [u8]) fails { bloodchat.core.TransportError } {
@@ -798,12 +774,9 @@ pub layer SamRelayBackendWithOptions(
     known_dests: Vec<SamKv>,
 ): RelayBackend needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { SamError } {
     let session: SamSession = SamSession.connect_with_options(endpoint, primary_id, destination, options)?;
-    let state: std.sync.Shared<std.sync.Mutex<SamRelayPool>> = std.sync.Shared.new_mutex(SamRelayPool {
-        next_stream_id: 1,
-        streams: Map.new<u64, i32>(),
-    });
+    let state: std.sync.Shared<std.sync.Mutex<SamRelayPool>> = new_pool();
     defer SamSession.close(move session);
-    defer close_pool(state);
+    defer close_pool(move state);
 
     fn open_stream(peer: bloodchat.core.PeerAddr) -> bloodchat.core.StreamId fails { bloodchat.core.TransportError } {
         let addr = peer.as_str()
@@ -815,53 +788,19 @@ pub layer SamRelayBackendWithOptions(
             }
         }
         let stream = session.open_stream_dest(peer, dest_override) catch { e => fail sam_error_to_transport(e) }
-        let SamStream { fd, peer: _ } = stream
-        let raw_fd = std.os.into_raw(move fd)
-        let id = state.with_mutex(|mut pool: SamRelayPool| {
-            let cur = pool.next_stream_id
-            pool.next_stream_id += 1
-            pool.streams.insert(cur, raw_fd)
-            cur
-        })
-        bloodchat.core.StreamId { value: id }
+        pool_add(state, move stream)
     }
 
     fn send_stream(_peer: bloodchat.core.PeerAddr, stream: bloodchat.core.StreamId, data: [u8]) fails { bloodchat.core.TransportError } {
-        let raw_opt: Option<i32> = state.with_mutex(|mut pool: SamRelayPool| {
-            match try pool.streams.get(stream.value) {
-                .Ok(r) => Option.Some(r)
-                .Err(_) => Option.None
-            }
-        })
-        let .Some(raw_fd) = raw_opt else { fail .Closed }
-        let fd = std.os.from_raw(raw_fd)
-        let res = try std.sys.Net.send(fd, data)
-        let _ = std.os.into_raw(move fd)
-        if res is .Err(_) { fail .Unreachable }
+        pool_send(state, stream, data)?
     }
 
     fn recv_stream(_peer: bloodchat.core.PeerAddr, stream: bloodchat.core.StreamId, max_bytes: u64) -> Vec<u8> fails { bloodchat.core.TransportError } {
-        let raw_opt: Option<i32> = state.with_mutex(|mut pool: SamRelayPool| {
-            match try pool.streams.get(stream.value) {
-                .Ok(r) => Option.Some(r)
-                .Err(_) => Option.None
-            }
-        })
-        let .Some(raw_fd) = raw_opt else { fail .Closed }
-        let fd = std.os.from_raw(raw_fd)
-        let buf = std.bytes.Bytes.new()
-        let res = try std.sys.Net.recv_upto(fd, mut buf, max_bytes)
-        let _ = std.os.into_raw(move fd)
-        if res is .Err(_) { fail .Unreachable }
-        buf.into_vec()
+        pool_recv(state, stream, max_bytes)?
     }
 
     fn close_stream(_peer: bloodchat.core.PeerAddr, stream: bloodchat.core.StreamId) fails { bloodchat.core.TransportError } {
-        let raw_opt = state.with_mutex(|mut pool: SamRelayPool| { pool.streams.remove(stream.value) })
-        if raw_opt is .Some(raw_fd) {
-            let fd = std.os.from_raw(raw_fd)
-            std.sys.Net.close_quiet(move fd)
-        }
+        pool_close(state, stream)
     }
 
     fn send_datagram(peer: bloodchat.core.PeerAddr, data: [u8]) fails { bloodchat.core.TransportError } {
@@ -877,62 +816,25 @@ pub layer SamRelayBackend(
     destination: str,
 ): RelayBackend needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { SamError } {
     let session: SamSession = SamSession.connect(endpoint, primary_id, destination)?;
-    let state: std.sync.Shared<std.sync.Mutex<SamRelayPool>> = std.sync.Shared.new_mutex(SamRelayPool {
-        next_stream_id: 1,
-        streams: Map.new<u64, i32>(),
-    });
+    let state: std.sync.Shared<std.sync.Mutex<SamRelayPool>> = new_pool();
     defer SamSession.close(move session);
-    defer close_pool(state);
+    defer close_pool(move state);
 
     fn open_stream(peer: bloodchat.core.PeerAddr) -> bloodchat.core.StreamId fails { bloodchat.core.TransportError } {
         let stream = session.open_stream(peer) catch { e => fail sam_error_to_transport(e) }
-        let SamStream { fd, peer: _ } = stream
-        let raw_fd = std.os.into_raw(move fd)
-        let id = state.with_mutex(|mut pool: SamRelayPool| {
-            let cur = pool.next_stream_id
-            pool.next_stream_id += 1
-            pool.streams.insert(cur, raw_fd)
-            cur
-        })
-        bloodchat.core.StreamId { value: id }
+        pool_add(state, move stream)
     }
 
     fn send_stream(_peer: bloodchat.core.PeerAddr, stream: bloodchat.core.StreamId, data: [u8]) fails { bloodchat.core.TransportError } {
-        let raw_opt: Option<i32> = state.with_mutex(|mut pool: SamRelayPool| {
-            match try pool.streams.get(stream.value) {
-                .Ok(r) => Option.Some(r)
-                .Err(_) => Option.None
-            }
-        })
-        let .Some(raw_fd) = raw_opt else { fail .Closed }
-        let fd = std.os.from_raw(raw_fd)
-        let res = try std.sys.Net.send(fd, data)
-        let _ = std.os.into_raw(move fd)
-        if res is .Err(_) { fail .Unreachable }
+        pool_send(state, stream, data)?
     }
 
     fn recv_stream(_peer: bloodchat.core.PeerAddr, stream: bloodchat.core.StreamId, max_bytes: u64) -> Vec<u8> fails { bloodchat.core.TransportError } {
-        let raw_opt: Option<i32> = state.with_mutex(|mut pool: SamRelayPool| {
-            match try pool.streams.get(stream.value) {
-                .Ok(r) => Option.Some(r)
-                .Err(_) => Option.None
-            }
-        })
-        let .Some(raw_fd) = raw_opt else { fail .Closed }
-        let fd = std.os.from_raw(raw_fd)
-        let buf = std.bytes.Bytes.new()
-        let res = try std.sys.Net.recv_upto(fd, mut buf, max_bytes)
-        let _ = std.os.into_raw(move fd)
-        if res is .Err(_) { fail .Unreachable }
-        buf.into_vec()
+        pool_recv(state, stream, max_bytes)?
     }
 
     fn close_stream(_peer: bloodchat.core.PeerAddr, stream: bloodchat.core.StreamId) fails { bloodchat.core.TransportError } {
-        let raw_opt = state.with_mutex(|mut pool: SamRelayPool| { pool.streams.remove(stream.value) })
-        if raw_opt is .Some(raw_fd) {
-            let fd = std.os.from_raw(raw_fd)
-            std.sys.Net.close_quiet(move fd)
-        }
+        pool_close(state, stream)
     }
 
     fn send_datagram(peer: bloodchat.core.PeerAddr, data: [u8]) fails { bloodchat.core.TransportError } {
@@ -940,16 +842,78 @@ pub layer SamRelayBackend(
     }
 }
 
-priv struct SamRelayPool {
+// The open streams of one backend. A send or receive takes its own share of the socket and uses it
+// without the pool's lock, so a slow stream doesn't hold up the others.
+priv linear struct SamRelayPool {
     next_stream_id: u64,
-    streams: Map<u64, i32>,
+    streams: std.BTreeMap<u64, std.sync.Shared<std.os.Fd>>,
 }
 
-// Closes the streams still open when a backend goes out of scope. `close_stream` removes
-// its stream from the pool, so none is closed twice.
-priv fn close_pool(state: std.sync.Shared<std.sync.Mutex<SamRelayPool>>) needs { std.sys.Net } {
-    let left = state.with_mutex(|mut pool: SamRelayPool| { std.mem.replace(mut pool.streams, Map.new<u64, i32>()) })
-    for raw in left.values_view() { std.sys.Net.close_quiet(std.os.from_raw(raw)) }
+priv fn new_pool() -> std.sync.Shared<std.sync.Mutex<SamRelayPool>> {
+    std.sync.Shared.new_mutex(SamRelayPool { next_stream_id: 1, streams: std.BTreeMap.new() })
+}
+
+priv fn pool_add(state: std.sync.Shared<std.sync.Mutex<SamRelayPool>>, move stream: SamStream) -> bloodchat.core.StreamId needs { std.sys.Net } {
+    let SamStream { fd, peer: _ } = stream
+    let socket = std.sync.Shared.new(move fd)
+    let id = state.with_mutex(|mut pool: SamRelayPool| {
+        let cur = pool.next_stream_id
+        pool.next_stream_id += 1
+        // IDs are never used again, so nothing is replaced.
+        if move pool.streams.replace(cur, socket.share()) is .Some(old) { release_socket(move old) }
+        cur
+    })
+    release_socket(move socket)
+    bloodchat.core.StreamId { value: id }
+}
+
+priv fn pool_socket(state: std.sync.Shared<std.sync.Mutex<SamRelayPool>>, stream: bloodchat.core.StreamId) -> std.sync.Shared<std.os.Fd> fails { bloodchat.core.TransportError } {
+    let found: Option<std.sync.Shared<std.os.Fd>> = state.with_mutex(|mut pool: SamRelayPool| {
+        match pool.streams.get_view(stream.value) {
+            .Some(socket) => Option.Some(socket.share())
+            .None => Option.None
+        }
+    })
+    let .Some(socket) = move found else { fail .Closed }
+    socket
+}
+
+priv fn pool_send(state: std.sync.Shared<std.sync.Mutex<SamRelayPool>>, stream: bloodchat.core.StreamId, data: [u8]) needs { std.sys.Net } fails { bloodchat.core.TransportError } {
+    let socket = pool_socket(state, stream)?
+    let sent = socket.with(|fd| try std.sys.Net.send(fd, data))
+    release_socket(move socket)
+    if sent is .Err(_) { fail .Unreachable }
+}
+
+priv fn pool_recv(state: std.sync.Shared<std.sync.Mutex<SamRelayPool>>, stream: bloodchat.core.StreamId, max_bytes: u64) -> Vec<u8> needs { std.sys.Net } fails { bloodchat.core.TransportError } {
+    let socket = pool_socket(state, stream)?
+    let buf = std.bytes.Bytes.new()
+    let got = socket.with(|fd| try std.sys.Net.recv_upto(fd, mut buf, max_bytes))
+    release_socket(move socket)
+    if got is .Err(_) { fail .Unreachable }
+    buf.into_vec()
+}
+
+// The stream takes no new calls from here on. If a task is still reading or sending, its share keeps
+// the socket open until that call returns. The router is then told at once that nothing more comes,
+// so that it ends the stream and the reader wakes up. `std.sys.Net` can't wake a reader by itself:
+// if the router ignores this, the socket stays open until the peer sends something or hangs up.
+priv fn pool_close(state: std.sync.Shared<std.sync.Mutex<SamRelayPool>>, stream: bloodchat.core.StreamId) needs { std.sys.Net } {
+    let found = state.with_mutex(|mut pool: SamRelayPool| { pool.streams.remove(stream.value) })
+    if move found is .Some(socket) {
+        if std.sync.Shared.strong_count(socket) > 1 {
+            let _ = socket.with(|fd| try std.sys.Net.shutdown_write(fd))
+        }
+        release_socket(move socket)
+    }
+}
+
+// Closes the streams still open when a backend goes out of scope.
+priv fn close_pool(move state: std.sync.Shared<std.sync.Mutex<SamRelayPool>>) needs { std.sys.Net } {
+    std.sync.Shared.release_mutex_with(move state) { move pool =>
+        let SamRelayPool { next_stream_id: _, streams } = pool
+        std.Vec.drain_with(std.BTreeMap.into_values(move streams)) { move socket => release_socket(move socket) }
+    }
 }
 
 @derive(Copy)

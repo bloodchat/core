@@ -3,15 +3,18 @@ namespace bloodchat.i2p_relay;
 // Sends one frame through the active Transport and reads it at `sub_id`.
 priv fn relay_frame(endpoint: SamEndpoint, sub_id: str, to: bloodchat.core.PeerAddr, frame: [u8]) -> Vec<u8> needs { bloodchat.core.Transport, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { SamError, bloodchat.core.TransportError } {
     let pending = prepare_accept_stream(endpoint, sub_id)?
-    let accepting = SamAcceptPending.into_raw_fd(move pending)
+    push_frame(to, frame) catch { e => { SamAcceptPending.cancel(move pending); fail e } }
+    read_frame(move pending)?
+}
+
+priv fn push_frame(to: bloodchat.core.PeerAddr, frame: [u8]) needs { bloodchat.core.Transport } fails { bloodchat.core.TransportError } {
     let id = bloodchat.core.Transport.open_stream(to)?
     bloodchat.core.Transport.send_stream(to, id, frame)?
     bloodchat.core.Transport.close_stream(to, id)?
-    read_frame(accepting)?
 }
 
-priv fn read_frame(accepting: i32) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { SamError } {
-    let stream = finish_accept_stream_raw(accepting)?
+priv fn read_frame(move pending: SamAcceptPending) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { SamError } {
+    let stream = finish_accept_stream(move pending)?
     defer SamStream.close(move stream)
     let got = std.bytes.Bytes.new()
     while stream.recv_upto(mut got, 65536)? > 0 {}
@@ -21,12 +24,13 @@ priv fn read_frame(accepting: i32) -> Vec<u8> needs { std.sys.Net, std.sys.Poll,
 // The answering direction, from a plain session to the relay backend's subsession.
 priv fn answer_frame(endpoint: SamEndpoint, from: SamSession, sub_id: str, to: bloodchat.core.PeerAddr, frame: [u8]) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { SamError } {
     let pending = prepare_accept_stream(endpoint, sub_id)?
-    let accepting = SamAcceptPending.into_raw_fd(move pending)
-    let stream = from.open_stream(to)?
-    let sent = try stream.send(frame)
-    SamStream.close(move stream)
-    if sent is .Err(_) { fail .IoError }
-    read_frame(accepting)?
+    let sent = try {
+        let stream = from.open_stream(to)?
+        defer SamStream.close(move stream)
+        stream.send(frame)?
+    }
+    if sent is .Err(e) { SamAcceptPending.cancel(move pending); fail e }
+    read_frame(move pending)?
 }
 
 test "onboarding, DM, room, file and voice flows in I2pRelayOnly reach only the configured router" {
@@ -36,11 +40,13 @@ test "onboarding, DM, room, file and voice flows in I2pRelayOnly reach only the 
         std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks, std.sys.Random.Live,
         bloodchat.crypto.NativeKem, bloodchat.crypto.Crypto.PureBlood, bloodchat.crypto.Crypto.Hybrid, bloodchat.core.MemStore,
     } {
-        let (ep, raw_tcp, raw_udp) = open_router()?
+        let (ep, tcp, udp) = open_router()?
+        defer std.sys.Net.close_quiet(move tcp)
+        defer std.sys.Net.close_quiet(move udp)
         let stop = std.sync.WaitFlag.new()
         defer std.sync.WaitFlag.close(move stop)
         scope {
-            let router = fork { run_router(raw_tcp, raw_udp, stop)? }
+            let router = fork { run_router(tcp, udp, stop)? }
             try {
                 provide { AuditNet(log), AuditDns(log) } {
                     // Onboarding: identity, encrypted storage, session.
@@ -86,9 +92,8 @@ test "onboarding, DM, room, file and voice flows in I2pRelayOnly reach only the 
 
                         // Direct message.
                         let pending = prepare_accept_stream(ep, bob.stream_sub_id)?
-                        let accepting = SamAcceptPending.into_raw_fd(move pending)
-                        let _ = a_dm.send_message("hi bob")?
-                        assert std.bytes.eq(b_dm.open_message(read_frame(accepting)?)?.body, "hi bob")
+                        if (try a_dm.send_message("hi bob")) is .Err(e) { SamAcceptPending.cancel(move pending); fail e }
+                        assert std.bytes.eq(b_dm.open_message(read_frame(move pending)?)?.body, "hi bob")
 
                         // Room event.
                         let pub_a = a_id.public.ed25519_pub

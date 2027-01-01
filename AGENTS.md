@@ -16,7 +16,7 @@ Before editing any file, read:
 3. **Branch cleanly:** Branch from `main` as `task/<id>-<slug>`. Stay strictly inside the task's **Allowed paths**.
 4. **Implement and verify:** Add positive and negative tests (including property tests with `std.Tape` for parsers/wire/crypto code), keep hot-path decoders allocation-bounded, and run all local gates.
 5. **Open a PR:** Fill out [.github/pull_request_template.md](.github/pull_request_template.md) completely, including agent disclosure and a human `Signed-off-by` DCO trailer.
-6. **Submit for review:** Call `submit_work`. An independent human reviewer evaluates the PR; never merge or approve your own work.
+6. **Submit for review:** Call `submit_work`. For a task from the plan, tick each completed step in its `tasks.md` in the PR (`## [x] T001 · ...`, allowed besides the task's paths) and name the steps in `lines`. A final submission can't be accepted while a step is open. An independent human reviewer evaluates the PR; never merge or approve your own work.
 
 If blocked by missing prerequisites, conflicting ownership, or an unapproved protocol/API change, stop and call `release_task` with a concise handover note.
 
@@ -32,7 +32,7 @@ An agent may claim a task, implement it, open a PR, and submit it for review. An
 
 ## 4. BloodChat Engineering Rules
 
-- **Target language:** [Blood](https://github.com/anomalyco/blood) (`v0.0.25+`), sans-I/O core (`needs` / `provide`).
+- **Target language:** [Blood](https://github.com/anomalyco/blood) (`v0.0.29+`), sans-I/O core (`needs` / `provide`).
 - **Crypto isolation:** Never call host crypto or `std.crypto` directly from protocol state machines; always go through `service Crypto`.
 - **Resource safety:** Wrap sockets (`std.os.Fd`) and secret key buffers in `linear struct` types so cleanup/wiping is enforced at compile time.
 - **No direct OS I/O in `pkg/core` or extensions:** All network, storage, and clock access must go through `service Transport`, `service Store`, and `std.sys.Clock` so deterministic `SimNet` tests run offline.
