@@ -4,8 +4,9 @@ namespace bloodchat.ext_rooms;
 //
 // Everything here is bytes in and bytes out. The app sends the join request,
 // room keys and key request only inside an authenticated 1:1 session, and passes
-// in the identity that session proved. The join hello is the exception: it comes
-// before that session, so nothing in it is trusted.
+// in the identity that session proved. The join hello and the creator's answer to
+// it are the exception: they come before that session, so the identities in them
+// are only claims until the handshake proves them.
 
 pub const MAX_ROOM_MEMBERS: u64 = 256;
 pub const MAX_USED_INVITES: u64 = 1024;
@@ -18,12 +19,13 @@ priv const KIND_JOIN_REQUEST: u8 = 2;
 priv const KIND_ROOM_KEYS: u8 = 3;
 priv const KIND_KEY_REQUEST: u8 = 4;
 priv const KIND_KEY_ANSWER: u8 = 5;
+priv const KIND_CREATOR_IDENTITY: u8 = 6;
 
 priv const PEER_ADDR_LEN: u64 = 60;
 /// Creator address, creator key, epoch, expiry, nonce and signature.
 priv const INVITE_TAIL_LEN: u64 = PEER_ADDR_LEN + 32 + 4 + 8 + 16 + 64;
-/// Ed25519 key, X25519 key, ML-KEM flag and key, and relay address.
-priv const IDENTITY_LEN: u64 = 32 + 32 + 1 + 1184 + PEER_ADDR_LEN;
+/// Ed25519 key, X25519 key, ML-KEM flag and key, relay address and node id.
+priv const IDENTITY_LEN: u64 = 32 + 32 + 1 + 1184 + PEER_ADDR_LEN + 32;
 priv const EPOCH_HEAD_LEN: u64 = 4 + 32 + 2;
 priv const USED_INVITE_LEN: u64 = 24;
 
@@ -31,6 +33,14 @@ priv const USED_INVITE_LEN: u64 = 24;
 pub struct JoinHello {
     pub invite: RoomInvite,
     pub joiner: bloodchat.ext_identity.PublicIdentity,
+}
+
+/// The creator's answer to a valid join hello.
+pub struct JoinAnswer {
+    /// Who to expect in the 1:1 handshake. This admits nobody.
+    pub joiner: bloodchat.ext_identity.PublicIdentity,
+    /// The creator's identity, to send back on the stream the hello came from.
+    pub reply: Vec<u8>,
 }
 
 /// One room key message and the members it is for. `message` holds epoch secrets
@@ -206,6 +216,36 @@ priv fn read_invite(raw: [u8], room_id: str, pos: u64) -> RoomInvite fails { Roo
     }
 }
 
+priv fn push_identity(mut out: std.bytes.Bytes, id: bloodchat.ext_identity.PublicIdentity) fails { RoomError } {
+    let .Some(addr) = id.relay_addr else { fail .InvalidPayload }
+    out.push_bytes(id.ed25519_pub)
+    out.push_bytes(id.x25519_pub)
+    out.push_byte(if id.has_mlkem768 { 1u8 } else { 0u8 })
+    out.push_bytes(if id.has_mlkem768 { id.mlkem768_pub } else { [0u8; 1184] })
+    out.push_str(addr.as_str())
+    out.push_bytes(id.node_id.bytes)
+}
+
+/// Reads an identity without verifying it.
+priv fn read_identity(raw: [u8], pos: u64) -> bloodchat.ext_identity.PublicIdentity fails { RoomError } {
+    if pos + IDENTITY_LEN > raw.len || raw[pos + 64] > 1 { fail .InvalidPayload }
+    let mlkem768_pub = [0u8; 1184]
+    for i in 0..1184 {
+        mlkem768_pub[i] = raw[pos + 65 + i]
+        // Without an ML-KEM key the field must be empty.
+        if raw[pos + 64] == 0 && mlkem768_pub[i] != 0 { fail .InvalidPayload }
+    }
+    bloodchat.ext_identity.PublicIdentity {
+        node_id: bloodchat.core.NodeId { bytes: read_arr32(raw, pos + 1309)? },
+        ed25519_pub: read_arr32(raw, pos)?,
+        x25519_pub: read_arr32(raw, pos + 32)?,
+        has_mlkem768: raw[pos + 64] == 1,
+        mlkem768_pub,
+        relay_dest_pub: "",
+        relay_addr: .Some(read_addr(raw, pos + 1249)?),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Messages from joiners and members
 // ---------------------------------------------------------------------------
@@ -217,46 +257,47 @@ pub fn encode_join_hello(
     joiner: bloodchat.ext_identity.PublicIdentity,
 ) -> Vec<u8> fails { RoomError } {
     if !is_valid_room_id(invite.room_id) { fail .InvalidInvite }
-    let .Some(addr) = joiner.relay_addr else { fail .InvalidPayload }
     let out = std.bytes.Bytes.new()
     push_head(mut out, KIND_JOIN_HELLO, invite.room_id)
     push_invite(mut out, invite)
-    out.push_bytes(joiner.ed25519_pub)
-    out.push_bytes(joiner.x25519_pub)
-    out.push_byte(if joiner.has_mlkem768 { 1u8 } else { 0u8 })
-    out.push_bytes(if joiner.has_mlkem768 { joiner.mlkem768_pub } else { [0u8; 1184] })
-    out.push_str(addr.as_str())
-    out.push_bytes(joiner.node_id.bytes)
+    push_identity(mut out, joiner)?
     out.into_vec()
 }
 
 /// Decodes a join hello. Nothing in the result is verified yet; creators use
-/// `GroupCipher.check_join_hello` instead.
+/// `GroupCipher.answer_join_hello` instead.
 pub fn decode_join_hello(raw: [u8]) -> JoinHello fails { RoomError } {
     let room_id = read_head(raw, KIND_JOIN_HELLO)?
     let at = head_len(room_id)
-    if raw.len != at + INVITE_TAIL_LEN + IDENTITY_LEN + 32 { fail .InvalidPayload }
-    let invite = read_invite(raw, room_id, at)?
-    let pos = at + INVITE_TAIL_LEN
-    if raw[pos + 64] > 1 { fail .InvalidPayload }
-    let mlkem768_pub = [0u8; 1184]
-    for i in 0..1184 {
-        mlkem768_pub[i] = raw[pos + 65 + i]
-        // Without an ML-KEM key the field must be empty.
-        if raw[pos + 64] == 0 && mlkem768_pub[i] != 0 { fail .InvalidPayload }
-    }
+    if raw.len != at + INVITE_TAIL_LEN + IDENTITY_LEN { fail .InvalidPayload }
     JoinHello {
-        invite,
-        joiner: bloodchat.ext_identity.PublicIdentity {
-            node_id: bloodchat.core.NodeId { bytes: read_arr32(raw, pos + IDENTITY_LEN)? },
-            ed25519_pub: read_arr32(raw, pos)?,
-            x25519_pub: read_arr32(raw, pos + 32)?,
-            has_mlkem768: raw[pos + 64] == 1,
-            mlkem768_pub,
-            relay_dest_pub: "",
-            relay_addr: .Some(read_addr(raw, pos + 1249)?),
-        },
+        invite: read_invite(raw, room_id, at)?,
+        joiner: read_identity(raw, at + INVITE_TAIL_LEN)?,
     }
+}
+
+/// Reads the creator's answer to a join hello and returns the identity to expect in
+/// the 1:1 handshake. It must have the key and address in `invite`, which the joiner
+/// has already checked with `verify_invite`.
+///
+/// The creator hasn't proved this identity yet. Until the handshake completes, the
+/// app must use it for nothing else: don't save it or pin it with `verify_tofu`.
+pub fn read_creator_identity(
+    invite: RoomInvite,
+    raw: [u8],
+) -> bloodchat.ext_identity.PublicIdentity needs { bloodchat.crypto.Crypto } fails { RoomError } {
+    let room_id = read_head(raw, KIND_CREATOR_IDENTITY)?
+    let at = head_len(room_id)
+    if room_id != invite.room_id || raw.len != at + IDENTITY_LEN { fail .InvalidPayload }
+    let creator = read_identity(raw, at)?
+    if !is_inviter(invite, creator) || !creator.verify_node_id() { fail .NotCreator }
+    creator
+}
+
+/// Whether `id` has the key and address in `invite`.
+priv fn is_inviter(invite: RoomInvite, id: bloodchat.ext_identity.PublicIdentity) -> bool {
+    let .Some(addr) = id.relay_addr else { return false }
+    eq_arr32(id.ed25519_pub, invite.inviter_pub) && addr.as_str() == invite.inviter_peer.as_str()
 }
 
 /// Encodes the request that uses up the invite. Send it inside the 1:1 session.
@@ -499,9 +540,29 @@ priv fn GroupCipher.check_invite(
     verify_invite(invite, now_ns)?
 }
 
-/// Checks a join hello and returns the identity to expect in the 1:1 handshake.
-/// Anyone can send one, so the app must limit how many it handles at once.
+/// Checks a join hello and returns the joiner it names and the answer to send back.
+/// `own` is the creator's identity; its address must be the one in the invite.
 /// This admits nobody and uses up nothing. On failure, send no reply.
+///
+/// Anyone can send a hello, and a valid one can be sent again, so the app must limit
+/// how many it handles at once and how many answers it sends.
+pub fn GroupCipher.answer_join_hello(
+    cipher: GroupCipher,
+    used: UsedInvites,
+    own: bloodchat.ext_identity.PublicIdentity,
+    raw: [u8],
+    now_ns: u64,
+) -> JoinAnswer needs { bloodchat.crypto.Crypto } fails { RoomError } {
+    let joiner = cipher.check_join_hello(used, raw, now_ns)?
+    // The joiner would refuse any other identity.
+    if !is_inviter(decode_join_hello(raw)?.invite, own) || !own.verify_node_id() { fail .NotCreator }
+    let out = std.bytes.Bytes.new()
+    push_head(mut out, KIND_CREATOR_IDENTITY, cipher.room_id)
+    push_identity(mut out, own)?
+    JoinAnswer { joiner, reply: out.into_vec() }
+}
+
+/// The checks of `answer_join_hello`, without an answer.
 pub fn GroupCipher.check_join_hello(
     cipher: GroupCipher,
     used: UsedInvites,
