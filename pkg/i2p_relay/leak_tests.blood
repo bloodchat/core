@@ -194,7 +194,8 @@ priv fn check_no_leak(log: std.sync.Shared<std.sync.Mutex<NetAudit>>) {
     log.with_mutex(|mut a: NetAudit| { assert a.leaks == Vec.new<str>() })
 }
 
-// An in-memory router: each send gets the next scripted reply. After the script it closes
+// An in-memory router: each send gets the next scripted reply, in which `NAME=x` stands for the
+// name that was looked up. After the script it closes
 // the connection, or with `endless` keeps sending 'A' and never a line break. Once `down`,
 // it takes no new connections or packets.
 priv struct Script {
@@ -246,7 +247,13 @@ priv layer ScriptNet(s: std.sync.Shared<std.sync.Mutex<Script>>): std.sys.Net {
         s.with_mutex(|mut r: Script| {
             r.sent.push(bytes.to_vec())
             let k = r.sent.len() - 1
-            if k < r.replies.len() { r.pending = r.replies[k].clone() }
+            if k < r.replies.len() {
+                r.pending = r.replies[k].clone()
+                let asked = sam_field(std.text.from_utf8_slice(bytes) ?? "", "NAME")
+                if !asked.is_empty() && (try std.text.from_utf8_slice(r.pending)) is .Ok(text) {
+                    r.pending = std.bytes.of_str(std.text.replace(text, " NAME=x ", " NAME=$asked "))
+                }
+            }
         })
     }
     fn send_from(_fd: std.os.Fd, _tx: std.bytes.Bytes, _from: u64) -> u64 fails { std.sys.IoError } { 0 }
@@ -338,7 +345,7 @@ priv fn router_reply(mut r: Router, at: u64, line: [u8]) -> str {
         }
         "NAMING LOOKUP" => {
             let name = cmd.get("NAME") ?? ""
-            let .Some(found) = (if name == "ME" { Option.Some(who) } else { router_who(name) }) else { return "NAMING REPLY RESULT=KEY_NOT_FOUND\n" }
+            let .Some(found) = (if name == "ME" { Option.Some(who) } else { router_who(name) }) else { return "NAMING REPLY RESULT=KEY_NOT_FOUND NAME=${name}\n" }
             "NAMING REPLY RESULT=OK NAME=${name} VALUE=${router_key(found, false)}\n"
         }
         "STREAM ACCEPT" => {
@@ -489,7 +496,7 @@ priv fn relayed_traffic(endpoint: SamEndpoint, from: GeneratedDestination, to: G
     for i in 0..3 {
         let voice = std.Vec.filled(120, i.to_u8())
         bloodchat.core.Transport.send_datagram(to.peer_addr, voice)?
-        let got = receiver.recv_datagram(4096)?
+        let got = receiver.recv_datagram(4096, 5000000000)?
         assert got.destination == from.public_dest
         assert std.bytes.eq(got.payload, voice)
     }
@@ -553,6 +560,7 @@ priv layer DeadRelay(error: bloodchat.core.TransportError, opens: bool): RelayBa
     fn recv_stream(_peer: bloodchat.core.PeerAddr, _stream: bloodchat.core.StreamId, _max_bytes: u64) -> Vec<u8> fails { bloodchat.core.TransportError } { fail error }
     fn close_stream(_peer: bloodchat.core.PeerAddr, _stream: bloodchat.core.StreamId) fails { bloodchat.core.TransportError } { fail error }
     fn send_datagram(_peer: bloodchat.core.PeerAddr, _data: [u8]) fails { bloodchat.core.TransportError } { fail error }
+    fn keep_alive() fails { bloodchat.core.TransportError } { fail error }
 }
 
 test "a relay that fails under I2pRelayOnly never falls back to the direct route" {
@@ -808,7 +816,7 @@ test "addresses and names in SAM replies never become a dial or a lookup" {
 }
 
 test "a failed lookup of the own name never passes the private key off as the public one" {
-    for reply in ["NAMING REPLY RESULT=KEY_NOT_FOUND\n", "NAMING REPLY RESULT=OK NAME=ME\n"] {
+    for reply in ["NAMING REPLY RESULT=KEY_NOT_FOUND NAME=ME\n", "NAMING REPLY RESULT=OK NAME=ME\n"] {
         let replies = router_script("", "x")
         replies[2] = std.bytes.of_str(reply)
         let net = script(move replies, false, [])
@@ -1050,7 +1058,7 @@ test "no sequence of router replies causes a leak, a second command or an open s
                 defer SamSession.close(move session)
                 if (try session.open_stream(peer)) is .Ok(stream) { SamStream.close(move stream) }
                 let _ = try session.send_datagram(peer, "a\nb")
-                let _ = try session.recv_datagram(128)
+                let _ = try session.recv_datagram(128, 5000000000)
             }
         }
         check_no_leak(log)
@@ -1273,7 +1281,7 @@ priv fn echo_router(tcp: std.os.Fd, stop: std.sync.WaitFlag, log: std.sync.Share
 priv fn echo_reply(command: str) -> str {
     if command.starts_with("HELLO") { return "HELLO REPLY RESULT=OK VERSION=3.3\n" }
     if command.starts_with("SESSION") { return "SESSION STATUS RESULT=OK DESTINATION=${router_key(0, true)}\n" }
-    if command.starts_with("NAMING") { return "NAMING REPLY RESULT=OK NAME=x VALUE=${router_key(0, false)}\n" }
+    if command.starts_with("NAMING") { return "NAMING REPLY RESULT=OK NAME=${sam_field(command, "NAME")} VALUE=${router_key(0, false)}\n" }
     "STREAM STATUS RESULT=OK\n"
 }
 
@@ -1536,7 +1544,7 @@ test "only packets from the router's exact address are received" {
         provide { ScriptNet(net), std.sys.Poll.Live, std.sys.Clock.Live } {
             let session = SamSession.connect(endpoint, "bc", "TRANSIENT")?
             defer SamSession.close(move session)
-            assert std.bytes.eq(session.recv_datagram(64)?.payload, "hi")
+            assert std.bytes.eq(session.recv_datagram(64, 5000000000)?.payload, "hi")
         }
         net.with_mutex(|mut r: Script| { assert r.senders == [endpoint.udp] })
     }
@@ -1583,7 +1591,7 @@ test "a shared session's backend carries voice, and packets from other local pro
                             assert streamed is .Ok(_) && sent.0 is .Ok(_) && sent.1 is .Ok(_)
                         }
                         assert std.bytes.eq(read_frame(move pending)?, "forked")
-                        for _ in 0..20 { assert std.bytes.eq(bob.recv_datagram(1000)?.payload, "task") }
+                        for _ in 0..20 { assert std.bytes.eq(bob.recv_datagram(1000, 5000000000)?.payload, "task") }
                     }
                 }
 
@@ -1597,12 +1605,12 @@ test "a shared session's backend carries voice, and packets from other local pro
                     let _ = std.sys.Net.send_to(stranger, std.sys.SocketAddr.localhost(bob.local_udp_port), packet)?
                 }
                 alice.send_datagram(one.peer_addr, "real")?
-                assert std.bytes.eq(bob.recv_datagram(1000)?.payload, "real")
+                assert std.bytes.eq(bob.recv_datagram(1000, 5000000000)?.payload, "real")
                 // The router's own packet is still held to the caller's limit.
                 alice.send_datagram(one.peer_addr, large)?
-                assert (try bob.recv_datagram(1000)) is .Err(.IoError)
+                assert (try bob.recv_datagram(1000, 5000000000)) is .Err(.IoError)
                 alice.send_datagram(one.peer_addr, "next")?
-                assert std.bytes.eq(bob.recv_datagram(1000)?.payload, "next")
+                assert std.bytes.eq(bob.recv_datagram(1000, 5000000000)?.payload, "next")
             } catch {
                 e => {
                     stop.notify_all()

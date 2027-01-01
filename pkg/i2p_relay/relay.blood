@@ -21,6 +21,13 @@ priv const SAM_CREATE_TIMEOUT_NS: u64 = 330000000000
 /// Default read deadline for waiting on an incoming accepted stream header (60 seconds).
 pub const DEFAULT_SAM_ACCEPT_TIMEOUT_NS: u64 = 60000000000;
 
+// How often a call that waits looks after the control connection (250 ms), and the shortest time
+// between two looks.
+priv const TEND_NS: u64 = 250000000
+
+// Destinations a session remembers for its datagrams. When there are more, the oldest goes first.
+priv const MAX_REMEMBERED_DESTS: u64 = 256
+
 /// Routing policy controlling how `pkg/i2p_relay` composes with a direct transport (`pkg/p2p`).
 @derive(Copy, std.Eq)
 pub enum RoutingPolicy {
@@ -87,28 +94,27 @@ priv fn deadline_in(ns: u64) -> u64 needs { std.sys.Clock } {
     now + std.num.min(ns, std.u64.MAX - now)
 }
 
+// Reads one line. What has arrived of it stays in `partial` when the time runs out, so that the
+// next read goes on from there. Data that is already there is read even at the deadline. A line that
+// the router breaks off by hanging up doesn't count.
 priv fn read_sam_line_until(
     fd: std.os.Fd,
+    mut partial: std.bytes.Bytes,
     deadline: u64,
 ) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { SamError } {
-    let buf = std.bytes.Bytes.new()
     let chunk = std.bytes.Bytes.new()
     let is_native = std.sys.Net.native_fd(fd) is .Some(_)
     if !is_native {
         loop {
-            if buf.len() >= MAX_SAM_LINE_LEN { fail .TooLarge }
+            if partial.len() >= MAX_SAM_LINE_LEN { fail .TooLarge }
             chunk.clear()
             let n = std.sys.Net.recv_upto(fd, mut chunk, 1) catch { std.sys.IoError { .. } => fail .IoError }
-            if n == 0 {
-                if buf.is_empty() { fail .Closed }
-                break
-            }
-            let view = chunk.view_of()
-            let b = view[0]
-            buf.push_byte(b)
+            if n == 0 { fail .Closed }
+            let b = chunk.view_of()[0]
+            partial.push_byte(b)
             if b == '\n' { break }
         }
-        return buf.into_vec()
+        return std.mem.replace(mut partial, std.bytes.Bytes.new()).into_vec()
     }
 
     let poller = std.sys.Poll.open() catch { std.sys.IoError { .. } => fail .IoError }
@@ -122,10 +128,8 @@ priv fn read_sam_line_until(
     let events: Vec<std.sys.PollEvent> = []
 
     loop {
-        if buf.len() >= MAX_SAM_LINE_LEN { fail .TooLarge }
-        let now = std.sys.Clock.now()
-        if now >= deadline { fail .TimedOut }
-        let rem = deadline - now
+        if partial.len() >= MAX_SAM_LINE_LEN { fail .TooLarge }
+        let rem = deadline - std.num.min(deadline, std.sys.Clock.now())
         let ready = std.sys.Poll.wait(mut poller, mut events, .Some(rem)) catch {
             std.sys.IoError { .. } => fail .IoError
         }
@@ -135,16 +139,54 @@ priv fn read_sam_line_until(
         }
         chunk.clear()
         let n = std.sys.Net.recv_upto(fd, mut chunk, 1) catch { std.sys.IoError { .. } => fail .IoError }
-        if n == 0 {
-            if buf.is_empty() { fail .Closed }
-            break
-        }
-        let view = chunk.view_of()
-        let b = view[0]
-        buf.push_byte(b)
+        if n == 0 { fail .Closed }
+        let b = chunk.view_of()[0]
+        partial.push_byte(b)
         if b == '\n' { break }
     }
-    buf.into_vec()
+    std.mem.replace(mut partial, std.bytes.Bytes.new()).into_vec()
+}
+
+priv fn send_line(fd: std.os.Fd, cmd: SamCommand) needs { std.sys.Net } fails { SamError } {
+    let wire = encode_command(cmd)?
+    let sent = try std.sys.Net.send(fd, wire)
+    // SESSION CREATE carries the private key.
+    wire.zeroize()
+    if sent is .Err(_) { fail .IoError }
+}
+
+priv fn read_reply(
+    fd: std.os.Fd,
+    mut partial: std.bytes.Bytes,
+    deadline: u64,
+) -> SamReply needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { SamError } {
+    let line = read_sam_line_until(fd, mut partial, deadline)?
+    let parsed = try parse_reply_line(line)
+    // It may hold a private key: i2pd repeats ours in its replies to SESSION ADD.
+    line.zeroize()
+    parsed?
+}
+
+// Repeats the PING's own text, because Java I2P ends the session otherwise. Only for a PING: an
+// unasked PONG makes i2pd hang up.
+priv fn answer_ping(fd: std.os.Fd, text: str) needs { std.sys.Net } fails { SamError } {
+    // Text that can't be repeated on one line gets no answer.
+    let .Ok(wire) = try encode_command(.Pong { payload: text.clone() }) else { return }
+    std.sys.Net.send(fd, wire) catch { std.sys.IoError { .. } => fail .IoError }
+}
+
+// The next line that isn't a PING.
+priv fn next_reply(
+    fd: std.os.Fd,
+    mut partial: std.bytes.Bytes,
+    deadline: u64,
+) -> SamReply needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { SamError } {
+    loop {
+        let reply = read_reply(fd, mut partial, deadline)?
+        if reply.verb != "PING" { return reply }
+        answer_ping(fd, reply.get("PAYLOAD") ?? "")?
+        if std.sys.Clock.now() >= deadline { fail .TimedOut }
+    }
 }
 
 priv fn send_sam_command_until(
@@ -152,10 +194,9 @@ priv fn send_sam_command_until(
     cmd: SamCommand,
     deadline: u64,
 ) -> SamReply needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { SamError } {
-    let wire = encode_command(cmd)?
-    std.sys.Net.send(fd, wire) catch { std.sys.IoError { .. } => fail .IoError }
-    let line = read_sam_line_until(fd, deadline)?
-    parse_reply_line(line)?
+    send_line(fd, cmd)?
+    let partial = std.bytes.Bytes.new()
+    next_reply(fd, mut partial, deadline)?
 }
 
 priv fn send_sam_command(
@@ -213,59 +254,91 @@ pub fn generate_destination(endpoint: SamEndpoint) -> GeneratedDestination needs
 
     let reply = send_sam_command(fd, .DestGenerate { signature_type: 7 })?
     if reply.verb != "DEST" || reply.subverb != "REPLY" { fail .ProtocolError }
+    let .Some(private_key) = take_secret(mut reply, "PRIV") else { fail .ProtocolError }
+    errdefer private_key.zeroize()
     let .Some(pub_dest) = reply.get("PUB") else { fail .ProtocolError }
-    let .Some(priv_key) = reply.get("PRIV") else { fail .ProtocolError }
     let peer_addr = peer_addr_from_i2p_destination(pub_dest)?
-    GeneratedDestination {
-        public_dest: pub_dest,
-        private_key: std.bytes.of_str(priv_key),
-        peer_addr,
-    }
+    GeneratedDestination { public_dest: pub_dest, private_key, peer_addr }
 }
 
 /// Resolves an I2P name (`.b32.i2p`, `ME`, or `.i2p`) to its full Base64 destination via `NAMING LOOKUP`.
+/// Skips replies for other names, which an earlier lookup may have left behind.
 pub fn naming_lookup_on(fd: std.os.Fd, name: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { SamError } {
-    naming_lookup_until(fd, name, std.sys.Clock.now() + DEFAULT_SAM_READ_TIMEOUT_NS)?
+    let partial = std.bytes.Bytes.new()
+    naming_lookup_until(fd, mut partial, name, std.sys.Clock.now() + DEFAULT_SAM_READ_TIMEOUT_NS)?
 }
 
-priv fn naming_lookup_until(fd: std.os.Fd, name: str, deadline: u64) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { SamError } {
-    let reply = send_sam_command_until(fd, .NamingLookup { name: name.clone() }, deadline)?
-    if reply.verb != "NAMING" || reply.subverb != "REPLY" { fail .ProtocolError }
-    reply.require_ok()?
-    let .Some(val) = reply.get("VALUE") else { fail .ProtocolError }
-    val
+priv fn naming_lookup_until(
+    fd: std.os.Fd,
+    mut partial: std.bytes.Bytes,
+    name: str,
+    deadline: u64,
+) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { SamError } {
+    send_line(fd, .NamingLookup { name: name.clone() })?
+    loop {
+        match try next_reply(fd, mut partial, deadline) {
+            .Ok(reply) => {
+                if session_end(reply) is .Some(reason) { fail .SessionLost { reason } }
+                // Both i2pd and Java I2P repeat the name in every answer, also when they can't resolve it.
+                if reply.verb == "NAMING" && reply.subverb == "REPLY" && (reply.get("NAME") ?? "") == name {
+                    reply.require_ok()?
+                    let .Some(val) = reply.get("VALUE") else { fail .ProtocolError }
+                    return val
+                }
+            }
+            .Err(.InvalidLine) => {}
+            .Err(e) => fail e
+        }
+        if std.sys.Clock.now() >= deadline { fail .TimedOut }
+    }
 }
 
-// The two sockets of an open session. The control socket has no other owner.
-priv linear struct LinkSockets {
-    control: std.os.Fd,
-    udp: std.sync.Shared<std.os.Fd>,
+// Why the router ended the session, if this line says that it did.
+priv fn session_end(reply: SamReply) -> Option<str> {
+    if reply.verb != "SESSION" || reply.subverb != "STATUS" || reply.is_ok() { return .None }
+    .Some(reply.get("MESSAGE") ?? reply.get("RESULT") ?? "no reason given")
 }
 
-/// What `SamRelayBackendForSession` uses of a session, in a form that tasks can share. Its lock is
-/// held during each name lookup, so that tasks can't read each other's replies. `SamSession.close`
-/// takes the sockets out, so a handle that is left can't send anything through the closed session,
-/// nor open a stream through a newer session with the same ID.
+// The control connection, which has no other owner. Its lock is held during each name lookup, so
+// that tasks can't read each other's replies.
+priv linear struct SamControl {
+    fd: Option<std.os.Fd>,
+    partial: std.bytes.Bytes,
+}
+
+priv enum LinkState { Open, Closed, Lost { reason: str } }
+
+/// What tasks can share of a session. `SamSession.close` takes the sockets out, so a handle that is
+/// left can't send anything through the closed session, nor open a stream through a newer session
+/// with the same ID. The same happens when the router ends the session: calls then fail with
+/// `SamError.SessionLost`. Its lock is never held while waiting for the router.
 /// Release a handle from `share()` with `SamLink.release`.
 pub linear struct SamLink {
-    priv sockets: Option<LinkSockets>,
+    // To take both locks, take the one in `control` first.
+    priv control: std.sync.Shared<std.sync.Mutex<SamControl>>,
+    priv udp: Option<std.sync.Shared<std.os.Fd>>,
+    priv state: LinkState,
+    priv tended_at: u64,
+    priv dests: Vec<SamKv>,
     priv endpoint: SamEndpoint,
     priv stream_sub_id: str,
     priv datagram_sub_id: str,
     priv has_datagram_subsession: bool,
 }
 
-priv fn close_sockets(move sockets: LinkSockets) needs { std.sys.Net } {
-    let LinkSockets { control, udp } = sockets
-    std.sys.Net.close_quiet(move control)
-    release_socket(move udp)
-}
-
 /// Gives back one handle to a session's link. The session itself stays open until `SamSession.close`.
 pub fn SamLink.release(move link: std.sync.Shared<std.sync.Mutex<SamLink>>) needs { std.sys.Net } {
     std.sync.Shared.release_mutex_with(move link) { move l =>
-        let SamLink { sockets, endpoint: _, stream_sub_id: _, datagram_sub_id: _, has_datagram_subsession: _ } = l
-        if move sockets is .Some(open) { close_sockets(move open) }
+        let SamLink { control, udp, state: _, tended_at: _, dests: _, endpoint: _, stream_sub_id: _, datagram_sub_id: _, has_datagram_subsession: _ } = l
+        release_control(move control)
+        if move udp is .Some(fd) { release_socket(move fd) }
+    }
+}
+
+priv fn release_control(move control: std.sync.Shared<std.sync.Mutex<SamControl>>) needs { std.sys.Net } {
+    std.sync.Shared.release_mutex_with(move control) { move last =>
+        let SamControl { fd, partial: _ } = last
+        if move fd is .Some(open) { std.sys.Net.close_quiet(move open) }
     }
 }
 
@@ -274,7 +347,148 @@ priv fn release_socket(move fd: std.sync.Shared<std.os.Fd>) needs { std.sys.Net 
     std.sync.Shared.release_with(move fd) { move last => std.sys.Net.close_quiet(move last) }
 }
 
-/// Linear handle to an active SAMv3.3 PRIMARY session with STREAM and DATAGRAM subsessions.
+/// Keeps a session alive while the app does nothing with it, and returns once it is closed. Run it
+/// as a task for as long as the session is open. Java I2P asks for a sign of life after three idle
+/// minutes and ends the session, with all its streams, if none comes within three more.
+/// Sending datagrams, opening streams, `SamSession.recv_datagram` and `SamSession.accept_stream`
+/// also answer it, but nothing else does. Ends early if its task is cancelled.
+/// Fails with `SamError.SessionLost` if the router ends the session.
+pub fn SamLink.keep_alive(link: std.sync.Shared<std.sync.Mutex<SamLink>>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { SamError } {
+    while !std.tasks.scope_cancelled() {
+        match try tend(link) {
+            .Ok(_) => {}
+            .Err(.Closed) => return
+            .Err(e) => fail e
+        }
+        std.sys.Clock.sleep(std.time.nanos(TEND_NS))
+    }
+}
+
+priv fn check_open(l: SamLink) fails { SamError } {
+    match l.state {
+        .Open => {}
+        .Closed => fail .Closed
+        .Lost { reason } => fail .SessionLost { reason: reason.clone() }
+    }
+}
+
+priv fn check_link(link: std.sync.Shared<std.sync.Mutex<SamLink>>) fails { SamError } {
+    link.with_mutex(|mut l: SamLink| { try check_open(l) })?
+}
+
+priv fn control_of(l: SamLink) -> std.sync.Shared<std.sync.Mutex<SamControl>> fails { SamError } {
+    check_open(l)?
+    l.control.share()
+}
+
+// The control connection if it is time to look after it again.
+priv fn control_if_due(mut l: SamLink) -> Option<std.sync.Shared<std.sync.Mutex<SamControl>>> needs { std.sys.Clock } fails { SamError } {
+    check_open(l)?
+    let now = std.sys.Clock.now()
+    if now - std.num.min(now, l.tended_at) < TEND_NS { return .None }
+    l.tended_at = now
+    .Some(l.control.share())
+}
+
+// Looks after the control connection if it is time to, and fails if the session isn't open.
+priv fn tend(link: std.sync.Shared<std.sync.Mutex<SamLink>>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { SamError } {
+    let due = link.with_mutex(|mut l: SamLink| { try control_if_due(mut l) })?
+    if move due is .Some(control) { look(link, move control)? }
+}
+
+priv fn look(
+    link: std.sync.Shared<std.sync.Mutex<SamLink>>,
+    move control: std.sync.Shared<std.sync.Mutex<SamControl>>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { SamError } {
+    // If the lock is taken, a lookup is reading and does all of this itself.
+    let _ = control.try_with_mutex(|mut c: SamControl| { read_waiting(mut c, link) })
+    release_control(move control)
+    check_link(link)?
+}
+
+// Answers the PINGs that are waiting, drops replies that nobody waits for any more, and notices if
+// the session is gone. Never waits for more.
+priv fn read_waiting(mut c: SamControl, link: std.sync.Shared<std.sync.Mutex<SamLink>>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let lost: Option<str> = .None
+    let pings: Vec<str> = []
+    if c.fd is .Some(fd) {
+        // A router that never stops sending must not keep us here.
+        for _ in 0..16 {
+            // A simulated socket can't be polled.
+            if std.sys.Net.native_fd(fd) is .None && (std.sys.Net.readable(fd) ?? 0) == 0 { break }
+            match try read_reply(fd, mut c.partial, std.sys.Clock.now()) {
+                .Ok(reply) => { if reply.verb == "PING" { pings.push(reply.get("PAYLOAD") ?? "") } else { lost = session_end(reply) } }
+                .Err(.TimedOut) => break
+                .Err(.InvalidLine) => {}
+                .Err(e) => { lost = loss_reason(e) }
+            }
+            if lost is .Some(_) { break }
+        }
+        // Only now: an answer to a router that has hung up would throw away what it said last.
+        if lost is .None {
+            for text in pings { if (try answer_ping(fd, text)) is .Err(e) { lost = loss_reason(e) } }
+        }
+    }
+    if lost is .Some(reason) { lose_session(mut c, link, reason) }
+}
+
+// Why the control connection is of no more use after this error, or nothing if it still is.
+priv fn loss_reason(e: SamError) -> Option<str> {
+    match e {
+        .Closed => .Some("the router closed the connection")
+        .TooLarge => .Some("the router sent an endless line")
+        .SessionLost { reason } => .Some(reason.clone())
+        // Cancelling a task breaks off its own read, not the connection.
+        .IoError => if std.tasks.scope_cancelled() { Option.None } else { Option.Some("the connection to the router failed") }
+        _ => .None
+    }
+}
+
+priv fn lose_session(mut c: SamControl, link: std.sync.Shared<std.sync.Mutex<SamLink>>, reason: str) needs { std.sys.Net } {
+    let fd = Option.take(mut c.fd)
+    if move fd is .Some(open) { std.sys.Net.close_quiet(move open) }
+    end_link(link, .Lost { reason: reason.clone() })
+}
+
+priv fn end_link(link: std.sync.Shared<std.sync.Mutex<SamLink>>, state: LinkState) needs { std.sys.Net } {
+    let udp = link.with_mutex(|mut l: SamLink| {
+        if l.state is .Open { l.state = state.clone() }
+        Option.take(mut l.udp)
+    })
+    if move udp is .Some(fd) { release_socket(move fd) }
+}
+
+// Waits until `fd` has something to read, and looks after the session meanwhile.
+priv fn wait_readable(
+    fd: std.os.Fd,
+    link: std.sync.Shared<std.sync.Mutex<SamLink>>,
+    deadline: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { SamError } {
+    if std.sys.Net.native_fd(fd) is .None {
+        tend(link)?
+        return
+    }
+    let poller = std.sys.Poll.open() catch { std.sys.IoError { .. } => fail .IoError }
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable)) catch {
+        std.sys.IoError { .. } => fail .IoError
+    }
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        tend(link)?
+        let left = deadline - std.num.min(deadline, std.sys.Clock.now())
+        let ready = std.sys.Poll.wait(mut poller, mut events, .Some(std.num.min(left, TEND_NS))) catch {
+            std.sys.IoError { .. } => fail .IoError
+        }
+        if ready > 0 { return }
+        if std.tasks.scope_cancelled() { fail .IoError }
+        if std.sys.Clock.now() >= deadline { fail .TimedOut }
+    }
+}
+
+/// Linear handle to an active SAMv3.3 primary session with STREAM and DATAGRAM subsessions.
+/// While it is open, run `SamLink.keep_alive` as a task with a handle from `session.link.share()`,
+/// or a Java I2P router ends it after a few idle minutes.
 /// Private key material returned by the router is kept private and wiped in `SamSession.close`.
 pub linear struct SamSession {
     // Shared with `link`, so that waiting for a datagram doesn't need its lock.
@@ -367,7 +581,7 @@ priv fn connect_within(
             options: options.clone(),
         }, create_deadline)?
     } else {
-        // SAM 3.1 / 3.2 routers (e.g. i2pd 2.49) do not support STYLE=PRIMARY;
+        // SAM 3.1 / 3.2 routers (e.g. i2pd 2.49) have no subsessions;
         // open a STYLE=STREAM session directly with the same destination.
         send_sam_command_until(control_fd, .SessionCreateStream {
             id: stream_sub_id.clone(),
@@ -377,16 +591,12 @@ priv fn connect_within(
     }
     if create_ns is .Some(_) { deadline = deadline_in(left) }
     if create_reply.verb != "SESSION" || create_reply.subverb != "STATUS" { fail .ProtocolError }
-    create_reply.require_ok()?
-    let priv_dest_str = create_reply.get("DESTINATION") ?? ""
-    let local_private_dest = std.bytes.of_str(priv_dest_str)
+    let local_private_dest = take_secret(mut create_reply, "DESTINATION") ?? Vec.new<u8>()
     errdefer local_private_dest.zeroize()
+    create_reply.require_ok()?
 
     // Query the public destination via NAMING LOOKUP NAME=ME so the private key is never exposed.
-    let local_public_dest = match try naming_lookup_until(control_fd, "ME", deadline) {
-        .Ok(pub_dest) => pub_dest
-        .Err(_) => ""
-    }
+    let local_public_dest = own_destination(control_fd, deadline)?
     // A late answer would be taken for the reply to the next command.
     if std.sys.Clock.now() >= deadline { fail .TimedOut }
     let local_addr: Option<bloodchat.core.PeerAddr> = if !local_public_dest.is_empty() {
@@ -399,12 +609,10 @@ priv fn connect_within(
     }
 
     if supports_primary {
-        let stream_reply = send_sam_command_until(control_fd, .SessionAddStream {
+        add_subsession(control_fd, .SessionAddStream {
             id: stream_sub_id.clone(),
             options: [],
         }, deadline)?
-        if stream_reply.verb != "SESSION" || stream_reply.subverb != "STATUS" { fail .ProtocolError }
-        stream_reply.require_ok()?
     }
 
     let family = match endpoint.udp {
@@ -428,19 +636,21 @@ priv fn connect_within(
     }
 
     if supports_primary {
-        let dgram_reply = send_sam_command_until(control_fd, .SessionAddDatagram {
+        add_subsession(control_fd, .SessionAddDatagram {
             id: datagram_sub_id.clone(),
             host: loopback_host_str(endpoint.udp),
             port: local_udp_port,
             options: [],
         }, deadline)?
-        if dgram_reply.verb != "SESSION" || dgram_reply.subverb != "STATUS" { fail .ProtocolError }
-        dgram_reply.require_ok()?
     }
 
     let udp = std.sync.Shared.new(move udp_fd)
     let link = std.sync.Shared.new_mutex(SamLink {
-        sockets: .Some(LinkSockets { control: move control_fd, udp: udp.share() }),
+        control: std.sync.Shared.new_mutex(SamControl { fd: .Some(move control_fd), partial: std.bytes.Bytes.new() }),
+        udp: .Some(udp.share()),
+        state: .Open,
+        tended_at: std.sys.Clock.now(),
+        dests: [],
         endpoint,
         stream_sub_id: stream_sub_id.clone(),
         datagram_sub_id: datagram_sub_id.clone(),
@@ -461,14 +671,48 @@ priv fn connect_within(
     }
 }
 
-/// Resolves an I2P name (`.b32.i2p` or `ME`) to its full Base64 destination using this session's control socket.
-pub fn SamSession.naming_lookup(session: SamSession, name: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { SamError } {
-    session.link.with_mutex(|mut l: SamLink| { try link_lookup(l, name) })?
+// Our public destination, or nothing if the router won't tell.
+priv fn own_destination(fd: std.os.Fd, deadline: u64) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { SamError } {
+    let partial = std.bytes.Bytes.new()
+    match try naming_lookup_until(fd, mut partial, "ME", deadline) {
+        .Ok(dest) => dest.clone()
+        .Err(.ResultError { .. } | .ProtocolError) => ""
+        .Err(e) => fail e
+    }
 }
 
-priv fn link_lookup(l: SamLink, name: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { SamError } {
-    let .Some(open) = l.sockets else { fail .Closed }
-    naming_lookup_on(open.control, name)?
+priv fn add_subsession(fd: std.os.Fd, cmd: SamCommand, deadline: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { SamError } {
+    let reply = send_sam_command_until(fd, cmd, deadline)?
+    // i2pd repeats the private key here.
+    if take_secret(mut reply, "DESTINATION") is .Some(secret) { secret.zeroize() }
+    if reply.verb != "SESSION" || reply.subverb != "STATUS" { fail .ProtocolError }
+    reply.require_ok()?
+}
+
+/// Resolves an I2P name (`.b32.i2p` or `ME`) to its full Base64 destination using this session's control socket.
+pub fn SamSession.naming_lookup(session: SamSession, name: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { SamError } {
+    link_lookup(session.link, name)?
+}
+
+priv fn link_lookup(link: std.sync.Shared<std.sync.Mutex<SamLink>>, name: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { SamError } {
+    let control = link.with_mutex(|mut l: SamLink| { try control_of(l) })?
+    let got: Result<str, SamError> = control.with_mutex(|mut c: SamControl| {
+        // If the router has ended the session, its reason comes before the error of sending to it.
+        read_waiting(mut c, link)
+        let found: Result<str, SamError> = if c.fd is .Some(fd) {
+            try naming_lookup_until(fd, mut c.partial, name, std.sys.Clock.now() + DEFAULT_SAM_READ_TIMEOUT_NS)
+        } else {
+            .Err(.Closed)
+        }
+        if c.fd is .Some(_) && found is .Err(e) {
+            if loss_reason(e) is .Some(reason) { lose_session(mut c, link, reason) }
+        }
+        found
+    })
+    release_control(move control)
+    // If the session ended meanwhile, that is the error that counts.
+    if got is .Err(_) { check_link(link)? }
+    got?
 }
 
 /// Opens a new outbound relayed stream to `peer` through the STREAM subsession.
@@ -521,7 +765,26 @@ pub fn SamSession.open_stream_dest(
     peer: bloodchat.core.PeerAddr,
     dest_override: str,
 ) -> SamStream needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { SamError } {
-    open_stream_on(session.endpoint, session.stream_sub_id, peer, dest_override)?
+    open_link_stream(session.link, session.endpoint, session.stream_sub_id, peer, dest_override)?
+}
+
+// Opens a stream only while the session is open. The session can still end during the dial, and the
+// router may have told the peer by then. Such a stream is closed here and never returned.
+priv fn open_link_stream(
+    link: std.sync.Shared<std.sync.Mutex<SamLink>>,
+    endpoint: SamEndpoint,
+    stream_sub_id: str,
+    peer: bloodchat.core.PeerAddr,
+    dest_override: str,
+) -> SamStream needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { SamError } {
+    tend(link)?
+    let stream = open_stream_on(endpoint, stream_sub_id, peer, dest_override)?
+    let open = try check_link(link)
+    if open is .Err(e) {
+        SamStream.close(move stream)
+        fail e
+    }
+    stream
 }
 
 /// Linear handle to a `STREAM ACCEPT` socket that has already received `STREAM STATUS RESULT=OK`
@@ -530,6 +793,9 @@ pub linear struct SamAcceptPending {
     priv fd: std.os.Fd,
 }
 
+/// Stops waiting for a peer. Java I2P doesn't notice: the next stream that a peer opens still goes to
+/// the closed socket and is lost. The same happens when `finish_accept_stream` times out. So accept
+/// again at once, and have the peer send its message again if no answer comes.
 pub fn SamAcceptPending.cancel(move pending: SamAcceptPending) needs { std.sys.Net } {
     let SamAcceptPending { fd } = pending
     std.sys.Net.close_quiet(move fd)
@@ -566,7 +832,8 @@ pub fn finish_accept_stream(move pending: SamAcceptPending) -> SamStream needs {
     let SamAcceptPending { fd } = pending
     errdefer std.sys.Net.close_quiet(move fd)
 
-    let peer_line = read_sam_line_until(fd, std.sys.Clock.now() + DEFAULT_SAM_ACCEPT_TIMEOUT_NS)?
+    let partial = std.bytes.Bytes.new()
+    let peer_line = read_sam_line_until(fd, mut partial, std.sys.Clock.now() + DEFAULT_SAM_ACCEPT_TIMEOUT_NS)?
     let end = peer_line.len()
     if end > 0 && peer_line[end - 1] == '\n' { end -= 1 }
     if end > 0 && peer_line[end - 1] == '\r' { end -= 1 }
@@ -597,7 +864,18 @@ pub fn accept_stream_on(
 pub fn SamSession.accept_stream(
     session: SamSession,
 ) -> SamStream needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { SamError } {
-    accept_stream_on(session.endpoint, session.stream_sub_id)?
+    tend(session.link)?
+    let pending = prepare_accept_stream(session.endpoint, session.stream_sub_id)?
+    wait_readable(pending.fd, session.link, deadline_in(DEFAULT_SAM_ACCEPT_TIMEOUT_NS)) catch {
+        e => { SamAcceptPending.cancel(move pending); fail e }
+    }
+    finish_accept_stream(move pending) catch {
+        e => {
+            // A session that ends takes its waiting streams with it, and is then the reason.
+            look(session.link, session.link.with_mutex(|mut l: SamLink| { try control_of(l) })?)?
+            fail e
+        }
+    }
 }
 
 /// Sends an opaque PQ-encrypted datagram via the SAMv3.3 UDP bridge on loopback.
@@ -609,60 +887,107 @@ pub fn SamSession.send_datagram(
     payload: [u8],
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { SamError } {
     if !session.has_datagram_subsession { fail .DatagramsUnavailable }
-    session.link.with_mutex(|mut l: SamLink| {
-        try send_datagram_on(l, session.endpoint.udp, session.datagram_sub_id, peer, payload)
-    })?
+    send_link_datagram(session.link, session.endpoint.udp, session.datagram_sub_id, [], peer, payload)?
 }
 
-priv fn send_datagram_on(
-    l: SamLink,
+priv fn send_link_datagram(
+    link: std.sync.Shared<std.sync.Mutex<SamLink>>,
     router: std.sys.SocketAddr,
     datagram_sub_id: str,
+    known_dests: Vec<SamKv>,
     peer: bloodchat.core.PeerAddr,
     payload: [u8],
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { SamError } {
-    let .Some(open) = l.sockets else { fail .Closed }
     validate_loopback(router)?
-    let target_dest = match try naming_lookup_on(open.control, peer.as_str()) {
-        .Ok(full) => {
-            let owner = peer_addr_from_i2p_destination(full) catch { _ => fail .ProtocolError }
-            if owner.as_str() != peer.as_str() { fail .ProtocolError }
-            full
-        }
-        .Err(_) => peer.as_str()
+    tend(link)?
+    let name = peer.as_str()
+    let remembered: Option<str> = link.with_mutex(|mut l: SamLink| { dest_for(l.dests, name) })
+    let target_dest = match remembered {
+        .Some(dest) => dest
+        .None => find_dest(link, known_dests, name)?
     }
     let packet = encode_sam_datagram(datagram_sub_id, target_dest, payload)?
-    let sent = open.udp.with(|fd| try std.sys.Net.send_to(fd, router, packet))
+    link.with_mutex(|mut l: SamLink| { try send_packet(l, router, packet) })?
+}
+
+priv fn send_packet(l: SamLink, router: std.sys.SocketAddr, packet: [u8]) needs { std.sys.Net } fails { SamError } {
+    // The session may have ended during the lookup.
+    check_open(l)?
+    let .Some(udp) = l.udp else { fail .Closed }
+    let sent = udp.with(|fd| try std.sys.Net.send_to(fd, router, packet))
     if sent is .Err(_) { fail .IoError }
+}
+
+priv fn dest_for(dests: Vec<SamKv>, name: str) -> Option<str> {
+    for kv in dests { if kv.key == name { return .Some(kv.value.clone()) } }
+    .None
+}
+
+// The destination of `name` from `known_dests` or the router, which is then remembered. The name is
+// its hash, so it never changes.
+priv fn find_dest(
+    link: std.sync.Shared<std.sync.Mutex<SamLink>>,
+    known_dests: Vec<SamKv>,
+    name: str,
+) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { SamError } {
+    let dest = match dest_for(known_dests, name) {
+        .Some(known) => known
+        .None => link_lookup(link, name) catch {
+            // The router may still find the peer when it sends the packet.
+            SamError.ResultError { .. } => return name.clone()
+            e => fail e
+        }
+    }
+    let owner = peer_addr_from_i2p_destination(dest) catch { _ => fail .ProtocolError }
+    if owner.as_str() != name { fail .ProtocolError }
+    link.with_mutex(|mut l: SamLink| {
+        if dest_for(l.dests, name) is .None {
+            if l.dests.len() >= MAX_REMEMBERED_DESTS { l.dests.drop_front(1) }
+            l.dests.push(SamKv { key: name.clone(), value: dest.clone() })
+        }
+    })
+    dest
 }
 
 // No UDP packet is larger. Asking for less would let an oversized packet from any local
 // program fail the receive before its sender can be checked.
 priv const MAX_UDP_LEN: u64 = 65536
 
-/// Receives one inbound SAMv3.3 datagram from the local UDP socket, waiting until one arrives.
+/// Receives one inbound SAMv3.3 datagram from the local UDP socket. Fails with `SamError.TimedOut`
+/// if none arrives within `timeout_ns`, and with `SamError.SessionLost` if the router ends the session.
 /// Packets that don't come from the router's UDP address are skipped. Fails with
 /// `SamError.IoError` if the router's packet is larger than `max_bytes`.
 /// Fails with `SamError.DatagramsUnavailable` on stream-only routers where no datagram session was opened.
 pub fn SamSession.recv_datagram(
     session: SamSession,
     max_bytes: u64,
-) -> SamDatagram needs { std.sys.Net } fails { SamError } {
+    timeout_ns: u64,
+) -> SamDatagram needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { SamError } {
     if !session.has_datagram_subsession { fail .DatagramsUnavailable }
+    let deadline = deadline_in(timeout_ns)
     let raw = std.bytes.Bytes.new()
     loop {
+        let waited = session.udp.with(|fd| try wait_readable(fd, session.link, deadline))
+        waited?
         raw.clear()
         let got = session.udp.with(|fd| try std.sys.Net.recv_from(fd, mut raw, MAX_UDP_LEN))
         let .Ok(info) = got else { fail .IoError }
         if info.addr.ip() == session.endpoint.udp.ip() && info.addr.port() == session.endpoint.udp.port() { break }
+        if std.sys.Clock.now() >= deadline { fail .TimedOut }
     }
     if raw.len() > max_bytes { fail .IoError }
     parse_sam_datagram(raw.view_of())?
 }
 
 /// Wipes private destination material and closes both the SAM control and UDP sockets, also when
-/// other handles to `link` are left.
+/// other handles to `link` are left. Java I2P frees the session's ID only a moment later. Until then,
+/// connecting with it again fails with `SamError.ResultError` and the code `DUPLICATED_ID`.
 pub fn SamSession.close(move session: SamSession) needs { std.sys.Net } {
+    close_link(SamSession.into_link(move session))
+}
+
+// Wipes the private key and keeps only what a backend needs. The session stays open.
+priv fn SamSession.into_link(move session: SamSession) -> std.sync.Shared<std.sync.Mutex<SamLink>> needs { std.sys.Net } {
     let SamSession {
         udp,
         local_private_dest,
@@ -677,9 +1002,17 @@ pub fn SamSession.close(move session: SamSession) needs { std.sys.Net } {
         has_datagram_subsession: _,
     } = session
     local_private_dest.zeroize()
-    let sockets = link.with_mutex(|mut l: SamLink| { Option.take(mut l.sockets) })
-    if move sockets is .Some(open) { close_sockets(move open) }
     release_socket(move udp)
+    link
+}
+
+// Ends the session for every handle to it. Waits for a lookup that is running.
+priv fn close_link(move link: std.sync.Shared<std.sync.Mutex<SamLink>>) needs { std.sys.Net } {
+    end_link(link, .Closed)
+    let control = link.with_mutex(|mut l: SamLink| { l.control.share() })
+    let fd = control.with_mutex(|mut c: SamControl| { Option.take(mut c.fd) })
+    if move fd is .Some(open) { std.sys.Net.close_quiet(move open) }
+    release_control(move control)
     SamLink.release(move link)
 }
 
@@ -687,7 +1020,7 @@ pub fn SamSession.close(move session: SamSession) needs { std.sys.Net } {
 pub fn sam_error_to_transport(e: SamError) -> bloodchat.core.TransportError {
     match e {
         .TooLarge => .TooLarge
-        .Closed => .Closed
+        .Closed | .SessionLost { .. } => .Closed
         _ => .Unreachable
     }
 }
@@ -700,28 +1033,56 @@ pub service RelayBackend {
     fn recv_stream(peer: bloodchat.core.PeerAddr, stream: bloodchat.core.StreamId, max_bytes: u64) -> Vec<u8> fails { bloodchat.core.TransportError };
     fn close_stream(peer: bloodchat.core.PeerAddr, stream: bloodchat.core.StreamId) fails { bloodchat.core.TransportError };
     fn send_datagram(peer: bloodchat.core.PeerAddr, data: [u8]) fails { bloodchat.core.TransportError };
+    /// Keeps an idle relay session alive until it ends or the task is cancelled. Run it as a task
+    /// for as long as the backend is in use, or the router may end the session (see `SamLink.keep_alive`).
+    fn keep_alive() fails { bloodchat.core.TransportError };
 }
 
-priv struct LinkRoute { endpoint: SamEndpoint, stream_sub_id: str }
+priv struct LinkRoute { endpoint: SamEndpoint, stream_sub_id: str, datagram_sub_id: str, has_datagram_subsession: bool }
 
 priv fn link_route(link: std.sync.Shared<std.sync.Mutex<SamLink>>) -> LinkRoute fails { SamError } {
-    let route = link.with_mutex(|mut l: SamLink| { LinkRoute { endpoint: l.endpoint, stream_sub_id: l.stream_sub_id.clone() } })
+    let route = link.with_mutex(|mut l: SamLink| {
+        LinkRoute {
+            endpoint: l.endpoint,
+            stream_sub_id: l.stream_sub_id.clone(),
+            datagram_sub_id: l.datagram_sub_id.clone(),
+            has_datagram_subsession: l.has_datagram_subsession,
+        }
+    })
     validate_loopback(route.endpoint.tcp)?
     validate_loopback(route.endpoint.udp)?
     route
 }
 
-priv fn send_link_datagram(l: SamLink, peer: bloodchat.core.PeerAddr, data: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { SamError } {
-    if l.sockets is .None { fail .Closed }
-    if !l.has_datagram_subsession { fail .DatagramsUnavailable }
-    send_datagram_on(l, l.endpoint.udp, l.datagram_sub_id, peer, data)?
+priv fn relay_datagram(
+    link: std.sync.Shared<std.sync.Mutex<SamLink>>,
+    route: LinkRoute,
+    known_dests: Vec<SamKv>,
+    peer: bloodchat.core.PeerAddr,
+    data: [u8],
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { SamError } {
+    check_link(link)?
+    if !route.has_datagram_subsession { fail .DatagramsUnavailable }
+    send_link_datagram(link, route.endpoint.udp, route.datagram_sub_id, known_dests, peer, data)?
+}
+
+// A session for a backend that owns it. Nothing there needs the private key again.
+priv fn connect_link(
+    endpoint: SamEndpoint,
+    primary_id: str,
+    destination: str,
+    options: Vec<SamKv>,
+) -> std.sync.Shared<std.sync.Mutex<SamLink>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { SamError } {
+    SamSession.into_link(SamSession.connect_with_options(endpoint, primary_id, destination, options)?)
 }
 
 /// Live `RelayBackend` layer using an already-connected `SamSession`, given as its `link`,
 /// allowing a peer to share one persistent SAM session across inbound `STREAM ACCEPT`
 /// and outbound `ComposedTransport` traffic without reopening duplicate destinations.
 /// The caller keeps the session and closes it after this layer. Tasks may share the layer, and use
-/// the session at the same time: name lookups, which datagrams need too, wait for each other.
+/// the session at the same time: name lookups wait for each other, everything else goes on.
+/// Datagrams and streams to a peer in `known_dests` need no lookup. Other peers' destinations are
+/// looked up once for datagrams, and by the router for each stream.
 pub layer SamRelayBackendForSession(
     link: std.sync.Shared<std.sync.Mutex<SamLink>>,
     known_dests: Vec<SamKv>,
@@ -731,17 +1092,7 @@ pub layer SamRelayBackendForSession(
     defer close_pool(move state);
 
     fn open_stream(peer: bloodchat.core.PeerAddr) -> bloodchat.core.StreamId fails { bloodchat.core.TransportError } {
-        let addr = peer.as_str()
-        let dest_override = ""
-        for kv in known_dests {
-            if kv.key == addr {
-                dest_override = kv.value.clone()
-                break
-            }
-        }
-        // If the lock is taken, a lookup is running and the session is still open.
-        if link.try_with_mutex(|mut l: SamLink| { l.sockets is .None }) is .Some(true) { fail .Closed }
-        let stream = open_stream_on(route.endpoint, route.stream_sub_id, peer, dest_override) catch { e => fail sam_error_to_transport(e) }
+        let stream = open_link_stream(link, route.endpoint, route.stream_sub_id, peer, dest_for(known_dests, peer.as_str()) ?? "") catch { e => fail sam_error_to_transport(e) }
         pool_add(state, move stream)
     }
 
@@ -758,14 +1109,17 @@ pub layer SamRelayBackendForSession(
     }
 
     fn send_datagram(peer: bloodchat.core.PeerAddr, data: [u8]) fails { bloodchat.core.TransportError } {
-        // This isn't the pool's lock, so stream calls don't wait for a slow lookup.
-        let sent = link.with_mutex(|mut l: SamLink| { try send_link_datagram(l, peer, data) })
-        if sent is .Err(e) { fail sam_error_to_transport(e) }
+        relay_datagram(link, route, known_dests, peer, data) catch { e => fail sam_error_to_transport(e) }
+    }
+
+    fn keep_alive() fails { bloodchat.core.TransportError } {
+        SamLink.keep_alive(link) catch { e => fail sam_error_to_transport(e) }
     }
 }
 
 /// Live `RelayBackend` layer backed by a loopback SAMv3.3/3.1 `SamSession` with explicit options
 /// and optional pre-resolved `.b32.i2p -> Base64` destination mappings (`known_dests`).
+/// Tasks may share it. Run `RelayBackend.keep_alive()` as one of them.
 pub layer SamRelayBackendWithOptions(
     endpoint: SamEndpoint,
     primary_id: str,
@@ -773,21 +1127,14 @@ pub layer SamRelayBackendWithOptions(
     options: Vec<SamKv>,
     known_dests: Vec<SamKv>,
 ): RelayBackend needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { SamError } {
-    let session: SamSession = SamSession.connect_with_options(endpoint, primary_id, destination, options)?;
+    let link: std.sync.Shared<std.sync.Mutex<SamLink>> = connect_link(endpoint, primary_id, destination, options)?;
+    defer close_link(move link);
+    let route: LinkRoute = link_route(link)?;
     let state: std.sync.Shared<std.sync.Mutex<SamRelayPool>> = new_pool();
-    defer SamSession.close(move session);
     defer close_pool(move state);
 
     fn open_stream(peer: bloodchat.core.PeerAddr) -> bloodchat.core.StreamId fails { bloodchat.core.TransportError } {
-        let addr = peer.as_str()
-        let dest_override = ""
-        for kv in known_dests {
-            if kv.key == addr {
-                dest_override = kv.value.clone()
-                break
-            }
-        }
-        let stream = session.open_stream_dest(peer, dest_override) catch { e => fail sam_error_to_transport(e) }
+        let stream = open_link_stream(link, route.endpoint, route.stream_sub_id, peer, dest_for(known_dests, peer.as_str()) ?? "") catch { e => fail sam_error_to_transport(e) }
         pool_add(state, move stream)
     }
 
@@ -804,24 +1151,30 @@ pub layer SamRelayBackendWithOptions(
     }
 
     fn send_datagram(peer: bloodchat.core.PeerAddr, data: [u8]) fails { bloodchat.core.TransportError } {
-        session.send_datagram(peer, data) catch { e => fail sam_error_to_transport(e) }
+        relay_datagram(link, route, known_dests, peer, data) catch { e => fail sam_error_to_transport(e) }
+    }
+
+    fn keep_alive() fails { bloodchat.core.TransportError } {
+        SamLink.keep_alive(link) catch { e => fail sam_error_to_transport(e) }
     }
 }
 
-/// Live `RelayBackend` layer backed by a loopback SAMv3.3 `SamSession` (`PRIMARY` + `STREAM` + `DATAGRAM`).
+/// Live `RelayBackend` layer backed by a loopback SAMv3.3 `SamSession` (primary + `STREAM` + `DATAGRAM`).
 /// Enforces loopback-only SAM endpoints and cleans up all stream and control sockets on scope exit.
+/// Tasks may share it. Run `RelayBackend.keep_alive()` as one of them.
 pub layer SamRelayBackend(
     endpoint: SamEndpoint,
     primary_id: str,
     destination: str,
 ): RelayBackend needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { SamError } {
-    let session: SamSession = SamSession.connect(endpoint, primary_id, destination)?;
+    let link: std.sync.Shared<std.sync.Mutex<SamLink>> = connect_link(endpoint, primary_id, destination, [])?;
+    defer close_link(move link);
+    let route: LinkRoute = link_route(link)?;
     let state: std.sync.Shared<std.sync.Mutex<SamRelayPool>> = new_pool();
-    defer SamSession.close(move session);
     defer close_pool(move state);
 
     fn open_stream(peer: bloodchat.core.PeerAddr) -> bloodchat.core.StreamId fails { bloodchat.core.TransportError } {
-        let stream = session.open_stream(peer) catch { e => fail sam_error_to_transport(e) }
+        let stream = open_link_stream(link, route.endpoint, route.stream_sub_id, peer, "") catch { e => fail sam_error_to_transport(e) }
         pool_add(state, move stream)
     }
 
@@ -838,7 +1191,11 @@ pub layer SamRelayBackend(
     }
 
     fn send_datagram(peer: bloodchat.core.PeerAddr, data: [u8]) fails { bloodchat.core.TransportError } {
-        session.send_datagram(peer, data) catch { e => fail sam_error_to_transport(e) }
+        relay_datagram(link, route, [], peer, data) catch { e => fail sam_error_to_transport(e) }
+    }
+
+    fn keep_alive() fails { bloodchat.core.TransportError } {
+        SamLink.keep_alive(link) catch { e => fail sam_error_to_transport(e) }
     }
 }
 
@@ -896,8 +1253,9 @@ priv fn pool_recv(state: std.sync.Shared<std.sync.Mutex<SamRelayPool>>, stream: 
 
 // The stream takes no new calls from here on. If a task is still reading or sending, its share keeps
 // the socket open until that call returns. The router is then told at once that nothing more comes,
-// so that it ends the stream and the reader wakes up. `std.sys.Net` can't wake a reader by itself:
-// if the router ignores this, the socket stays open until the peer sends something or hangs up.
+// so that it ends the stream and the reader wakes up. Both i2pd 3.0.0 and Java I2P 2.14.1 do that.
+// `std.sys.Net` can't wake a reader by itself: with a router that ignores this, the socket would
+// stay open until the peer sends something or hangs up.
 priv fn pool_close(state: std.sync.Shared<std.sync.Mutex<SamRelayPool>>, stream: bloodchat.core.StreamId) needs { std.sys.Net } {
     let found = state.with_mutex(|mut pool: SamRelayPool| { pool.streams.remove(stream.value) })
     if move found is .Some(socket) {

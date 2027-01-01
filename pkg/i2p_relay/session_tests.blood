@@ -1,10 +1,360 @@
 namespace bloodchat.i2p_relay;
 
+// Sessions that stay open for long, against a router on real loopback sockets that behaves as
+// i2pd 3.0.0 or Java I2P 2.14.1 was measured to do.
+
+@derive(Copy, std.Eq)
+priv enum Dialect { I2pd, Java }
+
+priv struct Habits {
+    dialect: Dialect,
+    // Java: how long the control connection may be silent before a PING, and then before the end.
+    idle_ns: u64,
+    // Sent in front of the reply to the next lookup, each once.
+    before_reply: Vec<str>,
+    // Sent on the control connection as soon as possible, each once.
+    push: Vec<str>,
+    // No answer to lookups of this name, nor to STREAM CONNECT while `hold_connect`.
+    mute: str,
+    hold_connect: bool,
+    hang_up: bool,
+    // A stream from peer 1 reaches the last STREAM ACCEPT.
+    arrive: bool,
+    // What the router has seen.
+    lookups: Vec<str>,
+    pongs: Vec<str>,
+    pings: u64,
+    gave_up: bool,
+    connects: u64,
+    streams_ended: u64,
+    packets: Vec<Vec<u8>>,
+    client_udp: u16,
+}
+
+priv fn habits(dialect: Dialect) -> std.sync.Shared<std.sync.Mutex<Habits>> {
+    std.sync.Shared.new_mutex(Habits {
+        dialect, idle_ns: std.u64.MAX, before_reply: [], push: [], mute: "", hold_connect: false, hang_up: false, arrive: false,
+        lookups: [], pongs: [], pings: 0, gave_up: false, connects: 0, streams_ended: 0, packets: [], client_udp: 0,
+    })
+}
+
+priv fn numbered_dest(n: u64) -> str {
+    std.enc.base64_str(std.bytes.of_str("the public destination of peer number $n"), .Standard)
+}
+
+priv struct Reply { text: str, close: bool }
+
+priv fn answer(text: str) -> Reply { Reply { text: text.clone(), close: false } }
+
+// The reply to one command on any connection. Peers are the two identities of `router_key`.
+priv fn habit_reply(mut h: Habits, line: str) -> Reply {
+    let .Ok(cmd) = try parse_reply_line(std.bytes.of_str(line)) else { return answer("") }
+    let java = h.dialect == .Java
+    match "${cmd.verb} ${cmd.subverb}" {
+        "HELLO VERSION" => answer("HELLO REPLY RESULT=OK VERSION=3.3\n")
+        "SESSION CREATE" => {
+            if !java && sam_field(line, "STYLE") == "PRIMARY" {
+                return Reply { text: "SESSION STATUS RESULT=I2P_ERROR MESSAGE=\"Unknown STYLE\"\n", close: true }
+            }
+            answer("SESSION STATUS RESULT=OK DESTINATION=${router_key(0, true)}\n")
+        }
+        "SESSION ADD" => {
+            if cmd.get("PORT") is .Some(text) { h.client_udp = parse_u16(text) ?? 0 }
+            let id = cmd.get("ID") ?? ""
+            answer(if java { "SESSION STATUS RESULT=OK ID=\"$id\" MESSAGE=\"ADD $id\"\n" } else { "SESSION STATUS RESULT=OK DESTINATION=${router_key(0, true)}\n" })
+        }
+        "NAMING LOOKUP" => {
+            let name = cmd.get("NAME") ?? ""
+            h.lookups.push(name.clone())
+            if name == h.mute { return answer("") }
+            let first = std.text.join(h.before_reply, "")
+            h.before_reply = []
+            let found = if name == "ME" { Option.Some(0u64) } else { router_who(name) }
+            answer(match found {
+                .Some(who) => "${first}NAMING REPLY RESULT=OK NAME=$name VALUE=${router_key(who, false)}\n"
+                .None => if java { "${first}NAMING REPLY RESULT=KEY_NOT_FOUND NAME=$name MESSAGE=\"not found\"\n" } else { "${first}NAMING REPLY RESULT=INVALID_KEY NAME=$name\n" }
+            })
+        }
+        "STREAM CONNECT" => { h.connects += 1; answer("STREAM STATUS RESULT=OK\n") }
+        "STREAM ACCEPT" => answer("STREAM STATUS RESULT=OK\n")
+        _ => {
+            if cmd.verb == "PONG" {
+                let text = cmd.get("PAYLOAD") ?? ""
+                h.pongs.push(text.clone())
+                // i2pd never asks, so an answer makes it hang up.
+                return Reply { text: "", close: !java && h.pings == 0 }
+            }
+            answer("")
+        }
+    }
+}
+
+priv fn send_text(conns: std.BTreeMap<u64, std.os.Fd>, at: u64, text: str) needs { std.sys.Net } {
+    if text.is_empty() { return }
+    if conns.get_view(at) is .Some(fd) { let _ = try std.sys.Net.send(fd, text) }
+}
+
+// Serves any number of connections until `stop`. The one with the session is the control connection.
+// If it ends, the router closes all the others too, as both real ones do.
+priv fn run_habits(tcp: std.os.Fd, udp: std.os.Fd, stop: std.sync.WaitFlag, st: std.sync.Shared<std.sync.Mutex<Habits>>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let conns = std.BTreeMap.new<u64, std.os.Fd>()
+    defer close_conns(move conns)
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    let readable = std.sys.Interest.of(.Readable)
+    std.sys.Poll.register_fd(mut poller, tcp.borrow(), std.sys.Token { raw: 0 }, readable)?
+    std.sys.Poll.register_fd(mut poller, udp.borrow(), std.sys.Token { raw: 1 }, readable)?
+    let events: Vec<std.sys.PollEvent> = []
+    let count: u64 = 0
+    let control: Option<u64> = .None
+    let held: Option<u64> = .None
+    let accepting: Option<u64> = .None
+    let heard = std.sys.Clock.now()
+    let asked = false
+    while !stop.is_set() {
+        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(5000000))?
+        let end = false
+        for ev in events {
+            if ev.token.raw == 0 {
+                let conn = std.sys.Net.accept(tcp)?
+                let added = try std.sys.Poll.register_fd(mut poller, conn.borrow(), std.sys.Token { raw: count + 2 }, readable)
+                keep_conn(mut conns, count, move conn)
+                count += 1
+                added?
+                continue
+            }
+            if ev.token.raw == 1 {
+                let raw = std.bytes.Bytes.new()
+                let _ = std.sys.Net.recv_from(udp, mut raw, 65536)?
+                st.with_mutex(|mut h: Habits| { h.packets.push(raw.view_of().to_vec()) })
+                continue
+            }
+            let at = ev.token.raw - 2
+            let .Some(fd) = conns.remove(at) else { continue }
+            let got = std.bytes.Bytes.new()
+            while !std.text.ends_with(got.to_str() ?? "", "\n") { if (std.sys.Net.recv_upto(fd, mut got, 1) ?? 0) == 0 { break } }
+            let line = got.to_str() ?? ""
+            if line.is_empty() {
+                std.sys.Net.close_quiet(move fd)
+                if control == .Some(at) { end = true } else { st.with_mutex(|mut h: Habits| { h.streams_ended += 1 }) }
+                continue
+            }
+            if line.starts_with("SESSION CREATE") { control = .Some(at) }
+            if control == .Some(at) { heard = std.sys.Clock.now() }
+            let reply = st.with_mutex(|mut h: Habits| { habit_reply(mut h, line) })
+            if line.starts_with("PONG") { asked = false }
+            if line.starts_with("STREAM ACCEPT") { accepting = .Some(at) }
+            if line.starts_with("STREAM CONNECT") && st.with_mutex(|mut h: Habits| { h.hold_connect }) { held = .Some(at) } else {
+                let _ = try std.sys.Net.send(fd, reply.text)
+            }
+            if reply.close { std.sys.Net.close_quiet(move fd) } else { keep_conn(mut conns, at, move fd) }
+        }
+        if held is .Some(at) && !st.with_mutex(|mut h: Habits| { h.hold_connect }) {
+            send_text(conns, at, "STREAM STATUS RESULT=OK\n")
+            held = .None
+        }
+        if accepting is .Some(at) && st.with_mutex(|mut h: Habits| { h.arrive }) {
+            send_text(conns, at, "${router_key(1, false)} FROM_PORT=0 TO_PORT=0\n")
+            accepting = .None
+        }
+        if control is .Some(at) {
+            let more = st.with_mutex(|mut h: Habits| { let all = std.text.join(h.push, ""); h.push = []; all })
+            send_text(conns, at, more)
+            let idle = st.with_mutex(|mut h: Habits| { h.idle_ns })
+            if std.sys.Clock.now() - heard >= idle {
+                heard = std.sys.Clock.now()
+                if asked {
+                    send_text(conns, at, "SESSION STATUS RESULT=I2P_ERROR MESSAGE=\"PONG timeout\"\n")
+                    st.with_mutex(|mut h: Habits| { h.gave_up = true })
+                    end = true
+                } else {
+                    asked = true
+                    let n = st.with_mutex(|mut h: Habits| { h.pings += 1; h.pings })
+                    send_text(conns, at, "PING ${1000 + n}\n")
+                }
+            }
+            if st.with_mutex(|mut h: Habits| { h.hang_up }) { end = true }
+        }
+        if end {
+            control = .None
+            std.Vec.drain_with(std.BTreeMap.into_values(std.mem.replace(mut conns, std.BTreeMap.new()))) { move fd => std.sys.Net.close_quiet(move fd) }
+        }
+    }
+}
+
+// Waits up to five seconds for the router to have seen something.
+priv fn seen(st: std.sync.Shared<std.sync.Mutex<Habits>>, what: Habits -> bool) -> bool needs { std.sys.Clock } {
+    let give_up = std.sys.Clock.now() + 5000000000
+    while std.sys.Clock.now() < give_up {
+        if st.with_mutex(|mut h: Habits| { what(h) }) { return true }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    false
+}
+
+// Runs `body` with a router of the given habits.
+@inline
+priv fn with_router(
+    st: std.sync.Shared<std.sync.Mutex<Habits>>,
+    body: (SamEndpoint) -> () fails E,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, E } {
+    let stop = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move stop)
+    let (endpoint, tcp, udp) = open_router()?
+    defer std.sys.Net.close_quiet(move tcp)
+    defer std.sys.Net.close_quiet(move udp)
+    scope {
+        let router = fork { run_habits(tcp, udp, stop, st)? }
+        defer { let _ = std.tasks.Task.join(move router) }
+        defer stop.notify_all()
+        body(endpoint)?
+    }
+}
+
+// Waits for two answered PINGs.
+priv fn rest(st: std.sync.Shared<std.sync.Mutex<Habits>>) needs { std.sys.Clock } { let _ = seen(st) { h => h.pongs.len() >= 2 } }
+
+priv fn rest_kept(st: std.sync.Shared<std.sync.Mutex<Habits>>) -> bool needs { RelayBackend, std.sys.Clock, std.tasks.Tasks } {
+    scope {
+        let keeper = fork { RelayBackend.keep_alive()? }
+        rest(st)
+        let alive = !std.tasks.Task.is_finished(keeper)
+        std.tasks.Task.cancel(move keeper)
+        alive
+    }
+}
+
+// Sends voice meanwhile.
+priv fn rest_sending(st: std.sync.Shared<std.sync.Mutex<Habits>>, peer: bloodchat.core.PeerAddr) needs { RelayBackend, std.sys.Clock } fails { bloodchat.core.TransportError } {
+    let give_up = std.sys.Clock.now() + 5000000000
+    while st.with_mutex(|mut h: Habits| { h.pongs.len() }) < 2 && std.sys.Clock.now() < give_up {
+        RelayBackend.send_datagram(peer, "voice")?
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+}
+
+test "an idle session answers the router's PING, whichever call the app waits in" {
+    let peer = peer_addr_from_i2p_destination(router_key(1, false))?
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        // 0: nobody answers. 1: keep_alive. 2 to 4: keep_alive of each backend. 5: only waiting for
+        // datagrams. 6: only waiting for streams. 7: only sending to a peer that needs no lookup.
+        for case in 0..8 {
+            let st = habits(.Java)
+            defer std.sync.Shared.release_mutex(move st)
+            st.with_mutex(|mut h: Habits| { h.idle_ns = 600000000 })
+            with_router(st) { endpoint =>
+                if case == 2 { provide { SamRelayBackend(endpoint, "bc", "TRANSIENT") } { assert rest_kept(st) } }
+                if case == 3 { provide { SamRelayBackendWithOptions(endpoint, "bc", "TRANSIENT", [], []) } { assert rest_kept(st) } }
+                if case == 2 || case == 3 { return }
+                let session = SamSession.connect(endpoint, "bc", "TRANSIENT")?
+                defer SamSession.close(move session)
+                let link = session.link.share()
+                defer SamLink.release(move link)
+                match case {
+                    0 => {
+                        assert seen(st) { h => h.gave_up }
+                        assert (try session.naming_lookup("ME")) == .Err(.SessionLost { reason: "PONG timeout" })
+                    }
+                    1 => {
+                        scope {
+                            let keeper = fork { SamLink.keep_alive(link)? }
+                            rest(st)
+                            std.tasks.Task.cancel(move keeper)
+                        }
+                    }
+                    4 => { provide { SamRelayBackendForSession(session.link, []) } { assert rest_kept(st) } }
+                    5 => { assert (try session.recv_datagram(64, 1700000000)) is .Err(.TimedOut) }
+                    6 => {
+                        scope {
+                            let arriving = fork { rest(st); st.with_mutex(|mut h: Habits| { h.arrive = true }) }
+                            let from = try { let s = session.accept_stream()?; defer SamStream.close(move s); s.peer.as_str() }
+                            std.tasks.Task.join_ok(move arriving)
+                            assert from == .Ok(peer.as_str())
+                        }
+                    }
+                    _ => {
+                        provide { SamRelayBackendForSession(session.link, [kv(peer.as_str(), router_key(1, false))]) } {
+                            assert (try rest_sending(st, peer)) is .Ok(_)
+                        }
+                    }
+                }
+                if case > 0 { assert session.naming_lookup("ME")? == router_key(0, false) }
+            }?
+            st.with_mutex(|mut h: Habits| {
+                if case == 0 { assert h.pings == 1 && h.pongs.is_empty() } else {
+                    assert h.pings >= 2 && h.pongs[0] == "1001" && h.pongs[1] == "1002"
+                }
+            })
+        }
+    }
+}
+
+test "a session works with the replies of i2pd and of Java I2P" {
+    let peer = peer_addr_from_i2p_destination(router_key(1, false))?
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        for dialect in [Dialect.I2pd, Dialect.Java] {
+            let st = habits(dialect)
+            defer std.sync.Shared.release_mutex(move st)
+            with_router(st) { endpoint =>
+                let session = SamSession.connect(endpoint, "bc", "TRANSIENT")?
+                defer SamSession.close(move session)
+                assert session.has_datagram_subsession && session.local_public_dest == router_key(0, false)
+                session.send_datagram(peer, "voice")?
+                assert seen(st) { h => h.packets.len() == 1 }
+                // A name that the router can't resolve is an error of that lookup alone.
+                let gone = try session.naming_lookup("gone.i2p")
+                assert gone is .Err(.ResultError { code, message: _ }) && code == (if dialect == .Java { "KEY_NOT_FOUND" } else { "INVALID_KEY" })
+                assert session.naming_lookup(peer.as_str())? == router_key(1, false)
+
+                // Headers of incoming datagrams differ too.
+                let header = if dialect == .Java { " FROM_PORT=0 TO_PORT=0" } else { "" }
+                let parsed = parse_sam_datagram("${router_key(1, false)}$header\nhi")?
+                assert parsed.destination == router_key(1, false) && std.bytes.eq(parsed.payload, "hi")
+            }?
+        }
+    }
+}
+
 test "a private key in a router's reply is wiped and never part of an error" {
     let reply = parse_reply_line("SESSION STATUS RESULT=I2P_ERROR DESTINATION=UFJJVjA= MESSAGE=\"no\"\n")?
     assert take_secret(mut reply, "DESTINATION") is .Some(key) && std.bytes.eq(key, "UFJJVjA=")
     assert reply.get("DESTINATION") == .Some("")
     assert (try reply.require_ok()) == .Err(.ResultError { code: "I2P_ERROR", message: "no" })
+}
+
+test "unexpected lines never shift the replies to lookups" {
+    let peer = peer_addr_from_i2p_destination(router_key(1, false))?
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let st = habits(.Java)
+        defer std.sync.Shared.release_mutex(move st)
+        // The first lookup is the one for the own name while connecting.
+        st.with_mutex(|mut h: Habits| { h.before_reply = ["PING 7\n", "NAMING REPLY RESULT=OK NAME=x VALUE=${router_key(1, false)}\n"] })
+        with_router(st) { endpoint =>
+            let session = SamSession.connect(endpoint, "bc", "TRANSIENT")?
+            defer SamSession.close(move session)
+            assert session.local_public_dest == router_key(0, false)
+            for first in [
+                "PING 1799\n", "PING\n", "PONG\n", "NAMING REPLY RESULT=OK NAME=${peer.as_str()}x VALUE=${router_key(0, false)}\n",
+                "NAMING REPLY RESULT=KEY_NOT_FOUND NAME=ME\n", "NAMING REPLY RESULT=OK VALUE=QQ==\n", "what is this\n", "\n", "SESSION STATUS RESULT=OK\n",
+            ] {
+                st.with_mutex(|mut h: Habits| { h.before_reply = [first.clone()] })
+                for _ in 0..3 {
+                    assert session.naming_lookup(peer.as_str())? == router_key(1, false)
+                    assert session.naming_lookup("ME")? == router_key(0, false)
+                }
+            }
+            st.with_mutex(|mut h: Habits| { assert h.pongs == ["7", "1799", ""] })
+
+            // A PING that arrives in two parts, with lookups in between.
+            st.with_mutex(|mut h: Habits| { h.push = ["PING 12"] })
+            assert seen(st) { h => h.push.is_empty() }
+            assert (try session.recv_datagram(64, 600000000)) is .Err(.TimedOut)
+            st.with_mutex(|mut h: Habits| { h.push = ["34\n"] })
+            assert seen(st) { h => h.push.is_empty() }
+            assert session.naming_lookup("ME")? == router_key(0, false)
+            assert seen(st) { h => h.pongs == ["7", "1799", "", "1234"] }
+        }?
+    }
 }
 
 test "an option value that routers read differently is refused by name" {
@@ -23,4 +373,242 @@ test "an option value that routers read differently is refused by name" {
     assert (try encode_command(.StreamAccept { id: "bc\\", silent: false })) is .Err(.InvalidParam)
     assert (try encode_command(.NamingLookup { name: "x\\" })) is .Err(.InvalidParam)
     assert (try encode_sam_datagram("bc\\", "QQ==", "x")) is .Err(.InvalidParam)
+}
+
+test "datagrams look up a peer at most once, and a known peer never" {
+    let peer = peer_addr_from_i2p_destination(router_key(1, false))?
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        for known in [false, true] {
+            let st = habits(.I2pd)
+            defer std.sync.Shared.release_mutex(move st)
+            with_router(st) { endpoint =>
+                let session = SamSession.connect(endpoint, "bc", "TRANSIENT")?
+                defer SamSession.close(move session)
+                let dests: Vec<SamKv> = if known { [kv(peer.as_str(), router_key(1, false))] } else { [] }
+                provide { SamRelayBackendForSession(session.link, dests) } {
+                    for _ in 0..5 { RelayBackend.send_datagram(peer, "voice")? }
+                }
+                // The session remembers it for its own calls too.
+                session.send_datagram(peer, "voice")?
+                assert seen(st) { h => h.packets.len() == 6 }
+                st.with_mutex(|mut h: Habits| {
+                    assert h.lookups.len() == (if known { 1 } else { 2 })
+                    for packet in h.packets { assert std.bytes.eq(packet, "3.0 bc-dgram ${router_key(1, false)}\nvoice") }
+                })
+
+                // A destination that isn't the peer's is neither used nor remembered.
+                let other = peer_addr_from_i2p_destination(numbered_dest(1))?
+                provide { SamRelayBackendForSession(session.link, [kv(other.as_str(), router_key(1, false))]) } {
+                    for _ in 0..2 { assert (try RelayBackend.send_datagram(other, "voice")) is .Err(.Unreachable) }
+                }
+                assert session.link.with_mutex(|mut l: SamLink| { l.dests.len() }) == 1
+            }?
+            st.with_mutex(|mut h: Habits| { assert h.packets.len() == 6 })
+        }
+    }
+}
+
+test "a session remembers a limited number of destinations" {
+    let net = script(router_script("", "x"), false, [])
+    defer std.sync.Shared.release_mutex(move net)
+    provide { ScriptNet(net), std.sys.Poll.Live, std.sys.Clock.Live } {
+        let session = SamSession.connect(SamEndpoint.default_local(), "bc", "TRANSIENT")?
+        defer SamSession.close(move session)
+        let names: Vec<str> = []
+        for n in 0..MAX_REMEMBERED_DESTS + 3 {
+            let name = peer_addr_from_i2p_destination(numbered_dest(n))?.as_str()
+            assert find_dest(session.link, [kv(name, numbered_dest(n))], name)? == numbered_dest(n)
+            names.push(name)
+        }
+        session.link.with_mutex(|mut l: SamLink| {
+            assert l.dests.len() == MAX_REMEMBERED_DESTS
+            assert dest_for(l.dests, names[2]) is .None
+            for n in [3u64, MAX_REMEMBERED_DESTS + 2] { assert dest_for(l.dests, names[n]) == .Some(numbered_dest(n)) }
+        })
+    }
+}
+
+test "a slow lookup holds up no datagram to another peer and no new stream" {
+    let peer = peer_addr_from_i2p_destination(router_key(1, false))?
+    let slow = peer_addr_from_i2p_destination(numbered_dest(1))?
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let st = habits(.Java)
+        defer std.sync.Shared.release_mutex(move st)
+        st.with_mutex(|mut h: Habits| { h.mute = slow.as_str() })
+        with_router(st) { endpoint =>
+            let session = SamSession.connect(endpoint, "bc", "TRANSIENT")?
+            defer SamSession.close(move session)
+            provide { SamRelayBackendForSession(session.link, []) } {
+                RelayBackend.send_datagram(peer, "voice")?
+                scope {
+                    let looking = fork { RelayBackend.send_datagram(slow, "late")? }
+                    assert seen(st) { h => h.lookups.len() == 3 }
+                    let start = std.sys.Clock.now()
+                    let sent = try { for _ in 0..20 { RelayBackend.send_datagram(peer, "voice")? } }
+                    let opened = try { RelayBackend.close_stream(peer, RelayBackend.open_stream(peer)?)? }
+                    let received = try session.recv_datagram(64, 300000000)
+                    let took = std.sys.Clock.now() - start
+                    let still = !std.tasks.Task.is_finished(looking)
+                    // The router answers at last, in the lookup's own reply.
+                    st.with_mutex(|mut h: Habits| { h.push = ["NAMING REPLY RESULT=OK NAME=${slow.as_str()} VALUE=${numbered_dest(1)}\n"] })
+                    assert std.tasks.Task.join(move looking) is .Ok(_)
+                    assert sent is .Ok(_) && opened is .Ok(_) && received is .Err(.TimedOut) && still
+                    assert took < 3000000000
+                }
+            }
+            assert seen(st) { h => h.packets.len() == 22 }
+        }?
+    }
+}
+
+test "recv_datagram stops at its time limit, however many packets come from elsewhere" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let st = habits(.I2pd)
+        defer std.sync.Shared.release_mutex(move st)
+        let stop = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move stop)
+        let (endpoint, tcp, udp) = open_router()?
+        defer std.sys.Net.close_quiet(move tcp)
+        defer std.sys.Net.close_quiet(move udp)
+        scope {
+            let router = fork { run_habits(tcp, udp, stop, st)? }
+            defer { let _ = std.tasks.Task.join(move router) }
+            defer stop.notify_all()
+            let session = SamSession.connect(endpoint, "bc", "TRANSIENT")?
+            defer SamSession.close(move session)
+            let client = std.sys.SocketAddr.localhost(session.local_udp_port)
+            for limit in [0u64, 400000000u64] {
+                let start = std.sys.Clock.now()
+                assert (try session.recv_datagram(64, limit)) is .Err(.TimedOut)
+                let took = std.sys.Clock.now() - start
+                assert took >= limit && took < limit + 2000000000
+            }
+            // i2pd sends no ports. A packet that is already there needs no time.
+            let _ = std.sys.Net.send_to(udp, client, "${router_key(1, false)}\nhi")?
+            assert std.bytes.eq(session.recv_datagram(64, 0)?.payload, "hi")
+        }
+    }
+
+    // Packets from elsewhere that never stop coming don't extend the limit.
+    let net = script(router_script("", "x"), false, std.bytes.of_str("QQ== FROM_PORT=1\nhi"))
+    defer std.sync.Shared.release_mutex(move net)
+    provide { ScriptNet(net), std.sys.Poll.Live, std.sys.Clock.Live } {
+        let session = SamSession.connect(SamEndpoint.default_local(), "bc", "TRANSIENT")?
+        defer SamSession.close(move session)
+        net.with_mutex(|mut r: Script| { r.senders = std.Vec.filled(3, std.sys.SocketAddr.localhost(9)) })
+        assert (try session.recv_datagram(64, 0)) is .Err(.TimedOut)
+        assert net.with_mutex(|mut r: Script| { r.senders.len() }) == 2
+    }
+}
+
+test "a lost session ends every wait with a clear error and carries nothing more" {
+    let peer = peer_addr_from_i2p_destination(router_key(1, false))?
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        // The router hangs up, says why it ends the session, or sends a line without end.
+        for (case, reason) in [(0u64, "the router closed the connection"), (1, "shutting down"), (2, "the router sent an endless line")] {
+            let st = habits(.Java)
+            defer std.sync.Shared.release_mutex(move st)
+            let log = new_audit()
+            defer std.sync.Shared.release_mutex(move log)
+            with_router(st) { endpoint =>
+                provide { AuditNet(log) } {
+                    let session = SamSession.connect(endpoint, "bc", "TRANSIENT")?
+                    defer SamSession.close(move session)
+                    let link = session.link.share()
+                    defer SamLink.release(move link)
+                    session.send_datagram(peer, "voice")?
+                    scope {
+                        let keeper = fork { SamLink.keep_alive(link)? }
+                        let ending = fork {
+                            let _ = seen(st) { h => h.packets.len() == 1 }
+                            st.with_mutex(|mut h: Habits| {
+                                match case {
+                                    0 => { h.hang_up = true }
+                                    1 => { h.push = ["SESSION STATUS RESULT=I2P_ERROR MESSAGE=\"shutting down\"\n"] }
+                                    _ => { h.push = [std.text.repeat("A", MAX_SAM_LINE_LEN)] }
+                                }
+                            })
+                        }
+                        let start = std.sys.Clock.now()
+                        let waited = if case == 1 { try { let s = session.accept_stream()?; SamStream.close(move s) } } else { try { let _ = session.recv_datagram(64, 20000000000)? } }
+                        let took = std.sys.Clock.now() - start
+                        std.tasks.Task.join_ok(move ending)
+                        let kept = std.tasks.Task.join(move keeper)
+                        let want = SamError.SessionLost { reason: reason.clone() }
+                        assert waited == .Err(want.clone())
+                        assert kept is .Err(e) && e == want
+                        assert took < 5000000000
+                    }
+                    let want = SamError.SessionLost { reason: reason.clone() }
+                    let before = log.with_mutex(|mut a: NetAudit| { a.seen.len() })
+                    assert (try session.send_datagram(peer, "voice")) == .Err(want.clone())
+                    assert (try session.naming_lookup("ME")) == .Err(want.clone())
+                    assert (try session.recv_datagram(64, 0)) is .Err(.SessionLost { .. })
+                    assert (try { let s = session.open_stream(peer)?; SamStream.close(move s) }) == .Err(want.clone())
+                    assert (try { let s = session.accept_stream()?; SamStream.close(move s) }) == .Err(want)
+                    provide { SamRelayBackendForSession(session.link, []) } {
+                        assert (try RelayBackend.send_datagram(peer, "voice")) is .Err(.Closed)
+                        assert (try RelayBackend.open_stream(peer)) is .Err(.Closed)
+                        assert (try RelayBackend.keep_alive()) is .Err(.Closed)
+                    }
+                    // Nothing was dialled or sent for any of these.
+                    assert log.with_mutex(|mut a: NetAudit| { a.seen.len() }) == before
+                }
+            }?
+            check_closed(log)
+        }
+    }
+}
+
+test "keep_alive returns when the session is closed" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let st = habits(.Java)
+        defer std.sync.Shared.release_mutex(move st)
+        with_router(st) { endpoint =>
+            let session = SamSession.connect(endpoint, "bc", "TRANSIENT")?
+            let link = session.link.share()
+            defer SamLink.release(move link)
+            scope {
+                let keeper = fork { SamLink.keep_alive(link)? }
+                st.with_mutex(|mut h: Habits| { h.push = ["PING 5\n"] })
+                let ran = seen(st) { h => h.pongs.len() == 1 }
+                let early = std.tasks.Task.is_finished(keeper)
+                SamSession.close(move session)
+                assert std.tasks.Task.join(move keeper) is .Ok(_)
+                assert ran && !early
+            }
+            // i2pd hangs up at an unasked PONG.
+            st.with_mutex(|mut h: Habits| { assert h.pongs == ["5"] })
+        }?
+    }
+}
+
+test "a stream that was being opened when the session closed is closed, not returned" {
+    let peer = peer_addr_from_i2p_destination(router_key(1, false))?
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let st = habits(.I2pd)
+        defer std.sync.Shared.release_mutex(move st)
+        let log = new_audit()
+        defer std.sync.Shared.release_mutex(move log)
+        st.with_mutex(|mut h: Habits| { h.hold_connect = true })
+        with_router(st) { endpoint =>
+            provide { AuditNet(log) } {
+                let session = SamSession.connect(endpoint, "bc", "TRANSIENT")?
+                errdefer SamSession.close(move session)
+                let link = session.link.share()
+                defer SamLink.release(move link)
+                provide { SamRelayBackendForSession(link, []) } {
+                    scope {
+                        let opening = fork { RelayBackend.open_stream(peer)? }
+                        let dialled = seen(st) { h => h.connects == 1 }
+                        SamSession.close(move session)
+                        st.with_mutex(|mut h: Habits| { h.hold_connect = false })
+                        let got = std.tasks.Task.join(move opening)
+                        assert dialled && got is .Err(.Closed)
+                    }
+                    check_closed(log)
+                }
+            }
+        }?
+    }
 }
