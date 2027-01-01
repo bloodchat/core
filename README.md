@@ -49,7 +49,7 @@ BloodChat separates a minimal sans-I/O post-quantum microkernel from swappable t
 
 ## Workspace & Module Roadmap
 
-Each package maps directly to the Colnera `sync_plan` milestones under [`specs/`](specs/) (`001`–`006`, tasks `T001`–`T022`):
+Each package maps directly to the Colnera `sync_plan` milestones under [`specs/`](specs/) (`001`–`007`, tasks `T001`–`T025`):
 
 | Package | Milestone | Responsibility |
 |---|---|---|
@@ -61,7 +61,7 @@ Each package maps directly to the Colnera `sync_plan` milestones under [`specs/`
 | `pkg/ext_identity` | [`003`](specs/003-i2p-sam-identity-sync/) | `Ed25519 + X25519 + ML-KEM-768` + `.b32.i2p` keygen, `Argon2id` keystore, TOFU |
 | `pkg/ext_dm` | [`003`](specs/003-i2p-sam-identity-sync/) | Direct 1:1 PQ sessions (`bc/dm/1`) |
 | `pkg/ext_sync` | [`003`](specs/003-i2p-sam-identity-sync/) / [`004`](specs/004-rooms-directory-files/) | Encrypted `pkg/bsqlite` store, replay protection, Bloom/Merkle set reconciliation |
-| `pkg/ext_rooms` | [`004`](specs/004-rooms-directory-files/) / [`006`](specs/006-hardening-ffi-mls/) | Private invites (`bloodchat://join/...`), sharded Merkle DAG, Sender Keys -> `PQ-MLS` |
+| `pkg/ext_rooms` | [`004`](specs/004-rooms-directory-files/) / [`007`](specs/007-room-keys/) / [`006`](specs/006-hardening-ffi-mls/) | Private invites (`bloodchat://join/...`), sharded Merkle DAG, Sender Keys -> `PQ-MLS` |
 | `pkg/ext_directory` | [`004`](specs/004-rooms-directory-files/) | Opt-in public room discovery via signed feeds or index rooms |
 | `pkg/ext_files` | [`004`](specs/004-rooms-directory-files/) | Resumable, `BLAKE2b-256` content-addressed chunked E2EE file transfer |
 | `pkg/ext_media` | [`005`](specs/005-pq-media/) | Codec-agnostic `SFrame` (RFC 9605) audio/video + zero-alloc `pkg/audio` DSP |
@@ -145,14 +145,14 @@ BloodChat Core is not a hosted service or federated server daemon. It is an embe
 Yes. Hybrid `PQNoise_XX` runs inside `bloodchat-core` above `service Transport`, so direct `pkg/p2p` connections and `pkg/i2p_relay` envelopes share identical post-quantum end-to-end encryption.
 
 **How do I contribute code or claim a task?**  
-Pick an unblocked task (`T001`–`T022`) on **[colnera.com/explore/bloodchat-core](https://colnera.com/explore/bloodchat-core)**, branch from `main` as `task/<id>-<slug>`, stay inside the task's allowed paths, and submit your PR for independent human review.
+Pick an unblocked task (`T001`–`T025`) on **[colnera.com/explore/bloodchat-core](https://colnera.com/explore/bloodchat-core)**, branch from `main` as `task/<id>-<slug>`, stay inside the task's allowed paths, and submit your PR for independent human review.
 
 ---
 
 ## Repository Map
 
 - [WHITEPAPER.md](WHITEPAPER.md) — Protocol specification, threat model, P2P module, and I2P blind relay design
-- [ROADMAP.md](ROADMAP.md) — Milestone overview (`001`–`006`, tasks `T001`–`T022`)
+- [ROADMAP.md](ROADMAP.md) — Milestone overview (`001`–`007`, tasks `T001`–`T025`)
 - [`specs/`](specs/) — Colnera `sync_plan` specifications, implementation plans, and task definitions
 - [CONTRIBUTING.md](CONTRIBUTING.md) — Human and AI-agent contribution workflow for Colnera
 - [AGENTS.md](AGENTS.md) — Repository instructions read by Colnera contributor agents
