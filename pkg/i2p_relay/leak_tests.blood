@@ -5,7 +5,7 @@ namespace bloodchat.i2p_relay;
 // the call gets to the layer below.
 
 // `open` holds the descriptors in use and `stray` counts closes and reuses that don't match it.
-// `busy` counts the sends and receives under way.
+// `busy` counts the sends, receives and, with AuditPoll, the waits under way.
 priv struct NetAudit { seen: Vec<str>, leaks: Vec<str>, open: Map<i32, bool>, opened: u64, stray: u64, read: u64, busy: u64 }
 
 priv fn new_audit() -> std.sync.Shared<std.sync.Mutex<NetAudit>> {
@@ -159,6 +159,16 @@ priv layer AuditNet(log: std.sync.Shared<std.sync.Mutex<NetAudit>>): std.sys.Net
         log.with_mutex(|mut a: NetAudit| { if a.open.remove(raw) is .None { a.stray += 1 } })
         std.sys.Net.close(move fd)?
     }
+}
+
+priv layer AuditPoll(log: std.sync.Shared<std.sync.Mutex<NetAudit>>): std.sys.Poll needs { std.sys.Poll } {
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+        log.with_mutex(|mut a: NetAudit| { a.busy += 1 })
+        let ready = try std.sys.Poll.wait(mut p, mut out, timeout_ns)
+        log.with_mutex(|mut a: NetAudit| { a.busy -= 1 })
+        ready?
+    }
+    ..
 }
 
 // Every lookup is a leak, `localhost` included: the resolver decides where it goes.
@@ -1332,6 +1342,16 @@ test "the router sees every stream end when its backend does" {
     }
 }
 
+// Waits up to five seconds until one call is under way.
+priv fn one_waits(log: std.sync.Shared<std.sync.Mutex<NetAudit>>) -> bool needs { std.sys.Clock } {
+    let give_up = std.sys.Clock.now() + 5000000000
+    while std.sys.Clock.now() < give_up {
+        if log.with_mutex(|mut a: NetAudit| { a.busy }) == 1 { return true }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    false
+}
+
 // Leaves one stream waiting in a send or a receive, uses the backend for other things, then closes
 // the waiting stream.
 priv fn work_beside_slow_stream(peer: bloodchat.core.PeerAddr, log: std.sync.Shared<std.sync.Mutex<NetAudit>>, sending: bool) needs { RelayBackend, std.sys.Clock, std.tasks.Tasks } fails { bloodchat.core.TransportError } {
@@ -1346,8 +1366,7 @@ priv fn work_beside_slow_stream(peer: bloodchat.core.PeerAddr, log: std.sync.Sha
                 if got.is_empty() { "ended" } else { "data" }
             }
         }
-        let give_up = std.sys.Clock.now() + 5000000000
-        while log.with_mutex(|mut a: NetAudit| { a.busy }) == 0 && std.sys.Clock.now() < give_up { std.sys.Clock.sleep(std.time.millis(1)) }
+        let _ = one_waits(log)
 
         let worked = try {
             RelayBackend.send_stream(peer, other, "hello")?
@@ -1355,7 +1374,7 @@ priv fn work_beside_slow_stream(peer: bloodchat.core.PeerAddr, log: std.sync.Sha
             RelayBackend.close_stream(peer, RelayBackend.open_stream(peer)?)?
             RelayBackend.send_datagram(peer, "voice")?
         }
-        let still_waiting = !std.tasks.Task.is_finished(waiting) && log.with_mutex(|mut a: NetAudit| { a.busy }) == 1
+        let still_waiting = one_waits(log) && !std.tasks.Task.is_finished(waiting)
 
         let start = std.sys.Clock.now()
         let closed = try RelayBackend.close_stream(peer, slow)
@@ -1389,7 +1408,7 @@ test "a stream that waits holds up nothing else, and closing it ends the wait" {
                 let router = fork { echo_router(tcp, stop, seen)? }
                 defer { let _ = std.tasks.Task.join(move router) }
                 defer stop.notify_all()
-                provide { AuditNet(log) } {
+                provide { AuditNet(log), AuditPoll(log) } {
                     let session = SamSession.connect(endpoint, "bc", "TRANSIENT")?
                     defer SamSession.close(move session)
                     provide { SamRelayBackendForSession(session.link, []) } { work_beside_slow_stream(peer, log, sending)? }
@@ -1397,6 +1416,115 @@ test "a stream that waits holds up nothing else, and closing it ends the wait" {
             }
             // Each socket was closed once, the slow stream's too.
             check_closed(log)
+        }
+    }
+}
+
+// Ends a call that waits on a stream the router no longer reads, so the router doesn't react to the close.
+priv fn end_waiting_call(peer: bloodchat.core.PeerAddr, log: std.sync.Shared<std.sync.Mutex<NetAudit>>, sending: bool, cancel: bool) needs { RelayBackend, std.sys.Clock, std.tasks.Tasks } fails { bloodchat.core.TransportError } {
+    let slow = RelayBackend.open_stream(peer)?
+    let much: Vec<u8> = std.Vec.filled(if sending { 67108864 } else { 0 }, '!')
+    if !sending { RelayBackend.send_stream(peer, slow, "!")? }
+    let how = std.sync.Shared.new_mutex("")
+    defer std.sync.Shared.release_mutex(move how)
+    let waited = false
+    let start: u64 = 0
+    scope {
+        let waiting = fork {
+            let ended = if sending {
+                match try RelayBackend.send_stream(peer, slow, much) { .Ok(_) => "sent", .Err(.Unreachable) => "unreachable", .Err(_) => "other" }
+            } else {
+                match try RelayBackend.recv_stream(peer, slow, 64) { .Ok(got) => if got.is_empty() { "empty" } else { "data" }, .Err(.Unreachable) => "unreachable", .Err(_) => "other" }
+            }
+            how.with_mutex(|mut h: str| { h = ended })
+        }
+        waited = one_waits(log)
+        start = std.sys.Clock.now()
+        if cancel { std.tasks.Task.cancel(move waiting) } else {
+            let _ = try RelayBackend.close_stream(peer, slow)
+            std.tasks.Task.join_ok(move waiting)
+        }
+    }
+    let took = std.sys.Clock.now() - start
+    assert waited
+    assert took < 3000000000
+    assert how.with_mutex(|mut h: str| { h.clone() }) == (if sending || cancel { "unreachable" } else { "empty" })
+    // A cancelled call leaves the stream open.
+    RelayBackend.close_stream(peer, slow)?
+}
+
+test "a waiting send or receive ends soon on close and on cancel, whatever the router does" {
+    let peer = peer_addr_from_i2p_destination(router_key(0, false))?
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        for case in 0..4 {
+            let seen = std.sync.Shared.new_mutex(EchoLog { opened: 0, ended: 0 })
+            defer std.sync.Shared.release_mutex(move seen)
+            let log = new_audit()
+            defer std.sync.Shared.release_mutex(move log)
+            let stop = std.sync.WaitFlag.new()
+            defer std.sync.WaitFlag.close(move stop)
+            let (endpoint, tcp, udp) = open_router()?
+            defer std.sys.Net.close_quiet(move tcp)
+            defer std.sys.Net.close_quiet(move udp)
+            scope {
+                let router = fork { echo_router(tcp, stop, seen)? }
+                defer { let _ = std.tasks.Task.join(move router) }
+                defer stop.notify_all()
+                provide { AuditNet(log), AuditPoll(log) } {
+                    let session = SamSession.connect(endpoint, "bc", "TRANSIENT")?
+                    defer SamSession.close(move session)
+                    provide { SamRelayBackendForSession(session.link, []) } { end_waiting_call(peer, log, case % 2 == 0, case >= 2)? }
+                }
+            }
+            check_closed(log)
+        }
+    }
+}
+
+// Sends `sent` on one stream, where the router returns it, and receives it at the same time.
+priv fn echo_much(peer: bloodchat.core.PeerAddr, sent: [u8]) -> bool needs { RelayBackend, std.tasks.Tasks } fails { bloodchat.core.TransportError } {
+    let stream = RelayBackend.open_stream(peer)?
+    let got = std.bytes.Bytes.new()
+    scope {
+        let sending = fork { RelayBackend.send_stream(peer, stream, sent)? }
+        let received = try {
+            while got.len() < sent.len {
+                let part = RelayBackend.recv_stream(peer, stream, 65536)?
+                if part.is_empty() { break }
+                got.push_bytes(part)
+            }
+        }
+        // Ends the send too if the receive failed.
+        let closed = try RelayBackend.close_stream(peer, stream)
+        std.tasks.Task.join(move sending)?
+        received?
+        closed?
+    }
+    std.bytes.eq(got.view_of(), sent)
+}
+
+test "a stream carries more than the sockets can buffer both ways at once" {
+    let peer = peer_addr_from_i2p_destination(router_key(0, false))?
+    // It repeats every 67 bytes, which no buffer size is a multiple of, so a lost or moved part shows.
+    let pattern = std.bytes.Bytes.new()
+    for i in 0..67000 { pattern.push_byte((48 + i % 67).to_u8()) }
+    let much = std.bytes.Bytes.new()
+    while much.len() < 33554432 { much.push_bytes(pattern.view_of()) }
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let seen = std.sync.Shared.new_mutex(EchoLog { opened: 0, ended: 0 })
+        defer std.sync.Shared.release_mutex(move seen)
+        let stop = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move stop)
+        let (endpoint, tcp, udp) = open_router()?
+        defer std.sys.Net.close_quiet(move tcp)
+        defer std.sys.Net.close_quiet(move udp)
+        scope {
+            let router = fork { echo_router(tcp, stop, seen)? }
+            defer { let _ = std.tasks.Task.join(move router) }
+            defer stop.notify_all()
+            let session = SamSession.connect(endpoint, "bc", "TRANSIENT")?
+            defer SamSession.close(move session)
+            provide { SamRelayBackendForSession(session.link, []) } { assert echo_much(peer, much.view_of())? }
         }
     }
 }

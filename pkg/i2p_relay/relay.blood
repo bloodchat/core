@@ -22,8 +22,12 @@ priv const SAM_CREATE_TIMEOUT_NS: u64 = 330000000000
 pub const DEFAULT_SAM_ACCEPT_TIMEOUT_NS: u64 = 60000000000;
 
 // How often a call that waits looks after the control connection (250 ms), and the shortest time
-// between two looks.
+// between two looks. Also how often a waiting send or receive checks whether its stream was closed.
 priv const TEND_NS: u64 = 250000000
+
+// Most bytes of a stream sent in one write. Windows takes a write of any length whole, so without a
+// limit a send would return long before its data has gone out.
+priv const SEND_PART: u64 = 65536
 
 // Destinations a session remembers for its datagrams. When there are more, the oldest goes first.
 priv const MAX_REMEMBERED_DESTS: u64 = 256
@@ -1284,7 +1288,7 @@ pub layer SamRelayBackendForSession(
 
     fn open_stream(peer: bloodchat.core.PeerAddr) -> bloodchat.core.StreamId fails { bloodchat.core.TransportError } {
         let stream = open_link_stream(link, route.endpoint, route.stream_sub_id, peer, dest_for(known_dests, peer.as_str()) ?? "") catch { e => fail sam_error_to_transport(e) }
-        pool_add(state, move stream)
+        pool_add(state, move stream)?
     }
 
     fn send_stream(_peer: bloodchat.core.PeerAddr, stream: bloodchat.core.StreamId, data: [u8]) fails { bloodchat.core.TransportError } {
@@ -1326,7 +1330,7 @@ pub layer SamRelayBackendWithOptions(
 
     fn open_stream(peer: bloodchat.core.PeerAddr) -> bloodchat.core.StreamId fails { bloodchat.core.TransportError } {
         let stream = open_link_stream(link, route.endpoint, route.stream_sub_id, peer, dest_for(known_dests, peer.as_str()) ?? "") catch { e => fail sam_error_to_transport(e) }
-        pool_add(state, move stream)
+        pool_add(state, move stream)?
     }
 
     fn send_stream(_peer: bloodchat.core.PeerAddr, stream: bloodchat.core.StreamId, data: [u8]) fails { bloodchat.core.TransportError } {
@@ -1366,7 +1370,7 @@ pub layer SamRelayBackend(
 
     fn open_stream(peer: bloodchat.core.PeerAddr) -> bloodchat.core.StreamId fails { bloodchat.core.TransportError } {
         let stream = open_link_stream(link, route.endpoint, route.stream_sub_id, peer, "") catch { e => fail sam_error_to_transport(e) }
-        pool_add(state, move stream)
+        pool_add(state, move stream)?
     }
 
     fn send_stream(_peer: bloodchat.core.PeerAddr, stream: bloodchat.core.StreamId, data: [u8]) fails { bloodchat.core.TransportError } {
@@ -1401,8 +1405,13 @@ priv fn new_pool() -> std.sync.Shared<std.sync.Mutex<SamRelayPool>> {
     std.sync.Shared.new_mutex(SamRelayPool { next_stream_id: 1, streams: std.BTreeMap.new() })
 }
 
-priv fn pool_add(state: std.sync.Shared<std.sync.Mutex<SamRelayPool>>, move stream: SamStream) -> bloodchat.core.StreamId needs { std.sys.Net } {
+// The socket becomes non-blocking here, once: a task may send on the stream while another receives.
+priv fn pool_add(state: std.sync.Shared<std.sync.Mutex<SamRelayPool>>, move stream: SamStream) -> bloodchat.core.StreamId needs { std.sys.Net } fails { bloodchat.core.TransportError } {
     let SamStream { fd, peer: _ } = stream
+    if std.sys.Net.native_fd(fd) is .Some(_) && (try std.sys.Net.set_nonblocking(fd, true)) is .Err(_) {
+        std.sys.Net.close_quiet(move fd)
+        fail .Unreachable
+    }
     let socket = std.sync.Shared.new(move fd)
     let id = state.with_mutex(|mut pool: SamRelayPool| {
         let cur = pool.next_stream_id
@@ -1426,27 +1435,81 @@ priv fn pool_socket(state: std.sync.Shared<std.sync.Mutex<SamRelayPool>>, stream
     socket
 }
 
-priv fn pool_send(state: std.sync.Shared<std.sync.Mutex<SamRelayPool>>, stream: bloodchat.core.StreamId, data: [u8]) needs { std.sys.Net } fails { bloodchat.core.TransportError } {
-    let socket = pool_socket(state, stream)?
-    let sent = socket.with(|fd| try std.sys.Net.send(fd, data))
-    release_socket(move socket)
-    if sent is .Err(_) { fail .Unreachable }
+priv fn pool_has(state: std.sync.Shared<std.sync.Mutex<SamRelayPool>>, stream: bloodchat.core.StreamId) -> bool {
+    state.with_mutex(|mut pool: SamRelayPool| { pool.streams.contains(stream.value) })
 }
 
-priv fn pool_recv(state: std.sync.Shared<std.sync.Mutex<SamRelayPool>>, stream: bloodchat.core.StreamId, max_bytes: u64) -> Vec<u8> needs { std.sys.Net } fails { bloodchat.core.TransportError } {
+// Waits until the socket may be ready, for TEND_NS at most.
+priv fn wait_step(fd: std.os.Fd, interest: std.sys.InterestFlag) needs { std.sys.Poll } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(interest))?
+    let events: Vec<std.sys.PollEvent> = []
+    let _ = std.sys.Poll.wait(mut poller, mut events, .Some(TEND_NS))?
+}
+
+priv fn pool_send(state: std.sync.Shared<std.sync.Mutex<SamRelayPool>>, stream: bloodchat.core.StreamId, data: [u8]) needs { std.sys.Net, std.sys.Poll } fails { bloodchat.core.TransportError } {
+    let socket = pool_socket(state, stream)?
+    let sent = socket.with(|fd| try send_while_open(fd, data))
+    release_socket(move socket)
+    sent?
+}
+
+// Fails if the stream is closed or the task cancelled before all of `data` is sent. After a close the
+// next write fails, because `pool_close` shuts the socket down for writing.
+priv fn send_while_open(fd: std.os.Fd, data: [u8]) needs { std.sys.Net, std.sys.Poll } fails { bloodchat.core.TransportError } {
+    if std.sys.Net.native_fd(fd) is .None {
+        std.sys.Net.send(fd, data) catch { std.sys.IoError { .. } => fail .Unreachable }
+        return
+    }
+    let at: u64 = 0
+    while at < data.len {
+        // Unlike `send_from`, this takes a slice, so nothing is copied.
+        match try std.sys.Net.send_vectored2(fd, data[at..std.num.min(data.len, at + SEND_PART)], "") {
+            .Ok(n) => { at += n }
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) { fail .Unreachable }
+                wait_step(fd, .Writable) catch { std.sys.IoError { .. } => fail .Unreachable }
+            }
+        }
+        if at < data.len && std.tasks.scope_cancelled() { fail .Unreachable }
+    }
+}
+
+priv fn pool_recv(state: std.sync.Shared<std.sync.Mutex<SamRelayPool>>, stream: bloodchat.core.StreamId, max_bytes: u64) -> Vec<u8> needs { std.sys.Net, std.sys.Poll } fails { bloodchat.core.TransportError } {
     let socket = pool_socket(state, stream)?
     let buf = std.bytes.Bytes.new()
-    let got = socket.with(|fd| try std.sys.Net.recv_upto(fd, mut buf, max_bytes))
+    let got = socket.with(|fd| try recv_while_open(state, stream, fd, mut buf, max_bytes))
     release_socket(move socket)
-    if got is .Err(_) { fail .Unreachable }
+    got?
     buf.into_vec()
 }
 
+// Leaves `buf` empty if the other side has hung up, or if the stream is closed during the wait.
+priv fn recv_while_open(
+    state: std.sync.Shared<std.sync.Mutex<SamRelayPool>>,
+    stream: bloodchat.core.StreamId,
+    fd: std.os.Fd,
+    mut buf: std.bytes.Bytes,
+    max_bytes: u64,
+) needs { std.sys.Net, std.sys.Poll } fails { bloodchat.core.TransportError } {
+    loop {
+        // Before the checks, so that data that is there is never left behind. It may find nothing even
+        // after a wait, if another task was faster.
+        match try std.sys.Net.recv_upto(fd, mut buf, max_bytes) {
+            .Ok(_) => return
+            .Err(e) => { if !(e.kind is .WouldBlock) { fail .Unreachable } }
+        }
+        if !pool_has(state, stream) { return }
+        if std.tasks.scope_cancelled() { fail .Unreachable }
+        wait_step(fd, .Readable) catch { std.sys.IoError { .. } => fail .Unreachable }
+    }
+}
+
 // The stream takes no new calls from here on. If a task is still reading or sending, its share keeps
-// the socket open until that call returns. The router is then told at once that nothing more comes,
-// so that it ends the stream and the reader wakes up. Both i2pd 3.0.0 and Java I2P 2.14.1 do that.
-// `std.sys.Net` can't wake a reader by itself: with a router that ignores this, the socket would
-// stay open until the peer sends something or hangs up.
+// the socket open until that call returns, within TEND_NS. So the router is told at once that nothing
+// more comes, which also makes the next write of a send fail. Both i2pd 3.0.0 and Java I2P 2.14.1 then
+// end the stream, so a reader wakes up sooner.
 priv fn pool_close(state: std.sync.Shared<std.sync.Mutex<SamRelayPool>>, stream: bloodchat.core.StreamId) needs { std.sys.Net } {
     let found = state.with_mutex(|mut pool: SamRelayPool| { pool.streams.remove(stream.value) })
     if move found is .Some(socket) {
