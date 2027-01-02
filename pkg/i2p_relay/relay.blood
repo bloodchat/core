@@ -113,7 +113,7 @@ priv fn deadline_in(ns: u64) -> u64 needs { std.sys.Clock } {
 
 // Reads one line. What has arrived of it stays in `partial` when the time runs out, so that the
 // next read goes on from there. Data that is already there is read even at the deadline. A line that
-// the router breaks off by hanging up doesn't count.
+// the router breaks off by hanging up doesn't count. Cancelling the task ends the wait within TEND_NS.
 priv fn read_sam_line_until(
     fd: std.os.Fd,
     mut partial: std.bytes.Bytes,
@@ -147,11 +147,12 @@ priv fn read_sam_line_until(
     loop {
         if partial.len() >= MAX_SAM_LINE_LEN { fail .TooLarge }
         let rem = deadline - std.num.min(deadline, std.sys.Clock.now())
-        let ready = std.sys.Poll.wait(mut poller, mut events, .Some(rem)) catch {
+        let ready = std.sys.Poll.wait(mut poller, mut events, .Some(std.num.min(rem, TEND_NS))) catch {
             std.sys.IoError { .. } => fail .IoError
         }
         if ready == 0 {
             if std.sys.Clock.now() >= deadline { fail .TimedOut }
+            if std.tasks.scope_cancelled() { fail .IoError }
             continue
         }
         chunk.clear()
@@ -166,6 +167,12 @@ priv fn read_sam_line_until(
 
 // Sends one command. A router that doesn't read would block a plain send for good.
 priv fn send_line(fd: std.os.Fd, cmd: SamCommand, deadline: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { SamError } {
+    let out: u64 = 0
+    send_counted(fd, cmd, deadline, mut out)?
+}
+
+// Like `send_line`. `out` is how many bytes of the line the system has taken, also when this fails.
+priv fn send_counted(fd: std.os.Fd, cmd: SamCommand, deadline: u64, mut out: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { SamError } {
     let wire = std.bytes.Bytes.from_vec(encode_command(cmd)?)
     // SESSION CREATE carries the private key.
     defer wire.zeroize()
@@ -174,20 +181,20 @@ priv fn send_line(fd: std.os.Fd, cmd: SamCommand, deadline: u64) needs { std.sys
         return
     }
     std.sys.Net.set_nonblocking(fd, true) catch { std.sys.IoError { .. } => fail .IoError }
-    let sent = try send_all(fd, wire, deadline)
+    let sent = try send_all(fd, wire, deadline, mut out)
     // A stream on this connection is later used without a poller.
     std.sys.Net.set_nonblocking(fd, false) catch { std.sys.IoError { .. } => fail .IoError }
     sent?
 }
 
-priv fn send_all(fd: std.os.Fd, wire: std.bytes.Bytes, deadline: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { SamError } {
-    let at: u64 = 0
-    while at < wire.len() {
-        match try std.sys.Net.send_from(fd, wire, at) {
-            .Ok(n) => { at += n }
+priv fn send_all(fd: std.os.Fd, wire: std.bytes.Bytes, deadline: u64, mut out: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { SamError } {
+    while out < wire.len() {
+        match try std.sys.Net.send_from(fd, wire, out) {
+            .Ok(n) => { out += n }
             .Err(e) => {
                 if !(e.kind is .WouldBlock) { fail .IoError }
                 if std.sys.Clock.now() >= deadline { fail .TimedOut }
+                if std.tasks.scope_cancelled() { fail .IoError }
                 wait_writable(fd, deadline)?
             }
         }
@@ -203,19 +210,23 @@ priv fn wait_writable(fd: std.os.Fd, deadline: u64) needs { std.sys.Poll, std.sy
     let events: Vec<std.sys.PollEvent> = []
     loop {
         let left = deadline - std.num.min(deadline, std.sys.Clock.now())
-        let ready = std.sys.Poll.wait(mut poller, mut events, .Some(left)) catch { std.sys.IoError { .. } => fail .IoError }
+        let ready = std.sys.Poll.wait(mut poller, mut events, .Some(std.num.min(left, TEND_NS))) catch { std.sys.IoError { .. } => fail .IoError }
         if ready > 0 { return }
-        if std.tasks.scope_cancelled() { fail .IoError }
         if std.sys.Clock.now() >= deadline { fail .TimedOut }
+        if std.tasks.scope_cancelled() { fail .IoError }
     }
 }
 
-// Sends one command of an open session. If it can't, part of the line may be out, so the connection
-// is of no more use.
+// Sends one command of an open session. If only part of the line is out, the next command would be
+// glued to it, so the connection is of no more use. A task that is cancelled before that harms nothing.
 priv fn send_control(fd: std.os.Fd, cmd: SamCommand) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { SamError } {
-    send_line(fd, cmd, deadline_in(SEND_NS)) catch {
+    let out: u64 = 0
+    send_counted(fd, cmd, deadline_in(SEND_NS), mut out) catch {
         SamError.TimedOut => fail .SessionLost { reason: "the router stopped reading" }
-        e => fail e
+        e => {
+            if out > 0 { fail .SessionLost { reason: "a command was cut off" } }
+            fail e
+        }
     }
 }
 
@@ -379,15 +390,9 @@ priv fn session_end(reply: SamReply) -> Option<str> {
     .Some(short_reason(reply.get("MESSAGE") ?? reply.get("RESULT") ?? ""))
 }
 
-// The router's text, fit for an app's log: at most 200 characters of printable ASCII.
 priv fn short_reason(text: str) -> str {
-    let out = std.bytes.Bytes.new()
-    for i in 0..text.len() {
-        let b = text.byte(i)
-        if b >= 32u8 && b < 127u8 && out.len() < 200 { out.push_byte(b) }
-    }
-    if out.len() == 0 { return "no reason given" }
-    out.to_str() ?? "no reason given"
+    let out = printable(text)
+    if out.is_empty() { "no reason given" } else { out }
 }
 
 // The control connection, which has no other owner. Its lock is held during each name lookup, so
@@ -688,8 +693,8 @@ priv fn connect_within(
 
     let left = deadline - std.num.min(deadline, std.sys.Clock.now())
     let create_deadline = if create_ns is .Some(ns) { deadline_in(ns) } else { deadline }
-    let create_reply = if supports_primary {
-        send_sam_command_until(control_fd, .SessionCreatePrimary {
+    let _ = if supports_primary {
+        session_reply(control_fd, .SessionCreatePrimary {
             id: primary_id.clone(),
             destination: destination.clone(),
             options: options.clone(),
@@ -697,16 +702,13 @@ priv fn connect_within(
     } else {
         // SAM 3.1 / 3.2 routers (e.g. i2pd 2.49) have no subsessions;
         // open a STYLE=STREAM session directly with the same destination.
-        send_sam_command_until(control_fd, .SessionCreateStream {
+        session_reply(control_fd, .SessionCreateStream {
             id: stream_sub_id.clone(),
             destination: destination.clone(),
             options: options.clone(),
         }, create_deadline)?
     }
     if create_ns is .Some(_) { deadline = deadline_in(left) }
-    if create_reply.verb != "SESSION" || create_reply.subverb != "STATUS" { fail .ProtocolError }
-    wipe_field(mut create_reply, "DESTINATION")
-    create_reply.require_ok()?
 
     // Query the public destination via NAMING LOOKUP NAME=ME so the private key is never exposed.
     let local_public_dest = own_destination(control_fd, deadline)?
@@ -722,7 +724,7 @@ priv fn connect_within(
     }
 
     if supports_primary {
-        add_subsession(control_fd, .SessionAddStream {
+        let _ = session_reply(control_fd, .SessionAddStream {
             id: stream_sub_id.clone(),
             options: [],
         }, deadline)?
@@ -749,7 +751,7 @@ priv fn connect_within(
     }
 
     if supports_primary {
-        add_subsession(control_fd, .SessionAddDatagram {
+        let _ = session_reply(control_fd, .SessionAddDatagram {
             id: datagram_sub_id.clone(),
             host: loopback_host_str(endpoint.udp),
             port: local_udp_port,
@@ -794,12 +796,14 @@ priv fn own_destination(fd: std.os.Fd, deadline: u64) -> str needs { std.sys.Net
     }
 }
 
-priv fn add_subsession(fd: std.os.Fd, cmd: SamCommand, deadline: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { SamError } {
+// The router's answer to a command that creates a session or adds to it, without the private key that
+// it may repeat there: both routers do for SESSION CREATE, and i2pd also for SESSION ADD.
+priv fn session_reply(fd: std.os.Fd, cmd: SamCommand, deadline: u64) -> SamReply needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { SamError } {
     let reply = send_sam_command_until(fd, cmd, deadline)?
-    // i2pd repeats the private key here.
     wipe_field(mut reply, "DESTINATION")
     if reply.verb != "SESSION" || reply.subverb != "STATUS" { fail .ProtocolError }
     reply.require_ok()?
+    reply
 }
 
 /// Resolves an I2P name (`.b32.i2p` or `ME`) to its full Base64 destination using this session's control socket.
@@ -877,7 +881,8 @@ priv fn locked_lookup(
     found?
 }
 
-// One lookup, which ends early if the session is closed.
+// One lookup, which ends early if the session is closed or the task is cancelled. Its reply may still
+// come, and later lookups skip it.
 priv fn lookup_while_open(
     fd: std.os.Fd,
     mut partial: std.bytes.Bytes,
@@ -915,13 +920,24 @@ pub fn open_stream_on(
     dest_override: str,
 ) -> SamStream needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { SamError } {
     validate_loopback(endpoint.tcp)?
-    let target_dest = if !dest_override.is_empty() {
-        validate_destination(dest_override)?
-        check_dest(dest_override, peer.as_str())?
-        dest_override.clone()
-    } else {
-        peer.as_str()
-    }
+    dial_stream(endpoint, stream_sub_id, peer, stream_target(peer, dest_override)?)?
+}
+
+// What to connect to. Fails if `dest_override` isn't the peer's destination.
+priv fn stream_target(peer: bloodchat.core.PeerAddr, dest_override: str) -> str fails { SamError } {
+    if dest_override.is_empty() { return peer.as_str() }
+    validate_destination(dest_override)?
+    check_dest(dest_override, peer.as_str())?
+    dest_override.clone()
+}
+
+// The caller has checked that `endpoint` is on loopback.
+priv fn dial_stream(
+    endpoint: SamEndpoint,
+    stream_sub_id: str,
+    peer: bloodchat.core.PeerAddr,
+    target_dest: str,
+) -> SamStream needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { SamError } {
     let fd = std.sys.Net.connect(endpoint.tcp, sam_connect_timeout()) catch { std.sys.IoError { .. } => fail .IoError }
     errdefer std.sys.Net.close_quiet(move fd)
 
@@ -931,7 +947,7 @@ pub fn open_stream_on(
 
     let status = send_sam_command(fd, .StreamConnect {
         id: stream_sub_id.clone(),
-        destination: target_dest,
+        destination: target_dest.clone(),
         silent: false,
     })?
     if status.verb != "STREAM" || status.subverb != "STATUS" { fail .ProtocolError }
@@ -964,7 +980,10 @@ priv fn open_link_stream(
     dest_override: str,
 ) -> SamStream needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { SamError } {
     tend(link)?
-    let stream = open_stream_on(endpoint, stream_sub_id, peer, dest_override) catch { e => fail stream_error(link, e) }
+    // Nothing is dialled for a wrong destination, so the session's end can't be the cause.
+    validate_loopback(endpoint.tcp)?
+    let target_dest = stream_target(peer, dest_override)?
+    let stream = dial_stream(endpoint, stream_sub_id, peer, target_dest) catch { e => fail stream_error(link, e) }
     let open = try check_link(link)
     if open is .Err(e) {
         SamStream.close(move stream)

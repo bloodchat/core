@@ -6,10 +6,12 @@ namespace bloodchat.i2p_relay;
 
 // `open` holds the descriptors in use and `stray` counts closes and reuses that don't match it.
 // `busy` counts the sends, receives and, with AuditPoll, the waits under way.
-priv struct NetAudit { seen: Vec<str>, leaks: Vec<str>, open: Map<i32, bool>, opened: u64, stray: u64, read: u64, busy: u64 }
+// `room` is how many more bytes of commands the connections take before they are full, and
+// `full` how often they took nothing.
+priv struct NetAudit { room: u64, full: u64, seen: Vec<str>, leaks: Vec<str>, open: Map<i32, bool>, opened: u64, stray: u64, read: u64, busy: u64 }
 
 priv fn new_audit() -> std.sync.Shared<std.sync.Mutex<NetAudit>> {
-    std.sync.Shared.new_mutex(NetAudit { seen: [], leaks: [], open: Map.new(), opened: 0, stray: 0, read: 0, busy: 0 })
+    std.sync.Shared.new_mutex(NetAudit { room: std.u64.MAX, full: 0, seen: [], leaks: [], open: Map.new(), opened: 0, stray: 0, read: 0, busy: 0 })
 }
 
 // Compares octets itself: a mistake in is_loopback_addr must not hide a leak here.
@@ -131,7 +133,15 @@ priv layer AuditNet(log: std.sync.Shared<std.sync.Mutex<NetAudit>>): std.sys.Net
     }
     fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
         audit_command(log, tx.view_of()[from..])
-        std.sys.Net.send_from(fd, tx, from)?
+        let room = log.with_mutex(|mut a: NetAudit| { a.room })
+        if room >= tx.len() - from { return std.sys.Net.send_from(fd, tx, from)? }
+        if room == 0 {
+            log.with_mutex(|mut a: NetAudit| { a.full += 1 })
+            fail std.sys.io_of(std.os.EAGAIN, "")
+        }
+        let n = std.sys.Net.send_from(fd, std.bytes.Bytes.from_vec(tx.view_of()[from..from + room].to_vec()), 0)?
+        log.with_mutex(|mut a: NetAudit| { a.room -= n })
+        n
     }
     fn send_vectored2(fd: std.os.Fd, a: [u8], b: [u8]) -> u64 fails { std.sys.IoError } {
         let both = a.to_vec()
