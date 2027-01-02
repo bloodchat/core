@@ -41,6 +41,8 @@ pub enum P2pError {
     StreamExhausted,
     Handshake(bloodchat.core.HandshakeError),
     Mux(bloodchat.core.MuxError),
+    /// The registry was made for another peer than the expected one.
+    WrongPeer,
     Failed,
 }
 

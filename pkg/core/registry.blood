@@ -31,6 +31,10 @@ pub fn ExtensionRegistry.new<E: Extension>(peer: NodeId, role: MuxRole, max_stre
     }
 }
 
+/// The public node id of the peer this registry names in handler calls. A
+/// transport compares it with the identity that it authenticates.
+pub fn ExtensionRegistry.peer<E: Extension>(r: ExtensionRegistry<E>) -> NodeId { r.peer }
+
 pub fn ExtensionRegistry.register<E: Extension>(mut r: ExtensionRegistry<E>, move handler: E) fails { MuxError } {
     if r.ready { fail .AlreadyNegotiated }
     let id = handler.protocol_id()
