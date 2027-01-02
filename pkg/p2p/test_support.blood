@@ -74,3 +74,10 @@ priv fn test_handshake_keys() -> (bloodchat.core.SessionKeys, bloodchat.core.Ses
     }
     (client, server)
 }
+
+/// Waits for one socket with a poller of its own.
+priv fn wait_once(fd: std.os.Fd, token_raw: u64, interest: std.sys.Interest, deadline: u64) -> () needs { std.sys.Poll, std.sys.Clock } fails { P2pError } {
+    let waiter = open_waiter()?
+    defer close_poller_quiet(mut waiter)
+    wait_fd(mut waiter, fd, token_raw, interest, deadline)?
+}

@@ -13,6 +13,8 @@ priv const MAX_UNSENT_REFUSALS: u64 = 2048
 /// How often a waiting `recv_next` tries to send refusals that did not fit in the
 /// socket. Without any it has no reason to wake up.
 priv const REFUSAL_RETRY_NS: u64 = 250_000_000
+/// How long a wait rests after an event that it did not ask for.
+priv const HANGUP_PAUSE_NS: u64 = 10_000_000
 /// Failed UDP receives in a row before the socket is left alone for a while.
 priv const UDP_ERROR_BURST: u64 = 8
 priv const UDP_PAUSE_NS: u64 = 20_000_000
@@ -30,7 +32,10 @@ pub enum P2pEvent {
 pub linear struct PeerConn<E: Discard> {
     priv tcp: std.os.Fd,
     priv udp: std.os.Fd,
+    /// Watches both sockets for input.
     priv poller: std.sys.Poller,
+    /// Waits for room in one socket. See `open_waiter`.
+    priv waiter: std.sys.Poller,
     priv peer_udp: std.sys.SocketAddr,
     priv registry: bloodchat.core.ExtensionRegistry<E>,
     priv channel: SecureChannel,
@@ -89,39 +94,77 @@ priv fn time_left(deadline: u64) -> u64 needs { std.sys.Clock } {
     if now >= deadline { 0 } else { deadline - now }
 }
 
-/// One-shot poll wait used while dialing and while a send buffer is full. Fails
-/// with `Io` when the task scope is cancelled, which also wakes the poll. That
+/// Opens the poller that one `connect`, `accept` or `PeerConn` uses for all its
+/// waits on a single socket. On Windows a poller that saw an event leaves a local
+/// port in use for minutes after it is closed, so opening one per wait would use
+/// up the ports of the whole PC.
+priv fn open_waiter() -> std.sys.Poller needs { std.sys.Poll } fails { P2pError } {
+    std.sys.Poll.open() catch { _ => fail .Io }
+}
+
+/// Waits for one registered socket and reports whether it is ready for `interest`,
+/// rather than only hung up or broken.
+priv fn wait_ready(
+    mut waiter: std.sys.Poller,
+    interest: std.sys.Interest,
+    deadline: u64,
+) -> bool needs { std.sys.Poll, std.sys.Clock } fails { P2pError } {
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        let ready = std.sys.Poll.wait(mut waiter, mut events, .Some(time_left(deadline))) catch { _ => fail .Io }
+        if std.tasks.scope_cancelled() { fail .Io }
+        if ready > 0 { break }
+        if std.sys.Clock.now() >= deadline { fail .Timeout }
+    }
+    for event in events {
+        if event.readable && interest.contains(.Readable) { return true }
+        if event.writable && interest.contains(.Writable) { return true }
+    }
+    false
+}
+
+/// Waits while dialing, in the handshake and while a send buffer is full. The
+/// caller then tries again, and that reports a broken connection. Only the wait
+/// knows the deadline, so it fails with `Timeout` once that has passed, even if the
+/// socket is ready: a peer that reads a little at a time could otherwise stretch a
+/// send without end.
+///
+/// A peer that ended its side can keep the poller reporting a hang-up while the
+/// socket is still full. After such an event this pauses, or the caller would spin.
+///
+/// Fails with `Io` when the task scope is cancelled, which also wakes the poll. That
 /// comes before readiness, or a peer that sends byte by byte could keep a
 /// cancelled call going. In a `defer` the scope does not count as cancelled.
 priv fn wait_fd(
+    mut waiter: std.sys.Poller,
     fd: std.os.Fd,
     token_raw: u64,
     interest: std.sys.Interest,
     deadline: u64,
 ) -> () needs { std.sys.Poll, std.sys.Clock } fails { P2pError } {
-    let poller = std.sys.Poll.open() catch { _ => fail .Io }
-    defer close_poller_quiet(mut poller)
-    let token = std.sys.Token { raw: token_raw }
-    std.sys.Poll.register_fd(mut poller, fd.borrow(), token, interest) catch { _ => fail .Io }
+    if std.tasks.scope_cancelled() { fail .Io }
+    if std.sys.Clock.now() >= deadline { fail .Timeout }
+    std.sys.Poll.register_fd(mut waiter, fd.borrow(), std.sys.Token { raw: token_raw }, interest) catch { _ => fail .Io }
+    let outcome = try wait_ready(mut waiter, interest, deadline)
+    std.sys.Poll.deregister_fd(mut waiter, fd.borrow()) catch { _ => fail .Io }
+    if outcome? { return }
+    // Nothing is registered now, so only a cancelled scope ends this early.
     let events: Vec<std.sys.PollEvent> = []
-    loop {
-        let ready = std.sys.Poll.wait(mut poller, mut events, .Some(time_left(deadline))) catch { _ => fail .Io }
-        if std.tasks.scope_cancelled() { fail .Io }
-        if ready > 0 { return }
-        if std.sys.Clock.now() >= deadline { fail .Timeout }
-    }
+    let pause = std.num.min(HANGUP_PAUSE_NS, time_left(deadline))
+    let _ = std.sys.Poll.wait(mut waiter, mut events, .Some(pause)) catch { _ => fail .Io }
+    if std.tasks.scope_cancelled() { fail .Io }
 }
 
-priv fn finish_connect(fd: std.os.Fd, deadline: u64) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { P2pError } {
-    wait_fd(fd, TCP_TOKEN_RAW, std.sys.Interest.of(.Writable), deadline)?
+priv fn finish_connect(mut waiter: std.sys.Poller, fd: std.os.Fd, deadline: u64) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { P2pError } {
+    wait_fd(mut waiter, fd, TCP_TOKEN_RAW, std.sys.Interest.of(.Writable), deadline)?
     std.sys.Net.connect_finish(fd) catch { _ => fail .Io }
 }
 
-priv fn dial_tcp(addr: std.sys.SocketAddr, deadline: u64) -> std.os.Fd needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { P2pError } {
+priv fn dial_tcp(mut waiter: std.sys.Poller, addr: std.sys.SocketAddr, deadline: u64) -> std.os.Fd needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { P2pError } {
     let start = std.sys.Net.connect_start(addr) catch { _ => fail .Io }
     match start {
         .Connected(fd) => fd,
-        .InProgress(fd) => match try finish_connect(fd, deadline) {
+        .InProgress(fd) => match try finish_connect(mut waiter, fd, deadline) {
             .Ok(_) => fd,
             .Err(e) => {
                 std.sys.Net.close_quiet(move fd)
@@ -171,7 +214,7 @@ priv fn encode_udp_frame(seq: u64, payload: [u8]) -> Vec<u8> fails { P2pError } 
     out.into_vec()
 }
 
-priv fn recv_exact_wait(fd: std.os.Fd, mut into: std.bytes.Bytes, target: u64, deadline: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { P2pError } {
+priv fn recv_exact_wait(mut waiter: std.sys.Poller, fd: std.os.Fd, mut into: std.bytes.Bytes, target: u64, deadline: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { P2pError } {
     while into.len() < target {
         let want = target - into.len()
         match try std.sys.Net.recv_upto(fd, mut into, want) {
@@ -180,7 +223,7 @@ priv fn recv_exact_wait(fd: std.os.Fd, mut into: std.bytes.Bytes, target: u64, d
             }
             .Err(e) => {
                 if e.kind is std.sys.IoKind.WouldBlock {
-                    wait_fd(fd, TCP_TOKEN_RAW, std.sys.Interest.of(.Readable), deadline)?
+                    wait_fd(mut waiter, fd, TCP_TOKEN_RAW, std.sys.Interest.of(.Readable), deadline)?
                 } else if is_disconnect(e) {
                     fail .Disconnected
                 } else {
@@ -191,16 +234,16 @@ priv fn recv_exact_wait(fd: std.os.Fd, mut into: std.bytes.Bytes, target: u64, d
     }
 }
 
-priv fn recv_frame_wait(fd: std.os.Fd, deadline: u64) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { P2pError } {
+priv fn recv_frame_wait(mut waiter: std.sys.Poller, fd: std.os.Fd, deadline: u64) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { P2pError } {
     let buf = std.bytes.Bytes.with_capacity(1536)
-    recv_exact_wait(fd, mut buf, bloodchat.wire.STREAM_HEADER, deadline)?
+    recv_exact_wait(mut waiter, fd, mut buf, bloodchat.wire.STREAM_HEADER, deadline)?
     let size = frame_length(buf.view_of())?
-    recv_exact_wait(fd, mut buf, size, deadline)?
+    recv_exact_wait(mut waiter, fd, mut buf, size, deadline)?
     let payload = bloodchat.wire.decode_stream(buf.view_of(), SUITE) catch { _ => fail .Malformed }
     payload.to_vec()
 }
 
-priv fn send_all_wait(fd: std.os.Fd, tx: std.bytes.Bytes, deadline: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { P2pError } {
+priv fn send_all_wait(mut waiter: std.sys.Poller, fd: std.os.Fd, tx: std.bytes.Bytes, deadline: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { P2pError } {
     let at = 0u64
     while at < tx.len() {
         match try std.sys.Net.send_from(fd, tx, at) {
@@ -210,7 +253,7 @@ priv fn send_all_wait(fd: std.os.Fd, tx: std.bytes.Bytes, deadline: u64) needs {
             }
             .Err(e) => {
                 if e.kind is std.sys.IoKind.WouldBlock {
-                    wait_fd(fd, TCP_TOKEN_RAW, std.sys.Interest.of(.Writable), deadline)?
+                    wait_fd(mut waiter, fd, TCP_TOKEN_RAW, std.sys.Interest.of(.Writable), deadline)?
                 } else if is_disconnect(e) {
                     fail .Disconnected
                 } else {
@@ -221,11 +264,12 @@ priv fn send_all_wait(fd: std.os.Fd, tx: std.bytes.Bytes, deadline: u64) needs {
     }
 }
 
-priv fn send_frame_wait(fd: std.os.Fd, move frame: Vec<u8>, deadline: u64) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { P2pError } {
-    send_all_wait(fd, std.bytes.Bytes.from_vec(move frame), deadline)?
+priv fn send_frame_wait(mut waiter: std.sys.Poller, fd: std.os.Fd, move frame: Vec<u8>, deadline: u64) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { P2pError } {
+    send_all_wait(mut waiter, fd, std.bytes.Bytes.from_vec(move frame), deadline)?
 }
 
 priv fn handshake_initiator(
+    mut waiter: std.sys.Poller,
     tcp: std.os.Fd,
     local: bloodchat.core.PeerIdentity,
     expected: bloodchat.core.PeerIdentity,
@@ -241,14 +285,14 @@ priv fn handshake_initiator(
             fail e
         }
     }
-    match try send_frame_wait(tcp, move hello_frame, deadline) {
+    match try send_frame_wait(mut waiter, tcp, move hello_frame, deadline) {
         .Ok(_) => {}
         .Err(e) => {
             bloodchat.core.Initiator.cancel(move pending)
             fail e
         }
     }
-    let reply = match try recv_frame_wait(tcp, deadline) {
+    let reply = match try recv_frame_wait(mut waiter, tcp, deadline) {
         .Ok(v) => v,
         .Err(e) => {
             bloodchat.core.Initiator.cancel(move pending)
@@ -264,7 +308,7 @@ priv fn handshake_initiator(
             fail e
         }
     }
-    match try send_frame_wait(tcp, move finish_frame, deadline) {
+    match try send_frame_wait(mut waiter, tcp, move finish_frame, deadline) {
         .Ok(_) => {}
         .Err(e) => {
             bloodchat.core.Completion.wipe(move completion)
@@ -275,6 +319,7 @@ priv fn handshake_initiator(
 }
 
 priv fn exchange_offers<E: bloodchat.core.Extension>(
+    mut waiter: std.sys.Poller,
     mut registry: bloodchat.core.ExtensionRegistry<E>,
     mut channel: SecureChannel,
     tcp: std.os.Fd,
@@ -284,8 +329,8 @@ priv fn exchange_offers<E: bloodchat.core.Extension>(
     let plain = encode_offer(offered)?
     let ciphertext = channel.seal_tcp(plain)?
     let frame = encode_tcp_frame(ciphertext)?
-    send_frame_wait(tcp, move frame, deadline)?
-    let remote_ciphertext = recv_frame_wait(tcp, deadline)?
+    send_frame_wait(mut waiter, tcp, move frame, deadline)?
+    let remote_ciphertext = recv_frame_wait(mut waiter, tcp, deadline)?
     let remote_plain = channel.open_tcp(remote_ciphertext)?
     let incoming = decode_inner(remote_plain)?
     match incoming {
@@ -326,6 +371,7 @@ priv fn make_conn<E: bloodchat.core.Extension>(
     move tcp: std.os.Fd,
     move udp: std.os.Fd,
     move poller: std.sys.Poller,
+    move waiter: std.sys.Poller,
     peer_udp: std.sys.SocketAddr,
     move registry: bloodchat.core.ExtensionRegistry<E>,
     move channel: SecureChannel,
@@ -339,6 +385,7 @@ priv fn make_conn<E: bloodchat.core.Extension>(
         tcp,
         udp,
         poller,
+        waiter,
         peer_udp,
         registry,
         channel,
@@ -395,17 +442,20 @@ pub fn PeerConn.connect<E: bloodchat.core.Extension>(
     check_registry_peer(registry, expected)?
     std.sys.Net.set_nonblocking(udp, true) catch { _ => fail .Io }
     let deadline = deadline_after(timeout_ns)
-    let tcp = dial_tcp(tcp_addr, deadline)?
+    let waiter = open_waiter()?
+    errdefer close_poller_quiet(mut waiter)
+    let tcp = dial_tcp(mut waiter, tcp_addr, deadline)?
     errdefer std.sys.Net.close_quiet(move tcp)
-    let keys = handshake_initiator(tcp, local, expected, dh_key, signing_key, deadline)?
+    let keys = handshake_initiator(mut waiter, tcp, local, expected, dh_key, signing_key, deadline)?
     let channel = SecureChannel.new(move keys)
     errdefer SecureChannel.wipe(move channel)
-    exchange_offers(mut registry, mut channel, tcp, deadline)?
+    exchange_offers(mut waiter, mut registry, mut channel, tcp, deadline)?
     let poller = make_poller(tcp, udp)?
     make_conn(
         tcp,
         udp,
         poller,
+        waiter,
         peer_udp,
         registry,
         channel,
@@ -442,17 +492,20 @@ pub fn PeerConn.accept<E: bloodchat.core.Extension>(
     // A connection can vanish between the poll and the accept, which would
     // then block for as long as nobody else connects.
     std.sys.Net.set_nonblocking(listener, true) catch { _ => fail .Io }
+    let waiter = open_waiter()?
+    errdefer close_poller_quiet(mut waiter)
     let patience = std.num.min(CALLER_PATIENCE_NS, timeout_ns / 4)
-    let (tcp, keys) = await_peer(listener, local, expected, dh_key, signing_key, deadline, patience)?
+    let (tcp, keys) = await_peer(mut waiter, listener, local, expected, dh_key, signing_key, deadline, patience)?
     errdefer std.sys.Net.close_quiet(move tcp)
     let channel = SecureChannel.new(move keys)
     errdefer SecureChannel.wipe(move channel)
-    exchange_offers(mut registry, mut channel, tcp, deadline)?
+    exchange_offers(mut waiter, mut registry, mut channel, tcp, deadline)?
     let poller = make_poller(tcp, udp)?
     make_conn(
         tcp,
         udp,
         poller,
+        waiter,
         peer_udp,
         registry,
         channel,
@@ -478,12 +531,13 @@ priv fn drain_unread(tcp: std.os.Fd) needs { std.sys.Net } {
     }
 }
 
-/// Explicitly releases both sockets, the poller and the session keys.
+/// Explicitly releases both sockets, both pollers and the session keys.
 pub fn PeerConn.close<E>(move conn: PeerConn<E>) needs { std.sys.Net, std.sys.Poll } {
     let PeerConn {
         tcp,
         udp,
         poller,
+        waiter,
         peer_udp: _,
         registry: _,
         channel,
@@ -506,6 +560,7 @@ pub fn PeerConn.close<E>(move conn: PeerConn<E>) needs { std.sys.Net, std.sys.Po
         tcp_out_start: _,
     } = conn
     close_poller_quiet(mut poller)
+    close_poller_quiet(mut waiter)
     drain_unread(tcp)
     std.sys.Net.close_quiet(move tcp)
     std.sys.Net.close_quiet(move udp)
@@ -562,7 +617,7 @@ priv fn push_tcp<E>(mut conn: PeerConn<E>) -> bool needs { std.sys.Net } fails {
 priv fn flush_tcp<E>(mut conn: PeerConn<E>, deadline: u64) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { P2pError } {
     if cannot_send(conn) { fail .Failed }
     while !push_tcp(mut conn)? {
-        wait_fd(conn.tcp, TCP_TOKEN_RAW, std.sys.Interest.of(.Writable), deadline)?
+        wait_fd(mut conn.waiter, conn.tcp, TCP_TOKEN_RAW, std.sys.Interest.of(.Writable), deadline)?
     }
 }
 
@@ -682,7 +737,7 @@ pub fn PeerConn.send_datagram<E: bloodchat.core.Extension>(mut conn: PeerConn<E>
             }
             .Err(e) => {
                 if e.kind is std.sys.IoKind.WouldBlock {
-                    wait_fd(conn.udp, UDP_TOKEN_RAW, std.sys.Interest.of(.Writable), deadline)?
+                    wait_fd(mut conn.waiter, conn.udp, UDP_TOKEN_RAW, std.sys.Interest.of(.Writable), deadline)?
                 } else {
                     fail .Io
                 }
