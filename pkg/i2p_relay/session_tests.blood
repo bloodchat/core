@@ -930,3 +930,137 @@ test "a call that looks after the connection reads a limited number of lines" {
 priv fn unread(c: SamControl) -> u64 needs { std.sys.Net } {
     if c.fd is .Some(fd) { std.sys.Net.readable(fd) ?? 0 } else { 0 }
 }
+
+test "a cancelled call ends soon, and the session goes on" {
+    let peer = peer_addr_from_i2p_destination(router_key(1, false))?
+    let slow = peer_addr_from_i2p_destination(numbered_dest(1))?
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let st = habits(.Java)
+        defer std.sync.Shared.release_mutex(move st)
+        st.with_mutex(|mut h: Habits| { h.hold_connect = true; h.mute = slow.as_str() })
+        with_router(st) { endpoint =>
+            let session = SamSession.connect(endpoint, "bc", "TRANSIENT")?
+            defer SamSession.close(move session)
+            provide { SamRelayBackendForSession(session.link, []) } {
+                for lookup in [false, true] {
+                    let start: u64 = 0
+                    let waiting = false
+                    scope {
+                        let task = fork { if lookup { RelayBackend.send_datagram(slow, "late")? } else { let _ = RelayBackend.open_stream(peer)? } }
+                        waiting = seen(st) { h => if lookup { h.lookups.len() == 2 } else { h.connects == 1 } }
+                        start = std.sys.Clock.now()
+                        std.tasks.Task.cancel(move task)
+                    }
+                    assert waiting && std.sys.Clock.now() - start < 5000000000
+                }
+            }
+            // One that is cancelled before its lookup starts ends soon too.
+            let link = session.link.share()
+            defer SamLink.release(move link)
+            let start = std.sys.Clock.now()
+            scope {
+                let task = fork { lookup_when_cancelled(link, slow.as_str())? }
+                std.tasks.Task.cancel(move task)
+            }
+            assert std.sys.Clock.now() - start < 5000000000
+            // The reply that a cancelled lookup left behind is skipped.
+            st.with_mutex(|mut h: Habits| { h.push = ["NAMING REPLY RESULT=OK NAME=${slow.as_str()} VALUE=${numbered_dest(1)}\n"] })
+            assert session.naming_lookup("ME")? == router_key(0, false)
+        }?
+    }
+}
+
+// Waits until a command didn't fit.
+priv fn until_full(log: std.sync.Shared<std.sync.Mutex<NetAudit>>) needs { std.sys.Clock } {
+    let give_up = std.sys.Clock.now() + 5000000000
+    while log.with_mutex(|mut a: NetAudit| { a.full }) == 0 && std.sys.Clock.now() < give_up { std.sys.Clock.sleep(std.time.millis(1)) }
+}
+
+// Looks up a name in a task that is cancelled already.
+priv fn lookup_when_cancelled(link: std.sync.Shared<std.sync.Mutex<SamLink>>, name: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { SamError } {
+    while !std.tasks.scope_cancelled() { std.sys.Clock.sleep(std.time.millis(1)) }
+    let _ = link_lookup(link, name, 20000000000, false)?
+}
+
+test "a command that is cut off ends the session, and one that was never begun doesn't" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        for room in [0u64, 10u64] {
+            let st = habits(.Java)
+            defer std.sync.Shared.release_mutex(move st)
+            let log = new_audit()
+            defer std.sync.Shared.release_mutex(move log)
+            with_router(st) { endpoint =>
+                provide { AuditNet(log) } {
+                    let session = SamSession.connect(endpoint, "bc", "TRANSIENT")?
+                    defer SamSession.close(move session)
+                    let link = session.link.share()
+                    defer SamLink.release(move link)
+                    log.with_mutex(|mut a: NetAudit| { a.room = room })
+                    scope {
+                        let asking = fork { let _ = link_lookup(link, "a.i2p", 20000000000, false)? }
+                        until_full(log)
+                        std.tasks.Task.cancel(move asking)
+                    }
+                    assert log.with_mutex(|mut a: NetAudit| { a.room }) == 0
+                    log.with_mutex(|mut a: NetAudit| { a.room = std.u64.MAX })
+                    let next = try session.naming_lookup("ME")
+                    if room == 0 { assert next == .Ok(router_key(0, false)) } else {
+                        assert next == .Err(.SessionLost { reason: "a command was cut off" })
+                    }
+                }
+            }?
+        }
+    }
+}
+
+test "a stream to a wrong destination is refused at once, also during a slow lookup" {
+    let other = peer_addr_from_i2p_destination(numbered_dest(1))?
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let st = habits(.Java)
+        defer std.sync.Shared.release_mutex(move st)
+        with_router(st) { endpoint =>
+            let session = SamSession.connect(endpoint, "bc", "TRANSIENT")?
+            defer SamSession.close(move session)
+            // As a slow lookup does.
+            let control = session.link.with_mutex(|mut l: SamLink| { l.control.share() })
+            let (got, took) = control.with_mutex(|mut _c: SamControl| {
+                let start = std.sys.Clock.now()
+                let got = try { let s = open_link_stream(session.link, endpoint, "bc-stream", other, router_key(1, false))?; SamStream.close(move s) }
+                (got, std.sys.Clock.now() - start)
+            })
+            release_control(move control)
+            assert got is .Err(.ProtocolError) && took < 2 * TEND_NS
+        }?
+        st.with_mutex(|mut h: Habits| { assert h.connects == 0 })
+    }
+}
+
+test "the private key is wiped from every reply that sets up a session" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let st = habits(.I2pd)
+        defer std.sync.Shared.release_mutex(move st)
+        with_router(st) { endpoint =>
+            let fd = std.sys.Net.connect(endpoint.tcp, sam_connect_timeout())?
+            defer std.sys.Net.close_quiet(move fd)
+            let commands: Vec<SamCommand> = [
+                SamCommand.SessionCreatePrimary { id: "bc", destination: "TRANSIENT", options: [] },
+                .SessionCreateStream { id: "bc", destination: "TRANSIENT", options: [] },
+                .SessionAddStream { id: "bc-stream", options: [] },
+                .SessionAddDatagram { id: "bc-dgram", host: "127.0.0.1", port: 1, options: [] },
+            ]
+            for cmd in commands {
+                // The router did send it: an empty field is what is left.
+                assert session_reply(fd, cmd, deadline_in(5000000000))?.get("DESTINATION") == .Some("")
+            }
+        }?
+    }
+}
+
+test "the router's text in a refusal is short and printable" {
+    let long = std.text.repeat("a", 500)
+    let refused = parse_reply_line("STREAM STATUS RESULT=$long MESSAGE=\"$long\"\n")?
+    assert (try refused.require_ok()) == .Err(.ResultError { code: std.text.repeat("a", 200), message: std.text.repeat("a", 200) })
+    let odd = parse_reply_line("STREAM STATUS RESULT=CANT_REACH_PEER MESSAGE=\"n\u{e9}o\u{202e} way\"\n")?
+    assert (try odd.require_ok()) == .Err(.ResultError { code: "CANT_REACH_PEER", message: "no way" })
+    assert (try parse_reply_line("STREAM STATUS RESULT=TIMEOUT\n")?.require_ok()) == .Err(.ResultError { code: "TIMEOUT", message: "" })
+}
