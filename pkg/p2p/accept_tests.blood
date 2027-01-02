@@ -28,6 +28,7 @@ priv struct Resources {
     closed: u64 = 0,
     polls_opened: u64 = 0,
     polls_closed: u64 = 0,
+    waits: u64 = 0,
     /// Errors that the next accepts fail with.
     accept_error: i32 = 0,
     accept_errors: u64 = 0,
@@ -67,6 +68,10 @@ priv layer CountPoll(seen: std.sync.Shared<std.sync.Mutex<Resources>>): std.sys.
     fn close(mut poller: std.sys.Poller) fails { std.sys.IoError } {
         seen.with_mutex(|mut r: Resources| { r.polls_closed += 1 })
         std.sys.Poll.close(mut poller)?
+    }
+    fn wait(mut poller: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+        seen.with_mutex(|mut r: Resources| { r.waits += 1 })
+        std.sys.Poll.wait(mut poller, mut events, timeout_ns)?
     }
     ..
 }
@@ -132,7 +137,8 @@ priv fn assert_released(seen: std.sync.Shared<std.sync.Mutex<Resources>>, accept
     let got = seen.with_mutex(|mut r: Resources| r)
     // The UDP socket belongs to `accept` as well.
     assert got.accepted == accepted && got.closed == accepted + 1
-    assert got.polls_opened == got.polls_closed
+    // One poller for all waits, and one for the connection if there was one.
+    assert got.polls_opened == got.polls_closed && got.polls_opened <= 2
 }
 
 test "accept drops strangers of every kind, keeps its deadline and releases everything" {
@@ -257,7 +263,7 @@ test "accept refuses a socket that does not listen and never spins on failing ar
         defer std.sys.Net.close_quiet(move wrong)
         let packet: Vec<u8> = [1]
         let _ = std.sys.Net.send_to(wrong, loopback(std.sys.Net.local_port(wrong)?), packet)?
-        wait_fd(wrong, UDP_TOKEN_RAW, std.sys.Interest.of(.Readable), deadline_after(CONNECT_TIMEOUT_NS))?
+        wait_once(wrong, UDP_TOKEN_RAW, std.sys.Interest.of(.Readable), deadline_after(CONNECT_TIMEOUT_NS))?
         let started = std.sys.Clock.now()
         assert refused_accept(wrong, 5_000_000_000, .None)? is .Io
         assert std.sys.Clock.now() - started < 1_000_000_000
@@ -272,9 +278,9 @@ test "accept refuses a socket that does not listen and never spins on failing ar
         let seen = std.sync.Shared.new_mutex(Resources { accept_error: std.os.ECONNABORTED, accept_errors: 1_000_000, good_accepts: 1 })
         defer std.sync.Shared.release_mutex(move seen)
         assert provide { CountNet(seen), CountPoll(seen) } { refused_accept(listener, 500_000_000, .None)? } is .Disconnected
-        // A pause and a retry take one poll each.
-        let polls = seen.with_mutex(|mut r: Resources| r.polls_opened)
-        assert polls > 10 && polls < 120
+        // A pause and a retry take one wait each, and all use the same poller.
+        let got = seen.with_mutex(|mut r: Resources| r)
+        assert got.waits > 10 && got.waits < 120 && got.polls_opened == 1
     }
 }
 
@@ -346,7 +352,7 @@ test "a connection that breaks after the hello is reported as a disconnect" {
 /// Announces the largest frame and then sends it byte by byte, for at most six
 /// seconds. Fails with `Disconnected` once the other side hangs up.
 priv fn drip(listener: std.os.Fd) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { P2pError } {
-    wait_fd(listener, TCP_TOKEN_RAW, std.sys.Interest.of(.Readable), deadline_after(CONNECT_TIMEOUT_NS))?
+    wait_once(listener, TCP_TOKEN_RAW, std.sys.Interest.of(.Readable), deadline_after(CONNECT_TIMEOUT_NS))?
     let fd = std.sys.Net.accept_nonblocking(listener) catch { _ => fail .Io }
     defer std.sys.Net.close_quiet(move fd)
     std.sys.Net.send(fd, [0xBCu8, 1, 255, 255]) catch { _ => fail .Io }
@@ -416,6 +422,8 @@ test "a cancelled scope stops reading a frame that keeps arriving byte by byte" 
         let fd = std.sys.Net.connect(loopback(port), .None)?
         errdefer std.sys.Net.close_quiet(move fd)
         std.sys.Net.set_nonblocking(fd, true)?
+        let waiter = open_waiter()?
+        defer close_poller_quiet(mut waiter)
         let got: Option<P2pError> = .None
         let took = 0u64
         scope {
@@ -425,7 +433,7 @@ test "a cancelled scope stops reading a frame that keeps arriving byte by byte" 
             // finds the next byte.
             scope {
                 std.tasks.scope_token().cancel()
-                got = match try recv_frame_wait(fd, deadline_after(3_000_000_000)) {
+                got = match try recv_frame_wait(mut waiter, fd, deadline_after(3_000_000_000)) {
                     .Ok(_) => .None,
                     .Err(e) => .Some(e),
                 }
@@ -475,7 +483,7 @@ test "cancelling the task scope ends accept and releases everything" {
         assert took >= 150_000_000 && took < 5_000_000_000
         assert_released(seen, 2)
         // One poll per event or slice, so cancelling causes no busy loop.
-        assert seen.with_mutex(|mut r: Resources| r.polls_opened) < 15
+        assert seen.with_mutex(|mut r: Resources| r.waits) < 15
     }
 }
 
@@ -516,13 +524,15 @@ priv fn send_low_order_finish(
     defer bloodchat.crypto.SecretKey.wipe(move dh_key)
     let signing_key = test_secret(9)
     defer bloodchat.crypto.SecretKey.wipe(move signing_key)
+    let waiter = open_waiter()?
+    defer close_poller_quiet(mut waiter)
     let mallory = test_peer(9, 1, "a")?
     let bob = test_peer(2, 2, "b")?
     let pending = bloodchat.core.Initiator.start() catch { e => fail .Handshake(e) }
     let reply = match try {
-        send_frame_wait(fd, encode_tcp_frame(pending.hello)?, deadline)?
+        send_frame_wait(mut waiter, fd, encode_tcp_frame(pending.hello)?, deadline)?
         serve_kem(requests, replies)?
-        recv_frame_wait(fd, deadline)?
+        recv_frame_wait(mut waiter, fd, deadline)?
     } {
         .Ok(reply) => reply,
         .Err(e) => {
@@ -532,7 +542,7 @@ priv fn send_low_order_finish(
     }
     let done = bloodchat.core.Initiator.complete(move pending, reply, bob, mallory, dh_key, signing_key) catch { e => fail .Handshake(e) }
     defer bloodchat.core.Completion.wipe(move done)
-    send_frame_wait(fd, encode_tcp_frame(done.finish)?, deadline)?
+    send_frame_wait(mut waiter, fd, encode_tcp_frame(done.finish)?, deadline)?
 }
 
 test "a caller's unusable static key is not reported as a fault of our own key" {
@@ -599,9 +609,9 @@ test "a handshake message of another size is refused by its header" {
 
             let callers = Vec.new_linear<Caller>()
             defer release_callers(move callers)
-            wait_fd(listener, TCP_TOKEN_RAW, std.sys.Interest.of(.Readable), deadline_after(CONNECT_TIMEOUT_NS))?
+            wait_once(listener, TCP_TOKEN_RAW, std.sys.Interest.of(.Readable), deadline_after(CONNECT_TIMEOUT_NS))?
             admit_caller(listener, mut callers)?
-            wait_fd(callers[0].tcp, TCP_TOKEN_RAW, std.sys.Interest.of(.Readable), deadline_after(CONNECT_TIMEOUT_NS))?
+            wait_once(callers[0].tcp, TCP_TOKEN_RAW, std.sys.Interest.of(.Readable), deadline_after(CONNECT_TIMEOUT_NS))?
             assert (try read_flight(mut callers[0], HELLO_FRAME)) is .Err(.Theirs(.Malformed))
             assert callers[0].input.len() == bloodchat.wire.STREAM_HEADER
         }

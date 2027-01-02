@@ -4,7 +4,7 @@ This module owns the direct TCP and UDP sockets for one authenticated peer sessi
 
 ## Responsibilities
 
-- `PeerConn` is a linear struct over two non-blocking sockets (`std.os.Fd`), one TCP stream socket and one UDP datagram socket, plus one `std.sys.Poller`.
+- `PeerConn` is a linear struct over two non-blocking sockets (`std.os.Fd`), one TCP stream socket and one UDP datagram socket, plus two `std.sys.Poller`s: one watches both sockets for input, the other waits for room to send. `connect` and `accept` open the second one and use it for the handshake too. Waiting never opens another one, because on Windows each poller that is closed after an event keeps a local port busy for minutes.
 - `PeerConn.connect` dials non-blocking TCP, consumes a bound UDP socket, runs Hybrid `PQNoise_XX` (`X25519 + ML-KEM-768`) against a trusted expected identity, negotiates installed extensions, and returns a ready connection.
 - `PeerConn.accept` listens until a TCP connection proves in the responder handshake to be the contact selected by the caller, negotiates extensions, and returns a ready connection. Anyone else who connects is dropped (see [Accepting among strangers](#accepting-among-strangers)). A caller that shares one listener between contacts must select the expected contact before accepting; the handshake intentionally does not discover or try a list of identities.
 - `PeerConn.open_stream` allocates a locally owned stream id. Initiators use odd ids and responders use even ids, matching `ExtensionRegistry`. Incoming opens are dispatched with `accept_stream`.
@@ -12,9 +12,9 @@ This module owns the direct TCP and UDP sockets for one authenticated peer sessi
 - `connect` and `accept` fail with `WrongPeer`, before any network traffic, when the `ExtensionRegistry` was made for another peer than `expected`. Otherwise handlers would attribute messages to the wrong contact.
 - `PeerConn.recv_next` waits for one authenticated event. It handles partial TCP reads, backpressure, timeouts, disconnects and malformed input without blocking the socket. When streams and datagrams both keep coming, it delivers them in turn.
 - Messages that arrived before the peer closed or reset the connection are delivered first; then `recv_next` fails with `Disconnected`. This also holds after a failed send: every later send fails with `Failed`, but keep calling `recv_next` until it fails to get what had already arrived. Malformed or forged TCP input still ends the session at once.
-- Timeouts are in nanoseconds. Any value is valid; one that reaches past the end of the clock means no deadline.
+- Timeouts are in nanoseconds. Any value is valid; one that reaches past the end of the clock means no deadline. A send that has to wait ends with `Timeout` at its limit, even if the peer still reads a little at a time or has ended its own side.
 - Cancelling the task scope ends a waiting `connect`, `accept`, send, `flush` or `recv_next` with `Io` at once, whatever the peer does. `connect` and `accept` release everything as on any failure. A `PeerConn` stays usable: a send that was cut short is still queued, as after a timeout, and the caller must still close the connection. `open_stream` returns the id of a stream that was queued. In a `defer` a cancelled scope has no effect, so a `flush` there keeps its timeout.
-- `PeerConn.close` releases the poller, both sockets and the derived session keys. The `linear` type requires exactly one consuming call; failed handshakes cancel pending Noise state and wipe local private keys before returning.
+- `PeerConn.close` releases both pollers, both sockets and the derived session keys. The `linear` type requires exactly one consuming call; failed handshakes cancel pending Noise state and wipe local private keys before returning.
 
 Use `bind_udp` to obtain the bound, non-blocking UDP socket that `connect` or `accept` consumes. TCP peers exchange their UDP addresses out of band alongside the TCP endpoint.
 

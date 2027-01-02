@@ -171,17 +171,16 @@ priv fn advance_caller(
 }
 
 /// Waits until the listener or a caller is ready, the task scope is cancelled, or
-/// `until`.
+/// `until`. Leaves nothing registered with `waiter`.
 priv fn wait_callers(
+    mut waiter: std.sys.Poller,
     listener: std.os.Fd,
     listening: bool,
     callers: Vec<Caller>,
     until: u64,
 ) -> ReadyCallers needs { std.sys.Poll, std.sys.Clock } fails { P2pError } {
-    let poller = std.sys.Poll.open() catch { _ => fail .Io }
-    defer close_poller_quiet(mut poller)
     if listening {
-        std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: LISTENER_TOKEN }, std.sys.Interest.of(.Readable)) catch { _ => fail .Io }
+        std.sys.Poll.register_fd(mut waiter, listener.borrow(), std.sys.Token { raw: LISTENER_TOKEN }, std.sys.Interest.of(.Readable)) catch { _ => fail .Io }
     }
     let count = callers.len_linear()
     for i in 0..count {
@@ -190,10 +189,12 @@ priv fn wait_callers(
         } else {
             std.sys.Interest.of(.Readable)
         }
-        std.sys.Poll.register_fd(mut poller, callers[i].tcp.borrow(), std.sys.Token { raw: i + 1 }, interest) catch { _ => fail .Io }
+        std.sys.Poll.register_fd(mut waiter, callers[i].tcp.borrow(), std.sys.Token { raw: i + 1 }, interest) catch { _ => fail .Io }
     }
     let events: Vec<std.sys.PollEvent> = []
-    let _ = std.sys.Poll.wait(mut poller, mut events, .Some(time_left(until))) catch { _ => fail .Io }
+    let _ = std.sys.Poll.wait(mut waiter, mut events, .Some(time_left(until))) catch { _ => fail .Io }
+    if listening { std.sys.Poll.deregister_fd(mut waiter, listener.borrow()) catch { _ => fail .Io } }
+    for i in 0..count { std.sys.Poll.deregister_fd(mut waiter, callers[i].tcp.borrow()) catch { _ => fail .Io } }
     let ready = ReadyCallers { listener: false, callers: Vec.filled<bool>(count, false) }
     for event in events {
         if event.token.raw == LISTENER_TOKEN {
@@ -257,6 +258,7 @@ priv fn admit_caller(listener: std.os.Fd, mut callers: Vec<Caller>) -> bool need
 /// valid hello was dropped, or `Timeout` when there was none. Cancelling the task
 /// scope ends it with `Io`.
 priv fn await_peer(
+    mut waiter: std.sys.Poller,
     listener: std.os.Fd,
     local: bloodchat.core.PeerIdentity,
     expected: bloodchat.core.PeerIdentity,
@@ -277,7 +279,7 @@ priv fn await_peer(
         }
         let listening = std.sys.Clock.now() >= listen_from
         let until = if listening { deadline } else { std.num.min(deadline, listen_from) }
-        let ready = wait_callers(listener, listening, callers, until)?
+        let ready = wait_callers(mut waiter, listener, listening, callers, until)?
 
         let kept = Vec.new_linear<Caller>()
         defer release_callers(move kept)
