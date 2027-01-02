@@ -15,6 +15,7 @@ pub enum SamError {
     /// read these differently, so no form of such a value means the same to both.
     InvalidOption { key: str },
     ProtocolError,
+    /// The router refused a command. Both texts are its own, cut to 200 characters of printable ASCII.
     ResultError { code: str, message: str },
     NonLoopbackAddress,
     DatagramsUnavailable,
@@ -84,9 +85,20 @@ pub fn SamReply.is_ok(reply: SamReply) -> bool {
 
 pub fn SamReply.require_ok(reply: SamReply) fails { SamError } {
     if reply.is_ok() { return }
-    let code = if reply.result is .Some(r) { r.clone() } else { "UNKNOWN" }
-    let msg = reply.get("MESSAGE") ?? ""
+    let code = if reply.result is .Some(r) { printable(r) } else { "UNKNOWN" }
+    let msg = printable(reply.get("MESSAGE") ?? "")
     fail .ResultError { code, message: msg }
+}
+
+// The router's text, fit for an app's log: at most 200 characters of printable ASCII.
+priv fn printable(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..text.len() {
+        if out.len() >= 200 { break }
+        let b = text.byte(i)
+        if b >= 32u8 && b < 127u8 { out.push_byte(b) }
+    }
+    out.to_str() ?? ""
 }
 
 /// Validates a strict SAM token (keys, IDs, versions): no whitespace, control chars, `"`, `=`, or
