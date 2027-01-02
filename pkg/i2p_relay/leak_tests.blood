@@ -1267,7 +1267,7 @@ priv struct EchoLog { opened: u64, ended: u64 }
 
 // A router on real sockets for any number of open streams. It sends stream data back, except that
 // it stops reading a stream for good once it gets data starting with '!', and with "!end" also ends
-// its own half of the stream. It gives up after ten
+// its own half of the stream. It answers data starting with '~' a little later. It gives up after ten
 // seconds and closes everything, so that a client that waits for ever fails its test.
 priv fn echo_router(tcp: std.os.Fd, stop: std.sync.WaitFlag, log: std.sync.Shared<std.sync.Mutex<EchoLog>>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
     let conns = std.BTreeMap.new<u64, std.os.Fd>()
@@ -1309,6 +1309,7 @@ priv fn echo_router(tcp: std.os.Fd, stop: std.sync.WaitFlag, log: std.sync.Share
                 let _ = try std.sys.Poll.deregister_fd(mut poller, fd.borrow())
                 if text == "!end" { let _ = try std.sys.Net.shutdown_write(fd) }
             } else {
+                if text.starts_with("~") { std.sys.Clock.sleep(std.time.millis(5)) }
                 let _ = try std.sys.Net.send(fd, reply)
             }
             keep_conn(mut conns, at, move fd)
@@ -1557,11 +1558,11 @@ test "a stream carries more than the sockets can buffer both ways at once" {
     }
 }
 
-// Many small messages need no more pollers than a few.
+// Many small messages need no more pollers than a few. The answers come late, so that receives wait.
 priv fn small_rounds(peer: bloodchat.core.PeerAddr, stream: bloodchat.core.StreamId, log: std.sync.Shared<std.sync.Mutex<NetAudit>>) needs { RelayBackend } fails { bloodchat.core.TransportError } {
     let (polls, waits) = log.with_mutex(|mut a: NetAudit| { (a.polls, a.waits) })
-    for i in 0..300 {
-        let text = "message ${i}"
+    for i in 0..100 {
+        let text = "~${i}"
         RelayBackend.send_stream(peer, stream, text)?
         assert std.bytes.eq(RelayBackend.recv_stream(peer, stream, 64)?, text)
     }
@@ -1646,44 +1647,119 @@ priv fn stuck_call(peer: bloodchat.core.PeerAddr, stream: bloodchat.core.StreamI
     match try RelayBackend.recv_stream(peer, stream, 64) { .Ok(got) => if got.is_empty() { "empty" } else { "data" }, .Err(.Unreachable) => "unreachable", .Err(_) => "other" }
 }
 
-// One task is stuck in a call, and two more wait for their turn to do the same. One of them is
-// cancelled. The others end when the stream closes.
+// One task is stuck in a call, and two more wait in line to do the same. The first of them is
+// cancelled, which must not keep the one behind it from ending with the stream.
 priv fn wait_for_turn(peer: bloodchat.core.PeerAddr, stream: bloodchat.core.StreamId, log: std.sync.Shared<std.sync.Mutex<NetAudit>>, sending: bool) needs { RelayBackend, std.sys.Clock, std.tasks.Tasks } fails { bloodchat.core.TransportError } {
     RelayBackend.send_stream(peer, stream, "!")?
     let much: Vec<u8> = std.Vec.filled(67108864, '.')
+    let how = std.sync.Shared.new_mutex("")
+    defer std.sync.Shared.release_mutex(move how)
     scope {
         let first = fork { stuck_call(peer, stream, much, sending) }
         let waited = one_waits(log)
-
-        let how = std.sync.Shared.new_mutex("")
-        defer std.sync.Shared.release_mutex(move how)
-        let start: u64 = 0
-        scope {
-            let second = fork {
-                let ended = stuck_call(peer, stream, "x", sending)
-                how.with_mutex(|mut h: str| { h = ended })
+        let second = fork {
+            let _ = try {
+                with_timeout(std.time.millis(300)) {
+                    let ended = stuck_call(peer, stream, "x", sending)
+                    how.with_mutex(|mut h: str| { h = ended })
+                }
             }
-            std.sys.Clock.sleep(std.time.millis(50))
-            start = std.sys.Clock.now()
-            std.tasks.Task.cancel(move second)
         }
-        let cancel_took = std.sys.Clock.now() - start
-        let still_waiting = !std.tasks.Task.is_finished(first)
-
-        let third = fork { stuck_call(peer, stream, "x", sending) }
         std.sys.Clock.sleep(std.time.millis(50))
-        start = std.sys.Clock.now()
+        let third = fork { stuck_call(peer, stream, "x", sending) }
+
+        let give_up = std.sys.Clock.now() + 3000000000
+        while !std.tasks.Task.is_finished(second) && std.sys.Clock.now() < give_up { std.sys.Clock.sleep(std.time.millis(1)) }
+        assert waited && std.tasks.Task.is_finished(second)
+        assert !std.tasks.Task.is_finished(first) && !std.tasks.Task.is_finished(third)
+        std.tasks.Task.join_ok(move second)
+        assert how.with_mutex(|mut h: str| { h.clone() }) == "unreachable"
+
         let closed = try RelayBackend.close_stream(peer, stream)
+        give_up = std.sys.Clock.now() + 3000000000
+        while !(std.tasks.Task.is_finished(first) && std.tasks.Task.is_finished(third)) && std.sys.Clock.now() < give_up { std.sys.Clock.sleep(std.time.millis(1)) }
+        assert std.tasks.Task.is_finished(first) && std.tasks.Task.is_finished(third)
+        let want = if sending { "unreachable" } else { "empty" }
         let first_ended = std.tasks.Task.join_ok(move first)
         let third_ended = std.tasks.Task.join_ok(move third)
-        let close_took = std.sys.Clock.now() - start
-        assert waited && still_waiting
-        assert how.with_mutex(|mut h: str| { h.clone() }) == "unreachable"
-        assert cancel_took < 3000000000
-        assert closed is .Ok(_)
-        let want = if sending { "unreachable" } else { "empty" }
         assert first_ended == want && third_ended == want
-        assert close_took < 3000000000
+        assert closed is .Ok(_)
+    }
+}
+
+// Sends without a pause until the stream closes. `sent` counts the sends that are done.
+priv fn send_on(peer: bloodchat.core.PeerAddr, stream: bloodchat.core.StreamId, message: [u8], sent: std.sync.Shared<std.sync.Mutex<u64>>) needs { RelayBackend } {
+    while (try RelayBackend.send_stream(peer, stream, message)) is .Ok(_) { sent.with_mutex(|mut n: u64| { n += 1 }) }
+}
+
+// A small send gets its turn right after the send under way, also when another task never pauses.
+priv fn send_beside_bulk(peer: bloodchat.core.PeerAddr, stream: bloodchat.core.StreamId) needs { RelayBackend, std.sys.Clock, std.tasks.Tasks } fails { bloodchat.core.TransportError } {
+    let size: u64 = 16384
+    let bulk: Vec<u8> = std.Vec.filled(size, 'a')
+    let sent = std.sync.Shared.new_mutex(0u64)
+    defer std.sync.Shared.release_mutex(move sent)
+    let ready = std.sync.Shared.new_mutex(false)
+    defer std.sync.Shared.release_mutex(move ready)
+    let before: u64 = 0
+    let at: u64 = 0
+    let found = false
+    scope {
+        let sending = fork { send_on(peer, stream, bulk, sent) }
+        // Nobody reads yet, so that it gets stuck.
+        let same: u64 = 0
+        while same < 20 {
+            std.sys.Clock.sleep(std.time.millis(5))
+            let now = sent.with_mutex(|mut n: u64| { n })
+            same = if now == before && now > 0 { same + 1 } else { 0 }
+            before = now
+        }
+        let small = fork {
+            ready.with_mutex(|mut r: bool| { r = true })
+            RelayBackend.send_stream(peer, stream, "b")?
+        }
+        while !ready.with_mutex(|mut r: bool| { r }) { std.sys.Clock.sleep(std.time.millis(1)) }
+        std.sys.Clock.sleep(std.time.millis(100))
+        before = sent.with_mutex(|mut n: u64| { n })
+
+        let give_up = std.sys.Clock.now() + 5000000000
+        let received = try {
+            while !found && std.sys.Clock.now() < give_up {
+                let part = RelayBackend.recv_stream(peer, stream, 65536)?
+                if part.is_empty() { break }
+                let small_at = std.bytes.find_byte_opt(part, 'b')
+                found = small_at is .Some(_)
+                at += small_at ?? part.len()
+            }
+        }
+        let closed = try RelayBackend.close_stream(peer, stream)
+        std.tasks.Task.join_ok(move sending)
+        let _ = std.tasks.Task.join(move small)
+        received?
+        closed?
+    }
+    // The send under way comes first. A few more could if the small send was late to line up.
+    assert found
+    assert at <= (before + 10) * size
+}
+
+// Two tasks receive in turn, also when one of them asks again at once.
+priv fn receive_in_turn(peer: bloodchat.core.PeerAddr, stream: bloodchat.core.StreamId, log: std.sync.Shared<std.sync.Mutex<NetAudit>>) needs { RelayBackend, std.sys.Clock, std.tasks.Tasks } fails { bloodchat.core.TransportError } {
+    scope {
+        let first = fork {
+            let one = RelayBackend.recv_stream(peer, stream, 1)?
+            one.append_cloned(RelayBackend.recv_stream(peer, stream, 1)?)
+            one
+        }
+        let waited = one_waits(log)
+        let second = fork { RelayBackend.recv_stream(peer, stream, 1)? }
+        std.sys.Clock.sleep(std.time.millis(100))
+        let asked = try RelayBackend.send_stream(peer, stream, "123")
+        let a = std.tasks.Task.join(move first)
+        let b = std.tasks.Task.join(move second)
+        asked?
+        assert waited
+        assert std.bytes.eq(a?, "13")
+        assert std.bytes.eq(b?, "2")
     }
 }
 
@@ -1697,10 +1773,10 @@ priv fn call_without_poller(peer: bloodchat.core.PeerAddr, stream: bloodchat.cor
     log.with_mutex(|mut a: NetAudit| { a.poll_fault = 0 })
 }
 
-test "calls that wait on a stream need few pollers, never spin or mix, and leave nothing open" {
+test "calls that wait on a stream need few pollers, take turns, never spin, and leave nothing open" {
     let peer = peer_addr_from_i2p_destination(router_key(0, false))?
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
-        for case in 0..7 {
+        for case in 0..9 {
             let seen = std.sync.Shared.new_mutex(EchoLog { opened: 0, ended: 0 })
             defer std.sync.Shared.release_mutex(move seen)
             let log = new_audit()
@@ -1724,7 +1800,9 @@ test "calls that wait on a stream need few pollers, never spin or mix, and leave
                             1 => send_to_ended_peer(peer, stream, log)?
                             2 => two_senders(peer, stream)?
                             3 | 4 => wait_for_turn(peer, stream, log, case == 3)?
-                            _ => call_without_poller(peer, stream, log, case - 4)?
+                            5 | 6 => call_without_poller(peer, stream, log, case - 4)?
+                            7 => send_beside_bulk(peer, stream)?
+                            _ => receive_in_turn(peer, stream, log)?
                         }
                         // A stream that is still open closes with the backend.
                     }
@@ -1760,10 +1838,15 @@ test "a command doesn't spin when the router has ended its side and reads nothin
         let conn = std.sys.Net.accept(tcp)?
         defer std.sys.Net.close_quiet(move conn)
         std.sys.Net.shutdown_write(conn)?
-        fill_socket(fd)?
-        provide { AuditPoll(log) } {
-            assert (try send_line(fd, .Ping { payload: "x" }, deadline_in(300000000))) is .Err(.TimedOut)
+        // On Windows the other end can still make room later. Then the command goes out.
+        let got: Result<(), SamError> = .Ok(())
+        for _ in 0..10 {
+            if got is .Err(_) { break }
+            fill_socket(fd)?
+            log.with_mutex(|mut a: NetAudit| { a.waits = 0; a.polls = 0; a.polls_closed = 0 })
+            provide { AuditPoll(log) } { got = try send_line(fd, .Ping { payload: "x" }, deadline_in(300000000)) }
         }
+        assert got is .Err(.TimedOut)
         log.with_mutex(|mut a: NetAudit| { assert a.waits > 0 && a.waits < 100 && a.polls == 1 && a.polls_closed == 1 })
     }
 }

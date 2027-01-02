@@ -208,8 +208,7 @@ priv fn send_all(fd: std.os.Fd, wire: std.bytes.Bytes, deadline: u64, mut out: u
 }
 
 // Waits until the socket may be ready, for `ns` at most. The first wait opens `poller`, which is then
-// kept for this socket and interest: on Windows, each poller that has waited takes up a TCP port for
-// minutes after it closes.
+// kept for this socket and interest. On Windows, a new one for each wait could use up the TCP ports.
 priv fn wait_step(mut poller: Option<std.sys.Poller>, fd: std.os.Fd, interest: std.sys.InterestFlag, ns: u64) needs { std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
     let p = match move Option.take(mut poller) { .Some(kept) => kept, .None => open_poller(fd, interest)? }
     let events: Vec<std.sys.PollEvent> = []
@@ -1432,14 +1431,23 @@ pub layer SamRelayBackend(
     }
 }
 
-// One stream of a backend. Each lock is held for a whole send or receive, so that the parts of two
-// sends never mix, and guards the poller of that direction. Tasks that wait for a lock get it in no
-// particular order. Its parts make it linear. Marked `linear` itself, tasks couldn't share it.
+// One stream of a backend. Its parts make it linear. Marked `linear` itself, tasks couldn't share it.
 priv struct PoolStream {
     fd: std.os.Fd,
-    sending: std.sync.Mutex<Option<std.sys.Poller>>,
-    receiving: std.sync.Mutex<Option<std.sys.Poller>>,
+    sending: Direction,
+    receiving: Direction,
 }
+
+// One direction of a stream. Each send or receive has it to itself until it ends, so that the parts of
+// two sends never mix. Tasks get their turn in the order in which they came.
+priv struct Direction {
+    line: std.sync.Mutex<Line>,
+    // Only the task whose turn it is uses this.
+    poller: std.sync.Mutex<Option<std.sys.Poller>>,
+}
+
+// The tickets of the tasks in line. The first one has the turn.
+priv struct Line { next: u64, tickets: Vec<u64> }
 
 // The open streams of one backend. A send or receive takes its own share of the stream and uses it
 // without the pool's lock, so a slow stream doesn't hold up the others.
@@ -1459,7 +1467,7 @@ priv fn pool_add(state: std.sync.Shared<std.sync.Mutex<SamRelayPool>>, move stre
         std.sys.Net.close_quiet(move fd)
         fail .Unreachable
     }
-    let added = std.sync.Shared.new(PoolStream { fd: move fd, sending: std.sync.Mutex.new(.None), receiving: std.sync.Mutex.new(.None) })
+    let added = std.sync.Shared.new(PoolStream { fd: move fd, sending: Direction.new(), receiving: Direction.new() })
     let id = state.with_mutex(|mut pool: SamRelayPool| {
         let cur = pool.next_stream_id
         pool.next_stream_id += 1
@@ -1476,8 +1484,8 @@ priv fn release_stream(move stream: std.sync.Shared<PoolStream>) needs { std.sys
     std.sync.Shared.release_with(move stream) { move last =>
         let PoolStream { fd, sending, receiving } = last
         defer std.sys.Net.close_quiet(move fd)
-        defer { let _ = try close_poller(std.sync.Mutex.into_inner(move sending)) }
-        defer { let _ = try close_poller(std.sync.Mutex.into_inner(move receiving)) }
+        defer { let _ = try Direction.close(move sending) }
+        defer { let _ = try Direction.close(move receiving) }
     }
 }
 
@@ -1496,11 +1504,37 @@ priv fn pool_has(state: std.sync.Shared<std.sync.Mutex<SamRelayPool>>, stream: b
     state.with_mutex(|mut pool: SamRelayPool| { pool.streams.contains(stream.value) })
 }
 
-// Waits before another try for a stream's lock. After a close the lock soon becomes free, because the
-// task that holds it notices, so only cancelling has to be looked for here.
-priv fn wait_turn() needs { std.sys.Clock } fails { bloodchat.core.TransportError } {
-    if std.tasks.scope_cancelled() { fail .Unreachable }
-    std.sys.Clock.sleep(std.time.nanos(TURN_NS))
+priv fn Direction.new() -> Direction {
+    Direction { line: std.sync.Mutex.new(Line { next: 0, tickets: [] }), poller: std.sync.Mutex.new(.None) }
+}
+
+priv fn Direction.close(move d: Direction) needs { std.sys.Poll } fails { std.sys.IoError } {
+    let Direction { line, poller } = d
+    let _ = std.sync.Mutex.into_inner(move line)
+    close_poller(std.sync.Mutex.into_inner(move poller))?
+}
+
+priv fn Direction.line_up(d: Direction) -> u64 {
+    d.line.with(|mut l: Line| {
+        let ticket = l.next
+        l.next += 1
+        l.tickets.push(ticket)
+        ticket
+    })
+}
+
+// Ends the turn, or the wait for it.
+priv fn Direction.leave(d: Direction, ticket: u64) {
+    d.line.with(|mut l: Line| { l.tickets.retain(|t| t != ticket) })
+}
+
+// After a close, the calls in line end soon one after another, so only cancelling has to be looked for
+// here.
+priv fn Direction.wait_turn(d: Direction, ticket: u64) needs { std.sys.Clock } fails { bloodchat.core.TransportError } {
+    while d.line.with(|mut l: Line| { l.tickets[0] }) != ticket {
+        if std.tasks.scope_cancelled() { fail .Unreachable }
+        std.sys.Clock.sleep(std.time.nanos(TURN_NS))
+    }
 }
 
 priv fn pool_send(state: std.sync.Shared<std.sync.Mutex<SamRelayPool>>, stream: bloodchat.core.StreamId, data: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { bloodchat.core.TransportError } {
@@ -1510,11 +1544,10 @@ priv fn pool_send(state: std.sync.Shared<std.sync.Mutex<SamRelayPool>>, stream: 
 }
 
 priv fn send_in_turn(s: PoolStream, data: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { bloodchat.core.TransportError } {
-    loop {
-        let sent: Option<Result<(), bloodchat.core.TransportError>> = s.sending.try_with(|mut poller| { try send_while_open(s.fd, mut poller, data) })
-        if sent is .Some(done) { return done? }
-        wait_turn()?
-    }
+    let ticket = s.sending.line_up()
+    defer s.sending.leave(ticket)
+    s.sending.wait_turn(ticket)?
+    s.sending.poller.with(|mut poller| { try send_while_open(s.fd, mut poller, data) })?
 }
 
 // Fails if the stream is closed or the task cancelled before all of `data` is sent. After a close the
@@ -1553,13 +1586,10 @@ priv fn recv_in_turn(
     mut buf: std.bytes.Bytes,
     max_bytes: u64,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { bloodchat.core.TransportError } {
-    loop {
-        let got: Option<Result<(), bloodchat.core.TransportError>> = s.receiving.try_with(|mut poller| {
-            try recv_while_open(state, stream, s.fd, mut poller, mut buf, max_bytes)
-        })
-        if got is .Some(done) { return done? }
-        wait_turn()?
-    }
+    let ticket = s.receiving.line_up()
+    defer s.receiving.leave(ticket)
+    s.receiving.wait_turn(ticket)?
+    s.receiving.poller.with(|mut poller| { try recv_while_open(state, stream, s.fd, mut poller, mut buf, max_bytes) })?
 }
 
 // Leaves `buf` empty if the other side has hung up, or if the stream is closed during the wait.
